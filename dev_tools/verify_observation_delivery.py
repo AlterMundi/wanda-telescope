@@ -1,6 +1,7 @@
 """Verify one pinned observation as delivered to WANDA and Holodeck readers."""
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from getpass import GetPassWarning, getpass
 from hashlib import sha256
@@ -22,34 +23,61 @@ from web.observation_home import COOKIE, SESSION_TOKEN
 
 ARCHIVE_PATH = re.compile(r"(?:/[A-Za-z0-9_-][A-Za-z0-9._~-]*)+/?")
 DEFAULT_IMAGE_LIMIT = 32 * 1024 * 1024
+MAX_ROOM_BYTES = 256 * 1024
+HOLODECK_SESSION = re.compile(r"[a-f0-9]{40}")
+
+
+def receiving_base(url, *, allow_root=False):
+    target = urlsplit(url)
+    path_ok = ARCHIVE_PATH.fullmatch(target.path) or (allow_root and target.path in ("", "/"))
+    if (
+        target.scheme != "https" or not target.hostname or target.port == 0 or target.username is not None
+        or target.password is not None or not path_ok
+        or any(not 33 <= ord(char) <= 126 or char in "\\?#" for char in url)
+    ):
+        raise ValueError("Select an exact HTTPS archive or room base path without credentials")
+    return target
+
+
+@contextmanager
+def get_response(target, path, headers):
+    connection = HTTPSConnection(target.hostname, target.port, timeout=10)
+    try:
+        connection.request("GET", path, headers=headers)
+        yield connection.getresponse()
+    finally:
+        connection.close()
+
+
+def read_body(reply, limit, content_type, *, private):
+    if private:
+        cache = {item.strip().lower() for item in reply.getheader("Cache-Control", "").split(",")}
+        if not {"private", "no-store"} <= cache:
+            raise ValueError("The authorized response is missing private, no-store caching")
+    if reply.getheader("Content-Type", "").split(";")[0].strip().lower() != content_type:
+        raise ValueError("The authorized response has an unexpected media type")
+    body = reply.read(limit + 1)
+    if len(body) > limit:
+        raise ValueError("The authorized response exceeds its selected bound")
+    return body
 
 
 class ArchiveReader:
     def __init__(self, url, session):
-        target = urlsplit(url)
-        if (
-            target.scheme != "https" or not target.hostname or target.port == 0 or target.username is not None
-            or target.password is not None or not ARCHIVE_PATH.fullmatch(target.path)
-            or any(not 33 <= ord(char) <= 126 or char in "\\?#" for char in url)
-        ):
-            raise ValueError("Select an exact HTTPS archive base path without credentials")
+        self.target = receiving_base(url)
         if not isinstance(session, str) or not SESSION_TOKEN.fullmatch(session):
             raise ValueError("Use one valid Home session")
-        self.target = target
         self.session = session
 
     def read(self, resource, *, revision, limit, content_type):
         path = self.target.path.rstrip("/") + "/" + resource
         for auth in (False, True):
-            connection = HTTPSConnection(self.target.hostname, self.target.port, timeout=10)
             headers = {"Accept": content_type}
             if auth:
                 headers["Cookie"] = f"{COOKIE}={self.session}"
             if revision:
                 headers[OBSERVATION_REVISION_HEADER] = revision
-            try:
-                connection.request("GET", path, headers=headers)
-                reply = connection.getresponse()
+            with get_response(self.target, path, headers) as reply:
                 served_revision = reply.getheader(OBSERVATION_REVISION_HEADER)
                 if not auth:
                     if reply.status not in (401, 403) or served_revision is not None:
@@ -57,17 +85,54 @@ class ArchiveReader:
                     continue
                 if reply.status != 200:
                     raise ValueError(f"The authorized {resource} request returned HTTP {reply.status}")
-                cache = {item.strip().lower() for item in reply.getheader("Cache-Control", "").split(",")}
-                if not {"private", "no-store"} <= cache:
-                    raise ValueError("The authorized archive response is missing private, no-store caching")
-                if reply.getheader("Content-Type", "").split(";")[0].strip().lower() != content_type:
-                    raise ValueError(f"The authorized {resource} response has an unexpected media type")
-                body = reply.read(limit + 1)
-                if len(body) > limit:
-                    raise ValueError("The archive response exceeds its selected bound")
-                return served_revision, body
-            finally:
-                connection.close()
+                return served_revision, read_body(reply, limit, content_type, private=True)
+
+
+class HolodeckReader:
+    def __init__(self, url, sessions):
+        self.target = receiving_base(url, allow_root=True)
+        self.space_path = self.target.path.rstrip("/") + "/api/space"
+        if not isinstance(sessions, dict) or set(sessions) != {"home_session", "holodeck_session"}:
+            raise ValueError("Select the two current session values for the Holodeck origin")
+        home, room = sessions["home_session"], sessions["holodeck_session"]
+        if (
+            not isinstance(home, str) or not SESSION_TOKEN.fullmatch(home)
+            or not isinstance(room, str) or not HOLODECK_SESSION.fullmatch(room)
+        ):
+            raise ValueError("Invalid session values for the selected Holodeck origin")
+        self.cookie = f"{COOKIE}={home}; holodeck_session={room}"
+
+    def read(self, path, *, limit, content_type, private=False):
+        headers = {"Accept": content_type}
+        with get_response(self.target, path, headers) as reply:
+            if reply.status not in (401, 403, 404):
+                raise ValueError("The anonymous Holodeck request did not receive a private denial")
+        with get_response(self.target, path, {**headers, "Cookie": self.cookie}) as reply:
+            if reply.status != 200:
+                raise ValueError(f"The authorized Holodeck request returned HTTP {reply.status}")
+            return read_body(reply, limit, content_type, private=private)
+
+    def verify(self, observation, revision, room):
+        if not isinstance(room, str) or not OBSERVATION_ID.fullmatch(room):
+            raise ValueError("Select the exact existing Holodeck room ID")
+        raw = self.read(self.space_path, limit=MAX_ROOM_BYTES, content_type="application/json")
+        space = load_object(raw, "Authorized Holodeck space")
+        projection = space.get("wandaObservatory")
+        if space.get("id") != room or not isinstance(projection, dict):
+            raise ValueError("The authorized session must already be in the selected Holodeck room with a WANDA observation")
+
+        image = observation["image"]
+        media_path = (
+            f"{self.space_path}/wanda/media/{observation['node_id']}/{observation['capture_id']}/{image['sha256']}/full.jpg"
+        )
+        if projection.get("eyepiece") != media_path:
+            raise ValueError("The Holodeck eyepiece must refer to the exact observation on the selected origin")
+        original = self.read(media_path, limit=image["byte_count"], content_type="image/jpeg", private=True)
+        report = verify_holodeck_projection(observation, revision, projection, original)
+        return {
+            **report, "room_id": room, "projection_sha256": sha256(manifest_bytes(projection)).hexdigest(),
+            "authorized_room_read_verified": True, "anonymous_room_and_media_denied": True,
+        }
 
 
 def utc(value):
@@ -149,6 +214,13 @@ def verify_holodeck_projection(observation, revision, projection, original):
     }
 
 
+def read_private_session_file(path, limit):
+    path = path.absolute()
+    if path.stat().st_mode & 0o077:
+        raise ValueError("The selected session file must be private")
+    return read_archive_file(path, limit)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive_url", help="Exact HTTPS base path ending before /status")
@@ -159,19 +231,24 @@ def main():
     parser.add_argument("--max-image-bytes", type=int, default=DEFAULT_IMAGE_LIMIT)
     parser.add_argument("--holodeck-projection", type=Path, help="wandaObservatory object from the authorized room read")
     parser.add_argument("--holodeck-jpeg", type=Path, help="Full JPEG from the same authorized Holodeck room")
+    parser.add_argument("--holodeck-base", help="Exact HTTPS base of the selected Holodeck receiver")
+    parser.add_argument("--holodeck-room", help="ID of the room already entered by the authorized operator")
+    parser.add_argument("--holodeck-session-file", type=Path, help="Private sessions for the selected Holodeck origin")
     args = parser.parse_args()
-    if bool(args.holodeck_projection) != bool(args.holodeck_jpeg) or args.max_image_bytes < 1:
-        parser.error("Provide both Holodeck files for comparison and a positive media bound")
+    live = (args.holodeck_base, args.holodeck_room, args.holodeck_session_file)
+    if bool(args.holodeck_projection) != bool(args.holodeck_jpeg):
+        parser.error("Provide both Holodeck files for an offline comparison")
+    if any(live) and (not all(live) or args.holodeck_projection):
+        parser.error("For a receiving check, select the Holodeck base, room and session file together")
+    if args.max_image_bytes < 1:
+        parser.error("Select a positive media bound")
     try:
         if args.session_file is None:
             with catch_warnings():
                 simplefilter("error", GetPassWarning)
                 session = getpass("Authorized Home session: ")
         else:
-            path = args.session_file.absolute()
-            if path.stat().st_mode & 0o077:
-                raise ValueError("The selected Home session file must be private")
-            session = read_archive_file(path, 64).decode("ascii").strip()
+            session = read_private_session_file(args.session_file, 64).decode("ascii").strip()
         selected = verify_archive_delivery(ArchiveReader(args.archive_url, session), node=args.node_id,
                                            revision=args.revision, provenance=args.provenance,
                                            image_limit=args.max_image_bytes)
@@ -188,6 +265,10 @@ def main():
             projection = load_object(raw, "Holodeck projection")
             report["holodeck"] = verify_holodeck_projection(selected, args.revision, projection, original)
             report["holodeck"]["projection_sha256"] = sha256(raw).hexdigest()
+        if args.holodeck_base:
+            sessions = load_object(read_private_session_file(args.holodeck_session_file, 1024), "Holodeck sessions")
+            receiver = HolodeckReader(args.holodeck_base, sessions)
+            report["holodeck"] = receiver.verify(selected, args.revision, args.holodeck_room)
     except GetPassWarning:
         parser.exit(1, "Use an interactive terminal or a private --session-file.\n")
     except (OSError, ValueError, TypeError, KeyError, EOFError, HTTPException, Image.DecompressionBombError) as error:

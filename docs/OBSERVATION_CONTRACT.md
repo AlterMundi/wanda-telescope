@@ -268,10 +268,31 @@ before running it again. Use `--provenance simulated` for a fixture.
 Physical first light requires the sensor, lens, clock source, same-frame
 exposure and gain, and measured field of view.
 
-To check the same observation in Holodeck, have the room owner save the
-`wandaObservatory` object from its authorized room response and download
-the full eyepiece JPEG from that same projection. Add both files to the
-same invocation.
+To check a configured Holodeck receiver, use its selected HTTPS base and
+the ID of the existing observatory room. The authorized operator enters the
+room through the normal Holodeck interface before running the check.
+Supply a private, operator-controlled JSON file with the fields
+`home_session` (the value of `__Host-home` for the Holodeck origin) and
+`holodeck_session` (its current room session value). Keep this file and the
+WANDA session separate, even when both services share a Home. Keep both files
+and the resulting report out of Git and shared logs.
+
+```sh
+python -m dev_tools.verify_observation_delivery "$WANDA_ARCHIVE_HTTPS" \
+  --node-id "$NODE_ID" --revision "$REVISION" --provenance physical \
+  --holodeck-base "$HOLODECK_HTTPS" --holodeck-room "$ROOM_ID" \
+  --holodeck-session-file "$PRIVATE_HOLODECK_SESSIONS"
+```
+
+The command reads the current `/api/space` and the full eyepiece JPEG.
+It confirms that both reads require authentication, the session is already
+in the selected room, and the projection points to the exact capture and
+image digest on the same Holodeck origin. These are GETs using the existing
+session; entering or leaving the room remains an operator action.
+
+For an offline comparison, the room owner can save the `wandaObservatory`
+object from its authorized room response and download the full eyepiece
+JPEG from that same projection.
 
 ```sh
 python -m dev_tools.verify_observation_delivery "$WANDA_ARCHIVE_HTTPS" \
@@ -279,12 +300,12 @@ python -m dev_tools.verify_observation_delivery "$WANDA_ARCHIVE_HTTPS" \
   --holodeck-projection "$AUTHORIZED_ROOM_PROJECTION" --holodeck-jpeg "$EYEPIECE_ORIGINAL"
 ```
 
-The comparison covers the selected capture and revision, UTC completion,
-exposure and gain, orientation, source label and clock, dimensions and
-exact JPEG digest. The operator also verifies the room's access behavior
+Both forms compare the selected capture and revision, UTC completion,
+exposure and gain, orientation, simulation flag and clock, dimensions and
+exact JPEG digest. For the offline form, verify the room's access behavior
 when collecting the projection and JPEG. The current Holodeck fixture can
-exercise this check with simulated data. A physical run requires the
-room's authorized receiving adapter and the admitted Pi observation.
+exercise both forms with simulated data. A physical run requires the room's
+authorized receiving adapter and the admitted Pi observation.
 
 ### Protected capture commands
 

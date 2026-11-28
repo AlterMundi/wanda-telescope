@@ -148,3 +148,94 @@ def test_holodeck_projection_and_original_jpeg_must_match_the_same_observation(c
             compare(observation, selected["revision"], {**projection, **change}, original)
     with pytest.raises(ValueError, match="JPEG does not match"):
         compare(observation, selected["revision"], projection, original[:-1])
+
+
+@pytest.mark.parametrize(("case", "error", "requests_expected"), [
+    ("accepted", None, 4),
+    ("public_room", "anonymous Holodeck request", 1),
+    ("public_media", "anonymous Holodeck request", 3),
+    ("other_room", "already be in the selected Holodeck room", 2),
+    ("off_origin", "selected origin", 2),
+    ("redirect", "returned HTTP 302", 4),
+    ("departed", "returned HTTP 404", 4),
+    ("stale_projection", "projection differs", 4),
+    ("bad_media", "JPEG does not match", 4),
+    ("cached_media", "private, no-store", 4),
+])
+def test_receiving_room_uses_isolated_sessions_exact_scope_and_original(connect, monkeypatch, case, error, requests_expected):
+    observation, selected, _ = connect(BUNDLE)
+    room_id = "nix-observatory"
+    space_path = "/holodeck/api/space"
+    image = observation["image"]
+    media_path = f"{space_path}/wanda/media/{selected['node']}/{observation['capture_id']}/{image['sha256']}/full.jpg"
+    projection = {
+        "phase": "latest", "simulated": True, "clock": observation["provenance"]["clock"],
+        "nodeId": selected["node"], "captureId": observation["capture_id"], "revision": selected["revision"],
+        "capturedAt": observation["completed_at_utc"], "orientation": observation["orientation"],
+        "exposureUs": observation["exposure_us"], "analogueGain": observation["analogue_gain"],
+        "width": image["width_px"], "height": image["height_px"], "sha256": image["sha256"], "eyepiece": media_path,
+    }
+    expected_cookie = f"__Host-home={'h' * 43}; holodeck_session={'a' * 40}"
+    requests = []
+
+    class RoomConnection:
+        def __init__(self, host, port, *, timeout):
+            assert (host, port, timeout) == ("holodeck.example", None, 10)
+
+        def request(self, method, path, *, headers):
+            requests.append((method, path, headers.get("Cookie")))
+            authorized = headers.get("Cookie") == expected_cookie
+            assert method == "GET" and path in (space_path, media_path)
+            assert authorized or "Cookie" not in headers
+            status, body, response = 401, b"", {}
+            if path == space_path:
+                if authorized or case == "public_room":
+                    if case == "off_origin":
+                        projection["eyepiece"] = "//unexpected.example" + media_path
+                    if case == "stale_projection":
+                        projection["revision"] = "0" * 64
+                    status, response = 200, {"Content-Type": "application/json"}
+                    body = json.dumps({
+                        "id": "foyer" if case == "other_room" else room_id,
+                        "wandaObservatory": projection,
+                    }).encode()
+            elif authorized or case == "public_media":
+                status = {"redirect": 302, "departed": 404}.get(case, 200)
+                response = {"Content-Type": "image/jpeg", "Location": "https://unexpected.example/other"}
+                response["Cache-Control"] = "public" if case == "cached_media" else "private, no-store"
+                body = (BUNDLE / image["path"]).read_bytes()
+                if case == "bad_media":
+                    body = body[:-1]
+            self.reply = SimpleNamespace(status=status, getheader=response.get, read=BytesIO(body).read)
+
+        def getresponse(self):
+            return self.reply
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(delivery, "HTTPSConnection", RoomConnection)
+    reader = delivery.HolodeckReader("https://holodeck.example/holodeck/", {
+        "home_session": "h" * 43, "holodeck_session": "a" * 40,
+    })
+    if error:
+        with pytest.raises(ValueError, match=error):
+            reader.verify(observation, selected["revision"], room_id)
+    else:
+        report = reader.verify(observation, selected["revision"], room_id)
+        assert report["room_id"] == room_id and report["original_sha256"] == image["sha256"]
+        assert report["authorized_room_read_verified"] and report["anonymous_room_and_media_denied"]
+    assert len(requests) == requests_expected
+
+
+def test_room_session_file_must_be_private_and_validate_both_credentials(tmp_path):
+    path = tmp_path / "session.json"
+    path.write_text(json.dumps({"home_session": "h" * 43, "holodeck_session": "a" * 40}), encoding="utf-8")
+    path.chmod(0o644)
+    with pytest.raises(ValueError, match="session file must be private"):
+        delivery.read_private_session_file(path, 1024)
+    path.chmod(0o600)
+    sessions = json.loads(delivery.read_private_session_file(path, 1024))
+    sessions["holodeck_session"] = "wrong; injected=value"
+    with pytest.raises(ValueError, match="Invalid session values"):
+        delivery.HolodeckReader("https://holodeck.example/holodeck", sessions)
