@@ -4,7 +4,22 @@ Use a camera that macOS exposes as a video input, such as a USB UVC webcam or an
 
 Install [Python 3.13](https://www.python.org/downloads/macos/) and [Node.js 24 LTS](https://nodejs.org/en/download) and check that `python3`, `node`, and `npm` are on your Terminal path. Python 3.12–3.14 and supported Node.js 22 releases are also accepted by the launcher. macOS 14 or newer is the baseline for the checked NumPy wheels.
 
-From the WANDA repository, connect the camera and run:
+Open Terminal on the Mac, move to the folder where you want the project, and clone the review branch:
+
+```bash
+git clone --branch feat/macos-local-camera https://github.com/AlterMundi/wanda-telescope.git
+cd wanda-telescope
+```
+
+For an existing checkout, fetch and switch to the review branch:
+
+```bash
+git fetch origin feat/macos-local-camera:refs/remotes/origin/feat/macos-local-camera
+git switch feat/macos-local-camera
+git pull --ff-only origin feat/macos-local-camera
+```
+
+Connect the camera and launch WANDA:
 
 ```bash
 ./scripts/run-local.sh 0
