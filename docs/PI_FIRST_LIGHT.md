@@ -134,10 +134,8 @@ expected pair or exposure/gain readback is missing or invalid. A complete
 report can still show a mismatch. Preserve the actual sensor mode and clock
 source with the bench notes and keep the images and metadata local.
 
-Capture a matching dark frame at the chosen settings. A native JPEG and
-metadata pair document the sensor settings recorded for that frame. Run the WANDA
-two-frame session separately with tracking off and compare its own output
-before declaring WANDA first light.
+Run the WANDA two-frame session with tracking off. Choose one verified
+light frame for the private [matched dark control](#record-a-matched-dark-control).
 
 WANDA uses Picamera2's native still size and limits for the configured mode.
 The IMX477 scientific tuning is tried only when Picamera2 identifies that
@@ -215,6 +213,36 @@ reports incomplete evidence or an exposure outside the larger of 1 ms or
 1% of the requested value. Exit 1 means invalid input or a failure writing
 the report. Review the actual sky image, timing provenance and measured
 coverage before choosing a bundle as the startup observation.
+
+### Record a matched dark control
+
+Once the selected light is saved, block incoming light with an opaque cover.
+Keep the camera, focus, sensor configuration and thermal conditions as close
+as possible to the light capture. Keep the mount idle for the dark exposure.
+Select the exact light `capture_id` from `first-light-report.json`.
+
+```sh
+/usr/bin/python3 -Es -m dev_tools.record_pi_dark "$FIRST_LIGHT_RUN" "$NEW_PRIVATE_DARK_DIRECTORY" \
+    --capture-id "$LIGHT_CAPTURE_ID" --cover "Opaque lens cap"
+```
+
+The command verifies the original light JPEG and its same-request evidence
+against the pinned observation bundle before opening the Pi. It takes one
+still with the same libcamera ID and sensor mode, requesting the measured
+light-frame exposure and analogue gain. The dark receipt verifies both
+controls, the crop, transform and decoded dimensions. Zero tolerance is the
+default. Supply `--exposure-tolerance-us` or `--gain-tolerance` only when the
+bench establishes a suitable absolute tolerance for that setting.
+
+`dark-reference.json` records the light manifest and original image digests,
+the dark JPEG and evidence digests, the measured controls, and the
+operator's description of the cover. The dark JPEG and its sidecar stay
+in the private directory. Exit 0 means the recorded settings and imaging
+profile matched. Exit 2 preserves a failed or incomplete comparison. Exit 1
+reports invalid input or a failure writing the output. Use a new output
+directory for each attempt. Use calibrated linear data and matched sensor
+temperature for dark-current subtraction.
+[Astropy dark-frame guide](https://www.astropy.org/ccd-reduction-and-photometry-guide/notebooks/03-02-Real-dark-current-noise-and-other-artifacts.html)
 
 ## Read the WANDA session evidence
 

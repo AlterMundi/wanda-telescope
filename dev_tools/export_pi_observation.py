@@ -166,19 +166,8 @@ def select_times(record):
     return started.isoformat().replace("+00:00", "Z"), received_utc
 
 
-def export_pi_observation(jpeg, output, *, node_id, session_id=None, source, still_profile=None):
-    """Write one archival observation, with latest.json as the commit marker."""
-    for label, key in (("node", node_id), ("session", session_id)):
-        if label == "session" and key is None:
-            continue
-        if not isinstance(key, str) or not OBSERVATION_ID.fullmatch(key):
-            raise ValueError(f"Invalid {label} ID")
-    provenance = select_provenance(source)
-    field_of_view, coverage = selected_coverage(source)
-    mirrored = source.get("mirrored", False)
-    if type(mirrored) is not bool:
-        raise ValueError("The mirrored field must be a boolean")
-
+def read_verified_pi_still(jpeg):
+    """Read an original still and verify the adjacent same-request evidence."""
     sidecar = jpeg.with_name(f"{STILL_PRIVATE_PREFIX}{jpeg.name}.json")
     local_record = sidecar.read_bytes()
     record = load_object(local_record, "Pi frame evidence")
@@ -194,6 +183,23 @@ def export_pi_observation(jpeg, output, *, node_id, session_id=None, source, sti
     }
     if record.get("image") != {**image, "name": jpeg.name}:
         raise ValueError("JPEG bytes or dimensions do not match the Pi frame evidence")
+    return local_record, record, image, image_bytes
+
+
+def export_pi_observation(jpeg, output, *, node_id, session_id=None, source, still_profile=None):
+    """Write one archival observation, with latest.json as the commit marker."""
+    for label, key in (("node", node_id), ("session", session_id)):
+        if label == "session" and key is None:
+            continue
+        if not isinstance(key, str) or not OBSERVATION_ID.fullmatch(key):
+            raise ValueError(f"Invalid {label} ID")
+    provenance = select_provenance(source)
+    field_of_view, coverage = selected_coverage(source)
+    mirrored = source.get("mirrored", False)
+    if type(mirrored) is not bool:
+        raise ValueError("The mirrored field must be a boolean")
+
+    local_record, record, image, image_bytes = read_verified_pi_still(jpeg)
     if still_profile is not None and (
         record.get("requested") != still_profile.requested_controls()
         or not still_profile.matches(record.get("exposure_us"), record.get("analogue_gain"))
