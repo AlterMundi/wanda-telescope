@@ -1,0 +1,208 @@
+"""Measure narrow-field pointing and inter-frame drift from pinned WANDA images and FITS WCS."""
+
+import argparse
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from hashlib import sha256
+from io import BytesIO
+import math
+from pathlib import Path
+
+from PIL import Image
+
+from dev_tools.export_pi_observation import load_object
+from utils.observation import OBSERVATION_ID, SHA256_HEX, manifest_bytes
+from utils.observation_files import load_archive, read_archive_file
+
+
+MAX_WCS_BYTES = 256 * 1024
+MAX_SELECTION_BYTES = 256 * 1024
+
+
+@dataclass
+class SolvedFrame:
+    observation: dict
+    wcs: object
+    center: object
+    center_px: tuple
+    result: dict
+
+
+def object_list(value, description):
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise ValueError(f"{description} must be an array of objects")
+    return value
+
+
+def solve_frame(root, selection, node_id, provenance):
+    from astropy.io import fits
+    from astropy.wcs import WCS
+
+    for key in ("bundle", "wcs"):
+        if not isinstance(selection.get(key), str) or not selection[key]:
+            raise ValueError(f"Missing selected {key} path")
+    for key in ("manifest_sha256", "wcs_sha256"):
+        if not isinstance(selection.get(key), str) or not SHA256_HEX.fullmatch(selection[key]):
+            raise ValueError(f"Missing or invalid {key}")
+
+    _, observation, _ = load_archive(root / selection["bundle"], node_id, selection["manifest_sha256"])
+    if observation["provenance"]["kind"] != provenance:
+        raise ValueError("The observation provenance differs from the selected provenance")
+    raw = read_archive_file((root / selection["wcs"]).resolve(strict=True), MAX_WCS_BYTES)
+    if sha256(raw).hexdigest() != selection["wcs_sha256"]:
+        raise ValueError("WCS bytes do not match the selected revision")
+
+    image = observation["image"]
+    width, height = image["width_px"], image["height_px"]
+    with fits.open(BytesIO(raw), memmap=False) as hdus:
+        header = hdus[0].header.copy()
+        if (header.get("IMAGEW"), header.get("IMAGEH")) != (width, height):
+            raise ValueError("WCS IMAGEW/IMAGEH do not match the selected JPEG")
+        # Astrometry.net's .wcs primary HDU has no data. Supply the shape to WCS only.
+        if header.get("NAXIS") == 0:
+            header["NAXIS"], header["NAXIS1"], header["NAXIS2"] = 2, width, height
+        wcs = WCS(header)
+    if not wcs.is_celestial or wcs.pixel_n_dim != 2:
+        raise ValueError("Expected a two-dimensional celestial FITS WCS")
+
+    x, y = (width - 1) / 2, (height - 1) / 2
+    center = wcs.pixel_to_world(x, y).icrs
+    x_neighbor = wcs.pixel_to_world(x + 1, y).icrs
+    y_neighbor = wcs.pixel_to_world(x, y + 1).icrs
+    scale = [center.separation(neighbor).arcsec for neighbor in (x_neighbor, y_neighbor)]
+    if not all(math.isfinite(axis) and axis > 0 for axis in scale):
+        raise ValueError("WCS does not have a finite, positive scale at the image center")
+
+    result = {
+        "capture_id": observation["capture_id"],
+        "started_at_utc": observation["started_at_utc"],
+        "completed_at_utc": observation["completed_at_utc"],
+        "exposure_us": observation["exposure_us"],
+        "analogue_gain": observation["analogue_gain"],
+        "image_sha256": image["sha256"],
+        "image_size_px": [width, height],
+        "manifest_sha256": selection["manifest_sha256"],
+        "wcs_sha256": selection["wcs_sha256"],
+        "center_icrs_deg": [center.ra.deg, center.dec.deg],
+        "center_scale_xy_arcsec_per_px": scale,
+        "positive_wcs_y_position_angle_deg": center.position_angle(y_neighbor).deg,
+    }
+    return SolvedFrame(observation, wcs, center, (x, y), result)
+
+
+def pointing_error(frame, target):
+    from astropy.coordinates import SkyCoord
+
+    if not isinstance(target, list) or len(target) != 2 or any(type(value) not in (int, float) for value in target):
+        raise ValueError("Expected target_icrs_deg as [right ascension, declination]")
+    ra, dec = target
+    if not 0 <= ra < 360 or not -90 <= dec <= 90:
+        raise ValueError("Target ICRS coordinates are out of range")
+    commanded = SkyCoord(ra=ra, dec=dec, unit="deg", frame="icrs")
+    return {**frame.result, "target_icrs_deg": target, "pointing_error_arcsec": commanded.separation(frame.center).arcsec}
+
+
+def exposure_midpoint(observation):
+    started, exposure = observation["started_at_utc"], observation["exposure_us"]
+    if not isinstance(started, str) or type(exposure) is not int or exposure <= 0:
+        raise ValueError("Tracking requires a UTC exposure start and measured exposure time")
+    provenance = observation["provenance"]
+    if provenance["kind"] == "physical" and (
+        provenance.get("clock") != "libcamera-and-node-utc" or provenance.get("controls") != "same-frame-libcamera"
+    ):
+        raise ValueError("Physical tracking requires same-frame libcamera time and exposure")
+    start = datetime.fromisoformat(started)
+    received = datetime.fromisoformat(observation["completed_at_utc"])
+    midpoint = start + timedelta(microseconds=exposure) / 2
+    if start.utcoffset() != timedelta(0) or received.utcoffset() != timedelta(0) or midpoint > received:
+        raise ValueError("Tracking requires valid UTC exposure and receipt times")
+    return midpoint
+
+
+def measure_tracking(run_id, frames):
+    if not isinstance(run_id, str) or not OBSERVATION_ID.fullmatch(run_id):
+        raise ValueError("Invalid tracking run ID")
+    if len(frames) < 2 or len({frame.result["capture_id"] for frame in frames}) != len(frames):
+        raise ValueError("Tracking requires at least two distinct captures")
+
+    reference = frames[0]
+    start = exposure_midpoint(reference.observation)
+    previous = None
+    samples = []
+    for frame in frames:
+        midpoint = exposure_midpoint(frame.observation)
+        if previous is not None and midpoint <= previous:
+            raise ValueError("Tracking capture midpoints must be strictly increasing")
+        previous = midpoint
+        x, y = frame.wcs.world_to_pixel(reference.center)
+        dx, dy = float(x) - frame.center_px[0], float(y) - frame.center_px[1]
+        width, height = frame.result["image_size_px"]
+        if not (-0.5 <= x < width - 0.5 and -0.5 <= y < height - 0.5):
+            raise ValueError("The tracking reference center must be visible in every selected frame")
+        east, north = reference.center.spherical_offsets_to(frame.center)
+        samples.append({
+            **frame.result,
+            "midpoint_utc": midpoint.isoformat().replace("+00:00", "Z"),
+            "elapsed_s": (midpoint - start).total_seconds(),
+            "reference_sky_offset_xy_px": [dx, dy],
+            "reference_sky_displacement_px": math.hypot(dx, dy),
+            "boresight_offset_east_north_arcsec": [east.arcsec, north.arcsec],
+            "boresight_displacement_arcsec": reference.center.separation(frame.center).arcsec,
+        })
+
+    east, north = zip(*(sample["boresight_offset_east_north_arcsec"] for sample in samples))
+    return {
+        "id": run_id,
+        "elapsed_s": samples[-1]["elapsed_s"],
+        "max_reference_displacement_px": max(sample["reference_sky_displacement_px"] for sample in samples),
+        "peak_to_peak_east_north_arcsec": [max(east) - min(east), max(north) - min(north)],
+        "samples": samples,
+    }
+
+
+def measure_selection(root, selection):
+    node_id, kind = selection.get("node_id"), selection.get("provenance")
+    if not isinstance(node_id, str) or not OBSERVATION_ID.fullmatch(node_id):
+        raise ValueError("Invalid observation node ID")
+    if kind not in ("physical", "simulated"):
+        raise ValueError("Select physical or simulated provenance")
+    pointing = [
+        pointing_error(solve_frame(root, item, node_id, kind), item.get("target_icrs_deg"))
+        for item in object_list(selection.get("pointing", []), "Pointing captures")
+    ]
+    tracking = [
+        measure_tracking(run.get("id"), [
+            solve_frame(root, item, node_id, kind) for item in object_list(run.get("frames"), "Tracking frames")
+        ])
+        for run in object_list(selection.get("tracking", []), "Tracking runs")
+    ]
+    if not pointing and not tracking:
+        raise ValueError("Select at least one pointing capture or tracking run")
+    return {
+        "schema": "wanda.mount-astrometry/v1", "node_id": node_id, "provenance": kind,
+        "max_pointing_error_arcsec": max((item["pointing_error_arcsec"] for item in pointing), default=None),
+        "pointing": pointing, "tracking": tracking,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("selection", type=Path, help="Local JSON selecting exact archives and WCS files")
+    args = parser.parse_args()
+    try:
+        from astropy.wcs import NoConvergence, WcsError
+    except ImportError:
+        parser.exit(1, "Install Astropy in the measurement environment to use this command.\n")
+    try:
+        path = args.selection.resolve(strict=True)
+        raw = read_archive_file(path, MAX_SELECTION_BYTES)
+        result = measure_selection(path.parent, load_object(raw, "Mount astrometry selection"))
+        result["selection_sha256"] = sha256(raw).hexdigest()
+        output = manifest_bytes(result).decode()
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, WcsError, NoConvergence, Image.DecompressionBombError) as error:
+        parser.exit(1, f"{error}\n")
+    print(output, end="")
+
+
+if __name__ == "__main__":
+    main()
