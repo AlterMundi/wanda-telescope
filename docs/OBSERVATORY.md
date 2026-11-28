@@ -263,6 +263,49 @@ storage and contributes completed records with an independent node ID.
 Qualify raw sensor output and guiding separately from the first JPEG and
 unguided tracking trials.
 
+### Reduce measured stops before choosing travel limits
+
+Use the restrained bench with the intended payload, cable routing and
+controller configuration. Mark mechanical home and the hard stops with an
+independent angle reference. Record the moving angle at the stop trigger and
+the positions through the stationary dwell. Include the furthest point and
+any rebound. For a command stop, use the trigger at the owning node. For a
+limit switch or power cut, use the corresponding physical event. The
+controller's acknowledgement and the axis coming to rest are separate events.
+[OnStepX command and limit reference](https://github.com/hjd1964/OnStepX/blob/dcf7e002a80c9b0fd522f506281e45f0152369b5/docs/COMMAND_REFERENCE.md#park--home--limits--status)
+
+Copy the [simulated stop trial](../mount/stop-trial-example.json) to a private
+bench record. Record the assembly and angle measurement method. For RA and
+DEC in both directions, enter the hard stop angle and trials for a controlled
+stop, limit switch and power cut. `positions_deg` starts at the trigger and
+ends at the verified rest position, in measured order. Include observed
+approach speed, time to rest and the physical recovery checks. Record holding
+without motor power, behavior when power returns, local acknowledgement and
+independently verified home before allowing normal motion. Select the test
+rate, measurement uncertainty and reserve for the actual assembly. Repeat
+runs at relevant poses and loads and retain the original traces.
+
+```sh
+python -m mount.envelope mount/envelope-example.json > /tmp/wanda-clearance.json
+python -m mount.travel_limits mount/envelope-example.json /tmp/wanda-clearance.json mount/stop-trial-example.json
+```
+
+The reducer ties the stop trial to the exact clearance model and report.
+It checks the observed peaks in both directions and compares the latest
+possible switch trigger plus worst observed excursion with the hard-stop
+and clearance bounds. The candidate operating endpoints leave room for
+command-stop and power-cut travel before the earliest observed switch,
+including angle uncertainty and the selected reserve. A successful screen
+returns a candidate rectangle only for the tested conditions. Exit 2 means
+the findings preclude a candidate. Exit 1 means the input is invalid.
+
+On an assembled mount, use `geometry_provenance: "measured"` for the actual
+clearance model and `provenance: "measured"` for the recorded trial. Repeat
+the trial after changing the drive, firmware, cable arrangement or payload.
+The result is expressed in mechanical home coordinates. Establish the
+coordinate and pier-side mapping on the actual controller before applying
+the candidate to an astronomical GoTo path.
+
 ### Reduce a narrow-field test offline
 
 Run Astrometry.net `solve-field` with local indexes on the exact JPEG in each

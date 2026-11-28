@@ -1,0 +1,55 @@
+{
+  "provenance": "simulated",
+  "assembly_id": "wanda-stop-fixture",
+  "angle_measurement": "Scripted readings of an independent mechanical scale",
+  "axes": {
+    "ra": {
+      "position_uncertainty_deg": 0.1,
+      "speed_uncertainty_deg_s": 0.05,
+      "operating_speed_deg_s": 1.0,
+      "reserve_deg": 0.8,
+      "negative": {
+        "hard_stop_deg": -102,
+        "recovery": {"held_without_drive_power": true, "no_restart_on_power_return": true, "requires_local_ack": true, "new_home_verified_before_motion": true},
+        "trials": {
+          "command_stop": [{"positions_deg": [-89, -89.5, -89.4], "approach_speed_deg_s": 1.1, "seconds_to_rest": 0.7, "rest_verified": true}],
+          "limit_switch": [{"positions_deg": [-94, -94.6, -94.5], "approach_speed_deg_s": 1.1, "seconds_to_rest": 0.8, "rest_verified": true}],
+          "power_cut": [{"positions_deg": [-88, -89.0, -88.7], "approach_speed_deg_s": 1.1, "seconds_to_rest": 1.0, "rest_verified": true}]
+        }
+      },
+      "positive": {
+        "hard_stop_deg": 101,
+        "recovery": {"held_without_drive_power": true, "no_restart_on_power_return": true, "requires_local_ack": true, "new_home_verified_before_motion": true},
+        "trials": {
+          "command_stop": [{"positions_deg": [90, 90.5, 90.4], "approach_speed_deg_s": 1.1, "seconds_to_rest": 0.7, "rest_verified": true}],
+          "limit_switch": [{"positions_deg": [96, 96.6, 96.5], "approach_speed_deg_s": 1.1, "seconds_to_rest": 0.8, "rest_verified": true}],
+          "power_cut": [{"positions_deg": [91, 92.2, 91.3], "approach_speed_deg_s": 1.1, "seconds_to_rest": 1.2, "rest_verified": true}]
+        }
+      }
+    },
+    "dec": {
+      "position_uncertainty_deg": 0.1,
+      "speed_uncertainty_deg_s": 0.05,
+      "operating_speed_deg_s": 0.8,
+      "reserve_deg": 0.6,
+      "negative": {
+        "hard_stop_deg": -91,
+        "recovery": {"held_without_drive_power": true, "no_restart_on_power_return": true, "requires_local_ack": true, "new_home_verified_before_motion": true},
+        "trials": {
+          "command_stop": [{"positions_deg": [-82, -82.4, -82.4], "approach_speed_deg_s": 0.9, "seconds_to_rest": 0.7, "rest_verified": true}],
+          "limit_switch": [{"positions_deg": [-85.5, -86, -85.9], "approach_speed_deg_s": 0.9, "seconds_to_rest": 0.8, "rest_verified": true}],
+          "power_cut": [{"positions_deg": [-82, -82.8, -82.6], "approach_speed_deg_s": 0.9, "seconds_to_rest": 1.0, "rest_verified": true}]
+        }
+      },
+      "positive": {
+        "hard_stop_deg": 91,
+        "recovery": {"held_without_drive_power": true, "no_restart_on_power_return": true, "requires_local_ack": true, "new_home_verified_before_motion": true},
+        "trials": {
+          "command_stop": [{"positions_deg": [82, 82.4, 82.4], "approach_speed_deg_s": 0.9, "seconds_to_rest": 0.7, "rest_verified": true}],
+          "limit_switch": [{"positions_deg": [86, 86.5, 86.4], "approach_speed_deg_s": 0.9, "seconds_to_rest": 0.8, "rest_verified": true}],
+          "power_cut": [{"positions_deg": [82, 83.1, 82.8], "approach_speed_deg_s": 0.9, "seconds_to_rest": 1.0, "rest_verified": true}]
+        }
+      }
+    }
+  }
+}
