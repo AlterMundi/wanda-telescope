@@ -9,7 +9,7 @@ lets Holodeck work with recorded data while the optics and mount are measured.
 
 | Source | What can be reused |
 | --- | --- |
-| [Pi camera](../camera/implementations/pi_camera.py) and [session controller](../session/controller.py) | Still capture, per-session directories, configured exposure and gain, session progress. The normal still path writes an array to disk. The separate verification helper reads libcamera exposure metadata, but the normal session does not persist same-frame camera metadata. |
+| [Pi camera](../camera/implementations/pi_camera.py) and [session controller](../session/controller.py) | Still capture, per-session directories, requested exposure and gain, session progress and a private same-frame libcamera record bound to each still. |
 | [Pi mount](../mount/implementations/pi_mount.py) | A single GPIO step sequence and adjustable interval. A two-axis controller has to supply homing, RA/DEC positioning, limit state and tracking. |
 | [IPFS design at d629105](https://github.com/AlterMundi/wanda-telescope/blob/d6291054e0769d45c40c2f6f3017c75831d03a37/ipfs-docs/getting-started.md) | Local capture ingestion and downstream Kubo/cluster replication. Keep replication off the capture path. A durable queue may add an optional CID to the immutable observation. Retain the local file until both remote pin status and independent byte/hash readback succeed under the chosen retention policy. |
 | [WANDA hardware at 0f81dfe](https://github.com/AlterMundi/wanda-telescope-HW/tree/0f81dfe306945254a3a008f9a961726fe7b69107) | Historical concept imagery. Its history includes an explicitly removed enclosure test STL. The inspected tree and history yielded no qualified GoTo assembly. An as-built drawing and current parts list are still needed. |
@@ -48,8 +48,9 @@ measure exposure and qualify the lens before selecting a fixed enclosure.
    Document the image center, valid radius, projection fit and residuals.
    A nominal diagonal field of view does not establish hemisphere coverage.
    The [Pi HQ camera page](https://www.raspberrypi.com/documentation/accessories/high-quality-camera.html)
-   lists sensor and lens limits, and the actual WANDA still configuration
-   currently requests an upper frame duration of 230 seconds.
+   lists sensor and lens specifications. WANDA applies the selected sensor's
+   mode limits when configuring a still. Measure the delivered exposure on
+   the actual camera and mode.
 
 ## Optical and mount choices
 
@@ -141,6 +142,48 @@ base and pier. The model omits the drive housings, transmission and cable
 sweep. Include the measured hardware, full cable sweep and hard stops
 before using the ranges for a physical trial. A STEP envelope is a
 clearance study.
+
+### Screen mount loads and counterweight placement
+
+Record each moving assembly's mass and center of mass with the final lens,
+saddle, fasteners and connectors installed. The [example load trial](../mount/load-example.json)
+uses simulated values. Enter actual measurements in a private copy and record
+how each was obtained. Two support scales at known positions can locate the
+center along one axis from the measured reaction-force ratio. Use additional
+orientations for the other coordinates and record the measurement uncertainty.
+[Static-equilibrium equations](https://openstax.org/books/university-physics-volume-1/pages/12-1-conditions-for-static-equilibrium)
+
+Use the clearance model's home coordinates before pole tilt, with the origin
+at the intersection of the two modeled axes. RA rotates about +Z and DEC
+about +X. The head side is +X. The counterweight center lies on −X at the
+arm in `counterweight_mm`. List each part once with `moves_with: "dec"`
+for the head and parts carried by both axes, or `"ra"` for parts carried
+by RA alone. Use an absolute mass error and a radius around the measured
+center under `mass_uncertainty_kg` and `center_uncertainty_mm`. Use
+`additional_axis_torque_bound_nm` for independent bounds such as cable drag
+around each axis. Use zero for a gravity-only trial and identify that case
+in the bench record.
+
+```sh
+python -m mount.static_loads mount/envelope-example.json mount/load-example.json
+```
+
+The command uses the exact pole elevation and angle ranges from the
+clearance file. It computes the nominal gravity extrema over the continuous
+RA/DEC ranges and identifies the peak poses. It adds mass, center and
+disturbance bounds to give a conservative static torque for each axis.
+It also reports the gravity load carried by each axis and the ideal
+counterweight arm for balancing the home-frame X moment. Check that any
+new arm lies inside the real counterweight travel and rerun the clearance
+model with that arm. Off-axis mass can leave a residual torque, and a
+balanced mount still carries the weight of both moving assemblies.
+
+Use the peak poses for the restrained holding and deflection tests. Measure
+cable forces and holding margin at the real lever arms. Size the shaft,
+bearings and supports from the actual load path and spacing. The calculation
+covers static gravity and the supplied disturbance bounds. Acceleration,
+wind, braking, printed-part stiffness and power-loss retention each require
+their own evidence before a physical slew trial.
 
 ## Simulated motion bench
 

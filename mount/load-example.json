@@ -1,0 +1,27 @@
+{
+  "provenance": "simulated",
+  "components": [
+    {
+      "id": "camera-lens-and-saddle",
+      "moves_with": "dec",
+      "mass_kg": 0.75,
+      "center_of_mass_mm": [120, 18, 8],
+      "mass_uncertainty_kg": 0.02,
+      "center_uncertainty_mm": 3
+    },
+    {
+      "id": "ra-carrier-and-dec-drive",
+      "moves_with": "ra",
+      "mass_kg": 0.25,
+      "center_of_mass_mm": [0, -5, 30],
+      "mass_uncertainty_kg": 0.01,
+      "center_uncertainty_mm": 2
+    }
+  ],
+  "counterweight": {
+    "mass_kg": 0.8,
+    "mass_uncertainty_kg": 0.02,
+    "center_uncertainty_mm": 2
+  },
+  "additional_axis_torque_bound_nm": {"ra": 0.04, "dec": 0.03}
+}
