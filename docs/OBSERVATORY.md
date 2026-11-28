@@ -177,7 +177,7 @@ a fabrication revision or connecting an observation client to motion.
 | Hardware safety | Bench-test both axis limits, local motor power cut, and loss-of-power behavior with a restrained payload. Confirm that a limit interrupts travel in the affected direction, the head stays supported and motion needs a deliberate restart. Keep local supervision and test motion within proven stops, including the cable envelope and both allowed pier sides. |
 | Homing | Run ten home cycles from differing starting poses, including after a power cycle. Measure repeatability independently, initially targeting at most 0.1°. Require an explicit home or independently verified position before any GoTo. |
 | Slew / GoTo | On a narrow camera, use at least five targets distributed across the allowed mount poses and both permitted pier sides. Record commanded coordinates, settle time, solved WCS center and largest angular error. An initial maximum error of 0.25° is subject to the actual field of view and target acquisition margin. |
-| Sidereal tracking | Verify correct hemisphere/direction and nominal RA rate of about 15.041 arcseconds per second. With tracking on and guiding off, use at least five 60-second exposures across allowed sky positions. Target at most one pixel of additional elongation per exposure compared with a short exposure of the same field under similar conditions. Separately measure signed inter-frame drift with a repeated sequence of one field covering at least one full drive cycle. Use the measured scale or `206.265 × pixel_pitch_um / focal_length_mm` arcsec/pixel to translate the budget. |
+| Sidereal tracking | Verify correct hemisphere/direction and nominal RA rate of about 15.041 arcseconds per second. With tracking on and guiding off, use at least five 60-second exposures across allowed sky positions. Target at most one pixel of additional elongation per exposure compared with a short exposure of the same field under similar conditions. Record the measurement floor before applying the target. Separately measure signed inter-frame drift with a repeated sequence of one field covering at least one full drive cycle. Use the measured scale or `206.265 × pixel_pitch_um / focal_length_mm` arcsec/pixel to translate the budget. |
 | Astrometric readback | Solve narrow-field exposures and retain image ID, UTC, fitted center, rotation and solution residuals. Keep commanded coordinates, controller-reported position and image-derived position separate. Qualify calibrated fisheye readback independently. [Astrometry.net](https://astrometry.net/doc/readme.html) |
 
 The first on-sky deliverable is one real, fixed-camera observation. Mount
@@ -229,6 +229,40 @@ through each subsequent WCS and measured relative to that image's center.
 `boresight_offset_east_north_arcsec` describes where the telescope's solved
 center moved on the sky. The reported peak-to-peak excursion includes any
 underlying drift. Periodic error needs enough samples across the drive cycle
-to estimate the trend and period. To assess trails within one exposure,
-measure stellar elongation in the long JPEG against the short reference and
-review the fit residuals. [Astropy WCS transformations](https://docs.astropy.org/en/stable/api/astropy.wcs.WCS.html)
+to estimate the trend and period. [Astropy WCS transformations](https://docs.astropy.org/en/stable/api/astropy.wcs.WCS.html)
+
+### Measure elongation within an exposure
+
+Capture a nearby short reference of the same field with the same camera mode,
+gain, focus, orientation and JPEG processing. Use bright, isolated stars with
+unsaturated cores. Keep the original pixel grids. Verify the star matches
+visually or with the plate solve and preserve the original images and matches.
+
+Create a private JSON selection with `node_id`, `provenance` (`physical` or
+`simulated`), `short` and `long` (each with `bundle` and `manifest_sha256` as
+above), `aperture_radius_px`, and a `stars` array. Each entry needs an `id`,
+`short_xy` and `long_xy`. Use zero-based pixel centers `[x, y]` measured in the
+unscaled JPEG, with x right and y down. The two centers can differ. Select
+several stars per field for a sky trial and leave room for the aperture and
+its surrounding five-pixel background margin.
+
+```bash
+python -m dev_tools.measure_mount_trails /path/to/private/pair.json > /path/to/private/trails.json
+```
+
+The tool subtracts local background and fits a weighted Gaussian to each
+stellar core. It reports shifts in centroid, the short and long fit
+covariances, core fit residuals, and an equivalent line length and axis for
+each star. The line estimate uses the difference between the eigenvalues of
+the long-minus-short covariance. For a constant-rate straight trail of
+length `L`, the convolution adds `L² / 12` variance along the trail. This
+comparison discounts isotropic seeing changes. The estimated length is an
+approximation on the decoded JPEG and the angle is modulo 180°. Trailing,
+anisotropic optical changes, JPEG processing and sampling can produce similar
+changes in a fit. [Trail model](https://arxiv.org/abs/1209.6106)
+
+Check the per-star agreement and core residuals. Run pairs of nearby short
+exposures with slightly different durations to measure the floor of the same
+camera and processing. Repeat trials near the one-pixel target and leave them
+inconclusive if the control variation could change the outcome. Preserve
+linear sensor frames where JPEG processing prevents the required precision.
