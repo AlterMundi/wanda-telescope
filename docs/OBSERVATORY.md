@@ -620,6 +620,50 @@ through each subsequent WCS and measured relative to that image's center.
 center moved on the sky. The reported peak-to-peak excursion includes any
 underlying drift. [Astropy WCS transformations](https://docs.astropy.org/en/stable/api/astropy.wcs.WCS.html)
 
+#### Check a GoTo series with images taken after settling
+
+Select a private `wanda.mount-goto-trial/v1` JSON file. Use the same narrow
+optical setup and camera mode throughout. Record the original commands and
+their ICRS target conversion, and synchronize the trace, controller reads
+and camera evidence to the same UTC timebase. Use at least five commands
+distributed across the chosen sky region and the allowed pier sides.
+
+Set `schema`, `node_id`, `assembly_id` and `provenance` (`physical` or
+`simulated`). Select `allowed_pier_sides` with `east`, `west` or both as
+qualified. Set `max_pointing_error_arcsec`, `min_target_margin_px`,
+`max_exposure_delay_s` and `min_target_separation_deg` from the selected
+camera, sky coverage and capture sequence. The roadmap's initial
+0.25° pointing example corresponds to 900 arcsec.
+
+For each item in `pointings`, in command order, select the following.
+
+| Fields | Recorded values |
+| --- | --- |
+| `command_id`, `commanded_at_utc`, `target_icrs_deg` | Distinct command ID, the time it was sent and its target as ICRS RA and DEC in degrees. |
+| `slew_report`, `slew_report_sha256` | The path and SHA-256 of the configuration-bound report from `mount.slew_trace` for this recorded motion. All reports must use the same travel and controller settings. |
+| `settled_readback` | An object with the `readback` path and `sha256` of the same stationary controller read at the end of that slew report. |
+| `bundle`, `manifest_sha256`, `wcs`, `wcs_sha256` | The exact post-settle exposure and its WCS, using the frame selection above. Physical exposures require same-frame libcamera UTC start and exposure. |
+| `solution_uncertainty_arcsec` | A nonnegative angular bound from reviewing the plate solution and its association with the original image. |
+
+```sh
+python -m dev_tools.measure_mount_goto "$GOTO_TRIAL" > "$GOTO_REPORT"
+```
+
+The report keeps the commanded coordinates, controller-reported coordinates
+and plate-solved center distinct. It measures the pointing error plus the
+selected solution uncertainty and checks the projected target's distance
+from the nearest image edge. It also checks command and readback order,
+the time from the end of the settled read to exposure, the angular
+separation between selected targets, and coverage of each selected pier
+side. Keep the original command and path logs to review events between
+the selected measurements.
+
+Exit 0 means all selected measurements met the limits. Exit 2 preserves
+the report for a failed or inconclusive series. Exit 1 identifies
+inconsistent or mismatched evidence. The reducer is offline and measures
+the selected series. Powered interlocks, tracking and remote command
+authorization have their own acceptance tests.
+
 #### Separate tracking drift from the fundamental drive error
 
 For an unguided run with a known worm or transmission period, add
