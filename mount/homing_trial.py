@@ -1,28 +1,19 @@
 """Review independent measurements of repeatable WANDA mount homing."""
 
 import argparse
-from datetime import datetime, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
 
 from dev_tools.probe_onstepx import STATUS
-from mount.axis_calibration import numeric_axes
 from mount.equatorial_bench import finite_number
-from mount.onstepx_config_check import MAX_EVIDENCE_BYTES, readback
+from mount.onstepx_evidence import MAX_EVIDENCE_BYTES, numeric_axes, readback, utc_time
 from utils.observation import OBSERVATION_ID, SHA256_HEX, manifest_bytes
 from utils.observation_files import read_archive_file
 
 
 AXES = ("ra", "dec")
 MIN_CYCLES = 10
-
-
-def utc_time(value):
-    recorded = datetime.fromisoformat(value)
-    if recorded.utcoffset() != timedelta(0):
-        raise ValueError("Use UTC times throughout the homing trial")
-    return recorded
 
 
 def selected_readback(root, selection, kind):

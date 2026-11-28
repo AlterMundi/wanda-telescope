@@ -8,39 +8,24 @@ from pathlib import Path
 
 from dev_tools.probe_onstepx import FIRMWARE_REFERENCE, stationary_gem_status
 from mount.equatorial_bench import finite_number
-from utils.observation import SHA256_HEX, manifest_bytes
+from mount.onstepx_evidence import (
+    MAX_EVIDENCE_BYTES, configuration_identity, instrument_angles, numeric_axes,
+    pinned_file, readback, readback_started, utc_time,
+)
+from utils.observation import manifest_bytes
 from utils.observation_files import read_archive_file
 
 
 SIDES = ("east", "west")
 AXES = (("ra", "axis1"), ("dec", "axis2"))
-MAX_RECORD_BYTES = 256 * 1024
 
 
 def wrapped_delta(angle):
     return (angle + 180) % 360 - 180
 
 
-def numeric_axes(item, names, label):
-    if not isinstance(item, dict) or set(item) != set(names) or not all(map(finite_number, item.values())):
-        raise ValueError(f"Select two finite angles or bounds for {label}")
-    return item
-
-
-def instrument_angles(item):
-    values = numeric_axes(item, ("axis1", "axis2"), "instrument axes")
-    if any(abs(value) >= 10_000 for value in values.values()):
-        raise ValueError("Instrument angles exceed the probe reply format")
-    return values
-
-
-def read_sample(root, item, kind):
-    path, expected = item["readback"], item["sha256"]
-    if not isinstance(path, str) or not path or not isinstance(expected, str) or not SHA256_HEX.fullmatch(expected):
-        raise ValueError("Select a private controller readback and its exact SHA-256")
-    raw = read_archive_file((root / path).resolve(strict=True), MAX_RECORD_BYTES)
-    if sha256(raw).hexdigest() != expected:
-        raise ValueError("Controller readback does not match its selected SHA-256")
+def read_sample(root, item, kind, binding=None):
+    raw = pinned_file(root, item["readback"], item["sha256"])
     result = json.loads(raw)
     axes, mount = result["instrument_axes"], result["mount"]
     status = mount["status_reply"]
@@ -60,10 +45,38 @@ def read_sample(root, item, kind):
         raise ValueError("The readback needs the selected OnStepX identity")
     if item["role"] not in ("fit", "check"):
         raise ValueError("Select a fit or independent check role for each sample")
+    if binding is not None:
+        moment, configuration = readback(raw, "simulated" if kind == "simulated" else "controller-reported")
+        if readback_started(result, moment) <= utc_time(binding["baseline_at_utc"]):
+            raise ValueError("Capture the calibration readbacks after the selected configuration baseline")
+        if configuration_identity(configuration) != binding["controller_configuration_sha256"]:
+            raise ValueError("A calibration readback differs from the selected controller configuration")
     return {
-        "sha256": expected, "firmware": firmware, "side": side, "role": item["role"],
+        "sha256": item["sha256"], "firmware": firmware, "side": side, "role": item["role"],
         "instrument": instrument_angles(axes["angles_deg"]),
         "mechanical": numeric_axes(item["mechanical_deg"], ("ra", "dec"), "independent mechanical angles"),
+    }
+
+
+def selected_configuration(root, reference, travel_sha, kind, assembly):
+    config_report = json.loads(pinned_file(root, reference["report"], reference["report_sha256"]))
+    current = reference["current_readback"]
+    if (
+        config_report["schema"] != "wanda.onstepx-configuration-comparison/v1"
+        or config_report["input_provenance"] != kind or config_report["assembly_id"] != assembly
+        or config_report["travel_report_sha256"] != travel_sha or config_report["configuration_match"] is not True
+        or config_report["changed_settings"] != {} or config_report["current_readback_sha256"] != current["sha256"]
+    ):
+        raise ValueError("Select the matching configuration comparison and its exact current readback")
+    raw = pinned_file(root, current["readback"], current["sha256"])
+    moment, configuration = readback(raw, "simulated" if kind == "simulated" else "controller-reported")
+    if moment != utc_time(config_report["read_at_utc"]):
+        raise ValueError("The current configuration readback time differs from the selected baseline")
+    return {
+        "configuration_report_sha256": reference["report_sha256"],
+        "baseline_readback_sha256": current["sha256"], "baseline_at_utc": moment.isoformat(),
+        "controller_configuration_sha256": configuration_identity(configuration),
+        "flip_home_mode": configuration["settings"]["flip_home_mode"],
     }
 
 
@@ -137,7 +150,9 @@ def calibrate(root, selection, travel_bytes):
     selected = selection["samples"]
     if not isinstance(selected, list) or not selected:
         raise ValueError("Select a nonempty array of controller readbacks")
-    samples = [read_sample(root, item, kind) for item in selected]
+    reference = selection.get("configuration")
+    binding = selected_configuration(root, reference, travel_sha, kind, assembly) if reference is not None else None
+    samples = [read_sample(root, item, kind, binding) for item in selected]
     if len({point["sha256"] for point in samples}) != len(samples):
         raise ValueError("Select distinct controller readbacks")
     firmware = samples[0]["firmware"]
@@ -164,6 +179,8 @@ def calibrate(root, selection, travel_bytes):
         "max_residual_deg": tolerance, "measurement_uncertainty_deg": error,
         "readback_sha256": [point["sha256"] for point in samples], "candidate_mechanical_deg": None,
     }
+    if binding is not None:
+        report["configuration_binding"] = binding
     target = selection.get("target")
     if target is not None:
         side = target["pier_side"]
@@ -189,8 +206,8 @@ def main():
     args = parser.parse_args()
     try:
         path = args.selection.resolve(strict=True)
-        raw = read_archive_file(path, MAX_RECORD_BYTES)
-        travel = read_archive_file(args.travel_report.resolve(strict=True), MAX_RECORD_BYTES)
+        raw = read_archive_file(path, MAX_EVIDENCE_BYTES)
+        travel = read_archive_file(args.travel_report.resolve(strict=True), MAX_EVIDENCE_BYTES)
         result = calibrate(path.parent, json.loads(raw), travel)
         result["selection_sha256"] = sha256(raw).hexdigest()
         output = manifest_bytes(result).decode()

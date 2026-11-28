@@ -335,6 +335,15 @@ each side, collect at least two distinct fit poses spanning both axes and at
 least one separate check pose inside the fitted span. Take measurements across
 the intended range and from both approach directions to check for lost motion.
 
+To bind the calibration to the configuration used in the stop trial, add a
+`configuration` object to the selection. Set `report` and `report_sha256`
+to the successful OnStepX comparison below. Set `current_readback` to an
+object with `readback` path and `sha256` for the exact current snapshot
+from that comparison. Use `--configuration` for each fit and check sample,
+after the selected baseline read. The reducer compares the recorded
+firmware and settings for each sample and adds `configuration_binding`
+to the calibration report. Keep the configuration and readbacks private.
+
 The reducer fits only a sign and an offset modulo 360 for each axis and side.
 It rejects ambiguous direction, inconsistent fits and failed independent
 checks. An optional `target` with `pier_side` and `instrument_deg` (`axis1`
@@ -467,6 +476,17 @@ measurements and bounds. Use the following data fields.
   order, with `label`, `mechanical_deg` (`ra`, `dec`) and the zero-based
   `sample_index` where each was observed. Include every applicable waypoint
   from the selected trial plan.
+
+For a configuration-bound axis report, add `started_at_utc` for the
+zero-time sample, and `configuration_readbacks` with `before` and `after`.
+Each reference contains the `readback` path and `sha256` of a stationary
+`--configuration` read. Use the probe's recorded start and finish times
+on the trace clock. The entire read must fall outside the trial's time
+uncertainty at each end. The reported pier sides and calibrated
+endpoints must agree with the independent trace. The
+`configuration_bracket` in the result identifies the two readbacks and the
+exact controller settings used for the calibration. Keep the continuous
+bench record to detect changes between those stationary reads.
 
 The reducer bounds the possible excursion between every pair of readings
 using each axis speed cap and the timing and angle errors. An interval can

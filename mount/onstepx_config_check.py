@@ -1,42 +1,14 @@
 """Compare fresh OnStepX readback with the controller record selected for a bench trial."""
 
 import argparse
-from datetime import datetime, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
 
-from dev_tools.probe_onstepx import FIRMWARE_REFERENCE, controller_settings
-from mount.axis_calibration import AXES, instrument_angles
 from mount.equatorial_bench import finite_number
+from mount.onstepx_evidence import MAX_EVIDENCE_BYTES, readback
 from utils.observation import manifest_bytes
 from utils.observation_files import read_archive_file
-
-
-MAX_EVIDENCE_BYTES = 256 * 1024
-
-
-def readback(raw, expected_provenance):
-    record = json.loads(raw)
-    if (
-        record["schema"] != "wanda.onstepx-readback/v1" or record["protocol_reference"] != FIRMWARE_REFERENCE
-        or record["provenance"] != expected_provenance or record["mount"]["geometry"] != "gem"
-        or record["instrument_axes"]["stationary_bracket"] is not True
-    ):
-        raise ValueError("Use the stationary GEM configuration probe with matching provenance")
-    instrument_angles(record["instrument_axes"]["angles_deg"])
-    firmware = record["firmware"]
-    if firmware["product"] != "On-Step" or any(
-        not isinstance(firmware[key], str) or not firmware[key].strip() for key in ("version", "pinmap")
-    ):
-        raise ValueError("The readback needs OnStepX firmware identity")
-    recorded_at = datetime.fromisoformat(record["read_at_utc"])
-    if recorded_at.utcoffset() != timedelta(0):
-        raise ValueError("The readback needs a UTC time")
-    settings = record["configuration"]
-    if settings != controller_settings(settings["wire_readback"], record["mount"]["status_reply"]):
-        raise ValueError("The configuration does not match its serialized replies")
-    return recorded_at, {"firmware": firmware, "settings": settings}
 
 
 def comparison(selection, travel_bytes, reference_bytes, current_bytes):
@@ -53,7 +25,7 @@ def comparison(selection, travel_bytes, reference_bytes, current_bytes):
         or not isinstance(travel["candidate_ranges_deg"], dict)
     ):
         raise ValueError("Select the exact reference readback and a screened travel report for this assembly and provenance")
-    for axis, _ in AXES:
+    for axis in ("ra", "dec"):
         limits = travel["candidate_ranges_deg"][f"{axis}_range_deg"]
         if not isinstance(limits, list) or len(limits) != 2 or not all(map(finite_number, limits)) or not -360 <= limits[0] < 0 < limits[1] <= 360:
             raise ValueError("The selected bench report needs candidate mechanical ranges")

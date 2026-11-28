@@ -1,4 +1,5 @@
 from collections import deque
+from datetime import datetime, timedelta
 from hashlib import sha256
 import json
 import subprocess
@@ -53,6 +54,7 @@ def controller_record(*, at, replies=None):
     port = TestPort({**REPLIES, **(replies or {})})
     reading = read_controller(port, timeout=1, simulated=True, configuration=True)
     reading["read_at_utc"] = at
+    reading["read_started_at_utc"] = (datetime.fromisoformat(at) - timedelta(milliseconds=100)).isoformat()
     return manifest_bytes(reading)
 
 

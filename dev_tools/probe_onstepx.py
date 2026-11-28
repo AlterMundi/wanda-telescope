@@ -115,6 +115,7 @@ def _read_settings(port, timeout, status):
 
 def read_controller(port, *, timeout, simulated=False, stationary_axes=False, configuration=False):
     """Issue only the fixed inspection queries against the pinned firmware contract."""
+    read_started = datetime.now(timezone.utc) if configuration else None
     product = _query(port, b":GVP#", timeout)
     if product != "On-Step":
         raise ProbeError("Product reply does not match the selected OnStepX firmware")
@@ -184,6 +185,7 @@ def read_controller(port, *, timeout, simulated=False, stationary_axes=False, co
         result["instrument_axes"] = {"angles_deg": before, "stationary_bracket": True}
     if configuration:
         result["configuration"] = settings
+        result["read_started_at_utc"] = read_started.isoformat().replace("+00:00", "Z")
     return result
 
 

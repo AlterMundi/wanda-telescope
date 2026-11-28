@@ -1,14 +1,17 @@
 """Check an independently recorded WANDA slew against its qualified bench range."""
 
 import argparse
+from datetime import timedelta
 from hashlib import sha256
 from itertools import pairwise
 import json
 import math
 from pathlib import Path
 
-from mount.axis_calibration import SIDES, numeric_axes
+from dev_tools.probe_onstepx import stationary_gem_status
+from mount.axis_calibration import SIDES, target_axis, wrapped_delta
 from mount.equatorial_bench import finite_number
+from mount.onstepx_evidence import configuration_identity, numeric_axes, pinned_file, readback, readback_started, utc_time
 from utils.observation import manifest_bytes
 from utils.observation_files import read_archive_file
 
@@ -56,6 +59,58 @@ def read_samples(trial, time_error):
     return samples
 
 
+def check_configuration_bracket(root, trial, travel, calibration, samples, *, time_error, uncertainty, tolerance):
+    binding = calibration.get("configuration_binding")
+    evidence = trial.get("configuration_readbacks")
+    if binding is None:
+        if evidence is not None:
+            raise ValueError("Select a configuration-bound axis calibration for these slew readbacks")
+        return None
+    if root is None or not isinstance(evidence, dict) or set(evidence) != {"before", "after"}:
+        raise ValueError("Select the stationary controller readbacks before and after this slew")
+    provenance = "simulated" if trial["provenance"] == "simulated" else "controller-reported"
+    times, positions = {}, {}
+    for label, index, side in (("before", 0, trial["start_pier_side"]), ("after", -1, trial["finish"]["pier_side"])):
+        item = evidence[label]
+        raw = pinned_file(root, item["readback"], item["sha256"])
+        now, configuration = readback(raw, provenance)
+        if configuration_identity(configuration) != binding["controller_configuration_sha256"]:
+            raise ValueError(f"The {label} slew readback differs from the calibrated controller configuration")
+        reading = json.loads(raw)
+        status = reading["mount"]["status_reply"]
+        if not stationary_gem_status(status, pier_side=side):
+            raise ValueError(f"The {label} slew readback does not confirm the recorded pier side")
+        times[label] = readback_started(reading, now), now
+        if side in calibration["models"]:
+            models = calibration["models"][side]
+            angles = reading["instrument_axes"]["angles_deg"]
+            expected = {
+                axis: target_axis(models[axis], wrapped_delta(angles[models[axis]["instrument_axis"]]),
+                                  travel["candidate_ranges_deg"][axis + "_range_deg"], uncertainty[axis])
+                for axis in AXES
+            }
+            if any(expected[axis] is None for axis in AXES):
+                raise ValueError(f"The {label} readback does not resolve inside the calibrated mechanical range")
+            positions[label] = pose_check(samples[index][1], expected, uncertainty, tolerance)
+    started = utc_time(trial["started_at_utc"])
+    ended = started + timedelta(seconds=samples[-1][0])
+    if not (
+        utc_time(binding["baseline_at_utc"]) <= times["before"][0]
+        and times["before"][1] < started - timedelta(seconds=time_error)
+        and times["after"][0] > ended + timedelta(seconds=time_error)
+    ):
+        raise ValueError("The controller readbacks must bracket the complete slew and its time uncertainty")
+    return {
+        "controller_configuration_sha256": binding["controller_configuration_sha256"],
+        "configuration_report_sha256": binding["configuration_report_sha256"],
+        "before_sha256": evidence["before"]["sha256"], "after_sha256": evidence["after"]["sha256"],
+        "readback_intervals_utc": {label: [time.isoformat() for time in interval] for label, interval in times.items()},
+        "started_at_utc": started.isoformat(), "ended_at_utc": ended.isoformat(),
+        "endpoint_checks": positions,
+        "endpoints_match": all(endpoint["within_tolerance"] for endpoint in positions.values()),
+    }
+
+
 def axis_path(samples, axis, travel, *, rate, angle_error, time_error):
     operating = travel["axes"][axis]["operating_speed_deg_s"]
     ends = travel["candidate_ranges_deg"][f"{axis}_range_deg"]
@@ -94,7 +149,7 @@ def pose_check(sample, expected, uncertainty, tolerance):
     return {"error_bound_deg": errors, "within_tolerance": all(errors[axis] <= tolerance[axis] for axis in AXES)}
 
 
-def screen_slew(trial, travel_bytes, calibration_bytes):
+def screen_slew(trial, travel_bytes, calibration_bytes, *, root=None):
     travel, calibration, destination, side = selected_reports(trial, travel_bytes, calibration_bytes)
     for key in ("angle_measurement", "speed_cap_source"):
         if not isinstance(trial[key], str) or not trial[key].strip():
@@ -145,7 +200,9 @@ def screen_slew(trial, travel_bytes, calibration_bytes):
     path_pass = all(not item["inconsistent_intervals"] and not item["outside_or_unresolved_intervals"] for item in axes.values())
     positions = {axis: [pose[axis] for _, pose in samples] for axis in AXES}
     moved = any(max(values) - min(values) > 2 * angle_error[axis] for axis, values in positions.items())
-    return {
+    configuration = check_configuration_bracket(root, trial, travel, calibration, samples, time_error=time_error,
+                                                uncertainty=destination_uncertainty, tolerance=tolerance)
+    report = {
         "schema": "wanda.mount-slew-screen/v1", "input_provenance": trial["provenance"], "assembly_id": trial["assembly_id"],
         "travel_report_sha256": calibration["travel_report_sha256"], "axis_report_sha256": trial["axis_report_sha256"],
         "sample_count": len(samples), "duration_s": samples[-1][0], "axes": axes, "waypoints": checks,
@@ -154,8 +211,12 @@ def screen_slew(trial, travel_bytes, calibration_bytes):
         "path_within_range": path_pass,
         "slew_trial_pass": (path_pass and moved and end["within_tolerance"]
                             and finish["state"] == "settled" and finish["pier_side"] == side
+                            and (configuration is None or configuration["endpoints_match"])
                             and all(check["within_tolerance"] for check in checks)),
     }
+    if configuration is not None:
+        report["configuration_bracket"] = configuration
+    return report
 
 
 def main():
@@ -165,11 +226,9 @@ def main():
     parser.add_argument("axis_report", type=Path)
     args = parser.parse_args()
     try:
-        raw, travel, axes = (
-            read_archive_file(path.resolve(strict=True), MAX_TRACE_BYTES)
-            for path in (args.trial, args.travel_report, args.axis_report)
-        )
-        report = screen_slew(json.loads(raw), travel, axes)
+        paths = [path.resolve(strict=True) for path in (args.trial, args.travel_report, args.axis_report)]
+        raw, travel, axes = (read_archive_file(path, MAX_TRACE_BYTES) for path in paths)
+        report = screen_slew(json.loads(raw), travel, axes, root=paths[0].parent)
         report["trial_sha256"] = sha256(raw).hexdigest()
         output = manifest_bytes(report).decode()
     except (OSError, ValueError, TypeError, KeyError, OverflowError) as error:

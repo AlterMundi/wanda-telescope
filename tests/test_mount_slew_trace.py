@@ -6,8 +6,11 @@ import sys
 import pytest
 
 from mount.axis_calibration import calibrate
+from mount.onstepx_config_check import comparison
 from mount.slew_trace import screen_slew
 from tests.test_mount_axis_calibration import angles_for, trial as calibration_inputs
+from tests.test_mount_homing_trial import stamp
+from tests.test_onstepx_configuration import controller_record
 from utils.observation import manifest_bytes
 
 
@@ -35,6 +38,93 @@ def trace(tmp_path, calibration_inputs):
         ],
     }
     return trial, travel, calibration
+
+
+def keep(root, name, raw):
+    path = root / name
+    path.write_bytes(raw)
+    return {"readback": name, "sha256": sha256(raw).hexdigest()}
+
+
+def pose_readback(moment, side, ra, dec):
+    angles = angles_for(side, ra, dec)
+    return controller_record(at=stamp(moment), replies={
+        b":GU#": b"nNpvET320#" if side == "east" else b"nNpvEW320#",
+        b":GX42#": f'{angles["axis1"]:.6f}#'.encode(), b":GX43#": f'{angles["axis2"]:.6f}#'.encode(),
+    })
+
+
+@pytest.fixture
+def bound_trace(tmp_path, trace, calibration_inputs):
+    trial, travel, _ = trace
+    selection, _ = calibration_inputs
+    reference = controller_record(at=stamp(0))
+    current = controller_record(at=stamp(15))
+    raw_config = manifest_bytes(comparison({
+        "schema": "wanda.onstepx-bench-selection/v1", "assembly_id": selection["assembly_id"],
+        "provenance": "simulated", "travel_report_sha256": sha256(travel).hexdigest(),
+        "reference_readback_sha256": sha256(reference).hexdigest(),
+    }, travel, reference, current))
+    config = keep(tmp_path, "configuration.json", raw_config)
+    selection["configuration"] = {
+        "report": config["readback"], "report_sha256": config["sha256"],
+        "current_readback": keep(tmp_path, "current.json", current),
+    }
+    for index, sample_row in enumerate(selection["samples"]):
+        side = "east" if sample_row["readback"].startswith("east") else "west"
+        mechanical = sample_row["mechanical_deg"]
+        sample_row.update(keep(tmp_path, sample_row["readback"], pose_readback(30 + index, side, **mechanical)))
+    calibration = manifest_bytes(calibrate(tmp_path, selection, travel))
+    trial["axis_report_sha256"] = sha256(calibration).hexdigest()
+    trial["started_at_utc"] = stamp(60)
+    trial["configuration_readbacks"] = {
+        "before": keep(tmp_path, "before.json", pose_readback(50, "east", -12, 8)),
+        "after": keep(tmp_path, "after.json", pose_readback(135, "west", 22, -18)),
+    }
+    return trial, travel, calibration, selection
+
+
+def test_bound_slew_verifies_settings_and_both_independent_endpoints(tmp_path, bound_trace):
+    trial, travel, calibration, _ = bound_trace
+    result = screen_slew(trial, travel, calibration, root=tmp_path)
+    bracket = result["configuration_bracket"]
+    binding = json.loads(calibration)["configuration_binding"]
+    assert result["slew_trial_pass"] and bracket["endpoints_match"]
+    assert bracket["controller_configuration_sha256"] == binding["controller_configuration_sha256"]
+    assert bracket["configuration_report_sha256"] == binding["configuration_report_sha256"]
+    assert bracket["before_sha256"] == trial["configuration_readbacks"]["before"]["sha256"]
+    assert bracket["endpoint_checks"]["before"]["error_bound_deg"] == pytest.approx({"ra": 0.19, "dec": 0.19})
+
+    trial["configuration_readbacks"]["after"] = keep(tmp_path, "wrong-pose.json", pose_readback(135, "west", 25, -18))
+    result = screen_slew(trial, travel, calibration, root=tmp_path)
+    assert result["path_within_range"] and not result["slew_trial_pass"]
+    assert not result["configuration_bracket"]["endpoint_checks"]["after"]["within_tolerance"]
+
+
+def test_bound_calibration_rejects_a_setting_change_with_the_same_firmware(tmp_path, bound_trace):
+    _, travel, _, selection = bound_trace
+    item = selection["samples"][0]
+    reading = json.loads((tmp_path / item["readback"]).read_bytes())
+    reading["configuration"]["wire_readback"]["slew_current_us_per_step"] = "790.000"
+    item.update(keep(tmp_path, item["readback"], manifest_bytes(reading)))
+    with pytest.raises(ValueError, match="calibration readback differs"):
+        calibrate(tmp_path, selection, travel)
+
+
+def test_bound_slew_rejects_changed_settings_wrong_pier_side_and_unbracketed_time(tmp_path, bound_trace):
+    trial, travel, calibration, _ = bound_trace
+    overlapping = json.loads(pose_readback(135, "west", 22, -18))
+    overlapping["read_started_at_utc"] = stamp(128)
+    variants = [
+        (controller_record(at=stamp(135), replies={b":GU#": b"nNpvEW320#", b":GX92#": b"790.000#"}), "differs from"),
+        (pose_readback(135, "east", 22, -18), "recorded pier side"),
+        (pose_readback(128, "west", 22, -18), "bracket the complete slew"),
+        (manifest_bytes(overlapping), "bracket the complete slew"),
+    ]
+    for raw, message in variants:
+        trial["configuration_readbacks"]["after"] = keep(tmp_path, "different.json", raw)
+        with pytest.raises(ValueError, match=message):
+            screen_slew(trial, travel, calibration, root=tmp_path)
 
 
 def test_checks_each_interval_and_the_ordered_waypoints_of_a_simulated_flip(trace):
