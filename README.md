@@ -10,6 +10,8 @@ A WANDA (World-wide Area Network for Distributed Astronomy) node is a Raspberry 
 
 For an external USB camera that macOS recognizes as a video input, follow the [macOS setup and capture guide](docs/MACOS.md).
 
+For a camera connected to the computer running the browser, the [optional browser camera mode](browser/README.md) previews that input and saves JPEGs locally from a trusted HTTPS page.
+
 ## Features
 
 ### Hardware Control

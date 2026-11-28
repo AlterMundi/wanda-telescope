@@ -1,0 +1,71 @@
+:root {
+  color-scheme: dark;
+  color: #f3edf5;
+  background: #151316;
+  font: 16px/1.45 system-ui, sans-serif;
+  --panel: #201c22;
+  --line: #514553;
+  --muted: #c9bdca;
+  --accent: #f1a5d8;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; }
+.masthead {
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+h1, main { width: min(100% - 2rem, 70rem); margin-inline: auto; }
+h1 { margin-block: 0; padding-block: 1rem; font-size: 1.35rem; font-weight: 650; }
+main { display: grid; gap: 1rem; margin-block: 1rem 2rem; }
+section {
+  min-width: 0;
+  padding: clamp(.85rem, 2.5vw, 1.35rem);
+  border: 1px solid var(--line);
+  border-radius: .75rem;
+  background: var(--panel);
+}
+h2 { margin: 0 0 .8rem; font-size: 1.05rem; font-weight: 650; }
+.view {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 16/9;
+  max-height: 68svh;
+  overflow: hidden;
+  border-radius: .5rem;
+  background: #09080a;
+}
+.view p { padding: 1rem; text-align: center; }
+video { display: block; width: 100%; height: 100%; object-fit: contain; }
+.controls { display: flex; flex-wrap: wrap; align-items: end; gap: .65rem; margin-top: .9rem; }
+label { display: grid; flex: 1 0 min(100%, 14rem); gap: .2rem; min-width: 0; }
+button, select, li a {
+  min-height: 2.75rem;
+  padding: .55rem .75rem;
+  border: 1px solid var(--line);
+  border-radius: .45rem;
+  background: #312934;
+  color: inherit;
+  font: inherit;
+}
+select { max-width: 100%; min-width: 0; }
+button:not(:disabled), li a { cursor: pointer; }
+button:disabled { color: #a99eab; }
+button#capture:enabled, button#start:enabled {
+  background: var(--accent);
+  color: #261523;
+  font-weight: 650;
+}
+button:focus-visible, select:focus-visible, a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: .2rem;
+}
+p { color: var(--muted); }
+#status { min-height: 1.45em; margin: .7rem 0 0; font-size: .95rem; }
+#captures { margin: 0; padding: 0; list-style: none; display: grid; gap: .75rem; }
+li { display: grid; grid-template-columns: minmax(0,7rem) minmax(0,1fr); gap: .8rem; align-items: center; }
+li img { width: 100%; aspect-ratio: 16/9; object-fit: contain; background: #09080a; border-radius: .3rem; }
+li a { display: grid; width: fit-content; max-width: 100%; place-content: center; text-decoration: none; }
+@media (min-width: 62rem) {
+  main { grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr); align-items: start; }
+}

@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>WANDA Telescope</title>
+    <link rel="stylesheet" href="./camera.css">
+    <script type="module" src="./camera.js"></script>
+  </head>
+  <body>
+    <header class="masthead"><h1>WANDA Telescope</h1></header>
+    <main>
+      <section aria-labelledby="preview-heading">
+        <h2 id="preview-heading">Camera feed</h2>
+        <div class="view">
+          <video id="preview" autoplay muted playsinline aria-label="Live telescope camera" hidden></video>
+          <p id="empty">Connect a camera and start the preview.</p>
+        </div>
+        <div id="controls" class="controls">
+          <button id="start" type="button">Start camera</button>
+          <button id="stop" type="button" hidden>Stop camera</button>
+          <label id="picker" hidden>Camera <select id="camera"></select></label>
+          <button id="capture" type="button" disabled>Capture image</button>
+        </div>
+        <p id="status" role="status">Preview and JPEGs stay on this device.</p>
+      </section>
+      <section aria-labelledby="captures-heading">
+        <h2 id="captures-heading">Recent captures</h2>
+        <p id="gallery-empty">Captured images will appear here. Download them before closing this tab.</p>
+        <ul id="captures"></ul>
+      </section>
+    </main>
+  </body>
+</html>
