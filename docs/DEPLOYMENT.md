@@ -1,6 +1,6 @@
 # WANDA Telescope - Production Deployment Guide
 
-Complete guide for deploying WANDA Telescope with Next.js frontend and Flask backend on Raspberry Pi.
+The Raspberry Pi hosts the Python hardware service and web interface for a WANDA node. These steps describe the legacy Bookworm deployment. Check the [modernization audit](MODERNIZATION.md) before applying them to a newer OS or changing the camera stack.
 
 ## Overview
 
@@ -22,7 +22,7 @@ This deployment creates a production-ready astrophotography system with:
 ### Software
 - Raspberry Pi OS Lite or Desktop (64-bit recommended)
 - Python 3.11+
-- Node.js 20.x
+- Node.js 24.x LTS
 - Nginx 1.18+
 
 ## Installation Steps
@@ -62,12 +62,12 @@ rpicam-still --list-cameras
 ### 3. Install Node.js
 
 ```bash
-# Install Node.js 20.x (required for Next.js)
-curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+# Install Node.js 24.x LTS (required for Next.js)
+curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
 sudo apt install -y nodejs
 
 # Verify installation
-node --version  # Should be v20.x.x
+node --version  # Should be v24.x.x
 npm --version   # Should be 10.x.x
 ```
 
@@ -79,7 +79,7 @@ git clone https://github.com/AlterMundi/wanda-telescope.git
 cd wanda-telescope
 
 # Switch to production branch (if needed)
-git checkout main  # or feat/v0-ui for latest features
+git checkout main
 ```
 
 ### 5. Backend Setup
@@ -320,7 +320,7 @@ sudo journalctl -u wanda-frontend.service -n 50
 ```
 
 **Common issues:**
-- Node.js version < 20 → Reinstall Node.js 20.x
+- Node.js version < 20 → Reinstall Node.js 24.x LTS
 - Build artifacts missing → Run `npm run build`
 - Port 3000 already in use → `sudo netstat -tulpn | grep 3000`
 - npm not found → Install Node.js or fix PATH

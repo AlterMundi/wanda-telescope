@@ -1,11 +1,9 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import Image from "next/image"
 import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card"
 import { Circle, Square, Eye, ImageIcon, RefreshCw, X } from "lucide-react"
 import { Progress } from "@/components/ui/progress"
 import { useWebSocket } from "@/lib/hooks/useWebSocket"
@@ -13,7 +11,6 @@ import { ApiClientError, listCaptures, listCaptureFolders, triggerCapture } from
 
 export function CapturePanel() {
   const [isCapturing, setIsCapturing] = useState(false)
-  const [captureCount, setCaptureCount] = useState(1)
   const [captureProgress, setCaptureProgress] = useState(0)
   const [captures, setCaptures] = useState<string[]>([])
   const [isRefreshing, setIsRefreshing] = useState(false)
@@ -21,7 +18,6 @@ export function CapturePanel() {
   const [previewImage, setPreviewImage] = useState<string | null>(null)
   const [selectedFolder, setSelectedFolder] = useState<string | null>(null)
   const [availableFolders, setAvailableFolders] = useState<string[]>([])
-  const intervalRef = useRef<NodeJS.Timeout | null>(null)
   const { socket, isConnected, isReconnecting } = useWebSocket("/ws/camera")
 
   const connectionHint = useMemo(() => {
@@ -63,26 +59,28 @@ export function CapturePanel() {
       setIsCapturing(true)
       setErrorMessage(null)
       await triggerCapture()
+      await fetchCaptures()
     } catch (error) {
       console.error("Failed to trigger capture", error)
       const message =
         error instanceof ApiClientError ? error.message : "Capture request failed. See logs for details."
       setErrorMessage(message)
+    } finally {
+      setIsCapturing(false)
     }
-  }, [])
+  }, [fetchCaptures])
 
   useEffect(() => {
-    fetchFolders()
+    const initialFetch = setTimeout(fetchFolders, 0)
+    return () => clearTimeout(initialFetch)
   }, [fetchFolders])
 
   useEffect(() => {
-    fetchCaptures()
-    intervalRef.current = setInterval(fetchCaptures, 10_000)
+    const initialFetch = setTimeout(fetchCaptures, 0)
+    const interval = setInterval(fetchCaptures, 10_000)
     return () => {
-      if (intervalRef.current) {
-        clearInterval(intervalRef.current)
-        intervalRef.current = null
-      }
+      clearTimeout(initialFetch)
+      clearInterval(interval)
     }
   }, [fetchCaptures])
 
@@ -123,16 +121,15 @@ export function CapturePanel() {
       socket.off("capture_complete", handleCaptureComplete)
       socket.off("capture_error", handleCaptureError)
     }
-  }, [socket])
+  }, [fetchCaptures, socket])
 
   return (
     <div className="flex h-full flex-col">
       <div className="space-y-6 p-6">
         <Card>
           <CardHeader className="pb-3">
-            <CardTitle className="text-base">Capture Control</CardTitle>
             <CardDescription>
-              Manual trigger and status updates. {connectionHint}.
+              {connectionHint}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -149,24 +146,6 @@ export function CapturePanel() {
                 </>
               )}
             </Button>
-
-            <div className="grid grid-cols-2 gap-4">
-              <div className="space-y-1">
-                <Label className="text-sm">Number of Frames</Label>
-                <Input
-                  type="number"
-                  value={captureCount}
-                  onChange={(e) => setCaptureCount(Number.parseInt(e.target.value))}
-                  min="1"
-                  max="999"
-                  className="h-9"
-                />
-              </div>
-              <div className="space-y-1">
-                <Label className="text-sm">Save Location</Label>
-                <Input value="/captures" readOnly className="h-9" />
-              </div>
-            </div>
 
             {isCapturing && (
               <div className="space-y-2">
@@ -187,7 +166,6 @@ export function CapturePanel() {
         <div className="flex items-center justify-between border-b border-border px-6 py-4">
           <div>
             <h3 className="text-sm font-semibold">Recent Captures</h3>
-            <p className="text-xs text-muted-foreground">Latest files saved to the Raspberry Pi.</p>
           </div>
           <div className="flex items-center gap-2">
             {availableFolders.length > 0 && (
@@ -243,7 +221,7 @@ export function CapturePanel() {
                     <div className="flex-1 truncate">
                       <p className="truncate text-sm font-medium">{filename}</p>
                       <p className="text-xs text-muted-foreground">
-                        {selectedFolder ? `Stored in /captures/${selectedFolder}` : "Stored in /captures"}
+                        {selectedFolder || "Single capture"}
                       </p>
                     </div>
                     <Button 

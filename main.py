@@ -2,12 +2,16 @@
 Main entry point for Wanda astrophotography system.
 Initializes all components and starts the web server.
 """
-# CRITICAL: Eventlet monkey patching MUST be done before any other imports
-# Use selective patching to avoid breaking picamera2's threading/subprocess
-import eventlet
-eventlet.monkey_patch(socket=True, select=True, time=True, os=False, thread=False, subprocess=False)
+import config
+
+# Preserve the Raspberry Pi deployment's server until it can be tested on hardware.
+if not config.LOCAL_MODE:
+    import eventlet
+
+    eventlet.monkey_patch(socket=True, select=True, time=True, os=False, thread=False, subprocess=False)
 
 import logging
+import os
 import sys
 import signal
 from web.app import WandaApp
@@ -52,9 +56,14 @@ def initialize_camera():
     Returns:
         The initialized camera instance or None if initialization fails.
     """
+    camera = None
     try:
         # Create camera instance using factory
         camera = CameraFactory.create_camera()
+        capture_dir = os.environ.get("WANDA_CAPTURE_DIR")
+        if capture_dir:
+            camera.capture_dir = os.path.abspath(os.path.expanduser(capture_dir))
+            os.makedirs(camera.capture_dir, exist_ok=True)
         
         # Initialize the camera hardware
         camera.initialize()
@@ -77,7 +86,11 @@ def initialize_camera():
         print("="*60)
         print(f"\n{e}\n")
         print("="*60)
-        print("\nThe application will continue without camera functionality.")
+        if camera is not None:
+            try:
+                camera.cleanup()
+            except Exception:
+                logging.exception("Error cleaning up camera after failed startup")
         print("Please fix the hardware issue and restart the application.\n")
         return None
 
@@ -120,8 +133,8 @@ def main():
         print("Please fix the camera issue and restart the application.")
         sys.exit(1)
 
-    # Use wildcard CORS since Nginx proxies all requests from port 80
-    app = WandaApp(camera=camera, cors_origins=["*"])
+    origins = config.LOCAL_ORIGINS if config.LOCAL_MODE else ["*"]
+    app = WandaApp(camera=camera, cors_origins=origins)
     try:
         app.run()
     except Exception as e:

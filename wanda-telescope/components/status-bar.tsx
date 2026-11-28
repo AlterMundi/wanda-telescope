@@ -62,8 +62,9 @@ export function StatusBar() {
   const mountSocket = useWebSocket("/ws/mount")
   const sessionSocket = useWebSocket("/ws/session")
 
+  const cameraConnection = cameraSocket.socket
   useEffect(() => {
-    const { socket } = cameraSocket
+    const socket = cameraConnection
     if (!socket) return
 
     const handleStatus = (payload: Partial<CameraStatus>) => {
@@ -120,10 +121,11 @@ export function StatusBar() {
       socket.off("capture_complete", handleCaptureComplete)
       socket.off("capture_error", handleCaptureError)
     }
-  }, [cameraSocket.socket])
+  }, [cameraConnection])
 
+  const mountConnection = mountSocket.socket
   useEffect(() => {
-    const { socket } = mountSocket
+    const socket = mountConnection
     if (!socket) return
 
     const handleMountUpdate = (payload: MountStatusPayload) => {
@@ -147,10 +149,11 @@ export function StatusBar() {
       socket.off("tracking_stop", handleMountUpdate)
       socket.off("mount_error", handleMountUpdate)
     }
-  }, [mountSocket.socket])
+  }, [mountConnection])
 
+  const sessionConnection = sessionSocket.socket
   useEffect(() => {
-    const { socket } = sessionSocket
+    const socket = sessionConnection
     if (!socket) return
 
     const handleSessionUpdate = (payload: SessionStatusPayload) => {
@@ -176,7 +179,7 @@ export function StatusBar() {
       socket.off("session_complete", handleSessionUpdate)
       socket.off("session_error", handleSessionUpdate)
     }
-  }, [sessionSocket.socket])
+  }, [sessionConnection])
 
   const cameraConnectionLabel = useMemo(() => {
     if (cameraSocket.isConnected) return "Connected"

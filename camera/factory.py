@@ -4,7 +4,6 @@ Camera factory module for creating camera instances.
 import logging
 import subprocess
 import os
-from typing import Optional, Type
 
 try:
     import cv2
@@ -14,7 +13,10 @@ except ImportError:
 from .base import AbstractCamera
 from .implementations.mock_camera import MockCamera
 from .implementations.usb_camera import USBCamera
-from .implementations.pi_camera import PiCamera
+try:
+    from .implementations.pi_camera import PiCamera
+except ImportError:
+    PiCamera = None
 
 logger = logging.getLogger(__name__)
 
@@ -44,17 +46,28 @@ class CameraFactory:
         Raises:
             Exception: If camera initialization fails
         """
+        if os.environ.get("MOCK_CAMERA") == "1":
+            return MockCamera(use_webcam=False)
+
+        index = os.environ.get("WANDA_CAMERA_INDEX")
+        if index is not None:
+            if not index.isascii() or not index.isdecimal():
+                raise ValueError("WANDA_CAMERA_INDEX must be a non-negative integer")
+            return USBCamera(device_index=int(index))
+
         try:
             # First try to detect Raspberry Pi camera
             try:
                 import picamera2
+                if PiCamera is None:
+                    raise ImportError("PiCamera system bindings are not installed")
                 logger.info("Raspberry Pi camera detected")
                 return PiCamera()
             except (ImportError, ModuleNotFoundError):
                 logger.info("Raspberry Pi camera not available via picamera2")
                 
                 # Fallback: try using rpicam-still command
-                if CameraFactory._check_rpicam_camera():
+                if PiCamera is not None and CameraFactory._check_rpicam_camera():
                     try:
                         logger.info("Raspberry Pi camera detected via rpicam-still, attempting PiCamera initialization")
                         return PiCamera()
@@ -66,12 +79,13 @@ class CameraFactory:
                 if cv2 is None:
                     raise ImportError("cv2 not available")
                 cap = cv2.VideoCapture(0)
-                if cap.isOpened():
-                    ret, _ = cap.read()
+                try:
+                    detected = cap.isOpened() and cap.read()[0]
+                finally:
                     cap.release()
-                    if ret:
-                        logger.info("USB camera detected")
-                        return USBCamera()
+                if detected:
+                    logger.info("USB camera detected")
+                    return USBCamera()
             except Exception as e:
                 logger.warning(f"USB camera detection failed: {str(e)}")
             

@@ -445,7 +445,8 @@ class TestCaptureListing:
     def test_captures_list_success(self, client, app_instance):
         with patch("web.app.os.path.exists", return_value=True), \
              patch("web.app.os.path.isfile", return_value=True), \
-             patch("web.app.os.listdir", return_value=["img1.jpg", "img2.png"]):
+             patch("web.app.os.listdir", return_value=["img1.jpg", "img2.png"]), \
+             patch("web.app.os.path.getmtime", return_value=1):
             response = client.get("/api/captures")
 
         body = response.get_json()
@@ -465,7 +466,8 @@ class TestCaptureListing:
         """Test listing captures from a specific folder."""
         with patch("web.app.os.path.exists", return_value=True), \
              patch("web.app.os.path.isfile", side_effect=lambda p: p.endswith(".jpg")), \
-             patch("web.app.os.listdir", return_value=["img1.jpg", "img2.jpg", "subfolder"]):
+             patch("web.app.os.listdir", return_value=["img1.jpg", "img2.jpg", "subfolder"]), \
+             patch("web.app.os.path.getmtime", return_value=1):
             response = client.get("/api/captures?folder=test_session")
 
         body = response.get_json()

@@ -26,6 +26,7 @@ vi.mock("@/lib/hooks/useWebSocket", () => ({
 describe("CameraControls", () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    vi.mocked(triggerCapture).mockResolvedValue({ capture_status: "Capture complete", recording: false })
     vi.mocked(getCameraStatus).mockResolvedValue({
       mode: "photo",
       capture_status: "Idle",

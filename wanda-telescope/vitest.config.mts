@@ -1,15 +1,17 @@
 import { defineConfig } from "vitest/config"
+import react from "@vitejs/plugin-react"
 import path from "path"
 
 export default defineConfig({
+  plugins: [react()],
   test: {
     environment: "jsdom",
     globals: true,
-    setupFiles: [path.resolve(__dirname, "vitest.setup.ts")],
+    setupFiles: [path.resolve(import.meta.dirname, "vitest.setup.ts")],
     coverage: {
       provider: "v8",
       reporter: ["text", "lcov"],
-      reportsDirectory: path.resolve(__dirname, "coverage"),
+      reportsDirectory: path.resolve(import.meta.dirname, "coverage"),
       thresholds: {
         statements: 85,
         branches: 75,
@@ -20,7 +22,7 @@ export default defineConfig({
   },
   resolve: {
     alias: {
-      "@": path.resolve(__dirname, "."),
+      "@": path.resolve(import.meta.dirname, "."),
     },
   },
 })

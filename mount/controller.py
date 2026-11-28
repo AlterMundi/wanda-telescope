@@ -5,17 +5,6 @@ import logging
 import time
 from .factory import MountFactory
 
-# Try to import RPi.GPIO, fall back to mock if not available
-try:
-    import RPi.GPIO as GPIO
-    MOCK_GPIO = False
-    logging.getLogger(__name__).info("Using real RPi.GPIO library")
-except ImportError:
-    from dev_tools.mock_rpi_gpio import MockGPIO as GPIO
-    MOCK_GPIO = True
-    logging.getLogger(__name__).info("Using mock RPi.GPIO library (development mode)")
-
-
 logger = logging.getLogger(__name__)
 
 class MountController:
@@ -56,6 +45,8 @@ class MountController:
 
     def setup_gpio(self):
         """Configure GPIO pins for the stepper motor."""
+        import RPi.GPIO as GPIO
+
         logger.info(f"Setting up mount GPIO pins: {self.mount.motor_pins}")
         GPIO.setmode(GPIO.BCM)
         for pin in self.mount.motor_pins:
@@ -65,6 +56,8 @@ class MountController:
     
     def step_motor(self, clockwise=True):
         """Move the stepper motor one step in the specified direction."""
+        import RPi.GPIO as GPIO
+
         # Apply the current sequence to the motor
         logger.debug(f"Step {self.mount.current_step}: Applying sequence {self.mount.step_sequence[self.mount.current_step]}")
         for i in range(len(self.mount.motor_pins)):
@@ -113,6 +106,8 @@ class MountController:
     
     def turn_off_pins(self):
         """Turn off all motor pins."""
+        import RPi.GPIO as GPIO
+
         logger.info("Turning off all motor pins")
         for pin in self.mount.motor_pins:
             GPIO.output(pin, 0)

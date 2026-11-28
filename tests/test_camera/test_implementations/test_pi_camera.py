@@ -1,6 +1,9 @@
 import pytest
 import logging
 from unittest.mock import patch, PropertyMock
+pytest.importorskip("libcamera", reason="requires Raspberry Pi system bindings")
+pytest.importorskip("picamera2", reason="requires Raspberry Pi system bindings")
+
 from camera.implementations.pi_camera import PiCamera
 
 class TestPiCamera:

@@ -14,10 +14,13 @@ logger = logging.getLogger(__name__)
 class MockCamera(AbstractCamera):
     """Mock camera for development and testing."""
     
-    def __init__(self, capture_dir=None):
+    source = "mock"
+
+    def __init__(self, capture_dir=None, *, use_webcam=True):
         super().__init__()
         self.webcam = None
-        self._init_webcam()
+        if use_webcam:
+            self._init_webcam()
         # Add camera settings attributes needed by web app
         self.exposure_us = 100000  # Default exposure time in microseconds
         self.gain = 1.0  # Default gain value
@@ -50,6 +53,7 @@ class MockCamera(AbstractCamera):
             if self.webcam.isOpened():
                 logger.info("Mock camera: Using webcam for preview")
             else:
+                self.webcam.release()
                 self.webcam = None
                 logger.warning("Mock camera: Webcam not available, using random data")
         except Exception as e:

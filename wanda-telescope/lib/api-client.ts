@@ -115,6 +115,9 @@ export async function apiCall<T>(endpoint: string, options: ApiOptions = {}): Pr
 // ---------------------------------------------------------------------------
 
 export interface CameraStatus {
+  source?: "usb" | "pi" | "mock" | "unknown"
+  supports_manual_controls?: boolean
+  supports_raw?: boolean
   mode: string
   capture_status: string
   recording: boolean

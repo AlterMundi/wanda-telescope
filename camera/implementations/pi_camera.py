@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 class PiCamera(AbstractCamera):
     """Raspberry Pi camera implementation using picamera2."""
+    source = "pi"
     CAPTURE_MAX_ATTEMPTS = 3
     CAPTURE_RETRY_BACKOFF = 0.5  # seconds
     

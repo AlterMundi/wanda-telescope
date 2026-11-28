@@ -38,8 +38,10 @@ HOME_BASE = "/home/astro1/wanda_captures"
 CAPTURE_SUBDIR = "wanda_captures"
 
 # Web server settings
-HOST = '0.0.0.0'
-PORT = 5000
+LOCAL_MODE = os.environ.get("WANDA_LOCAL") == "1"
+HOST = "127.0.0.1" if LOCAL_MODE else "0.0.0.0"
+PORT = int(os.environ.get("WANDA_PORT", "5055" if LOCAL_MODE else "5000"))
+LOCAL_ORIGINS = ("http://127.0.0.1:3000", "http://localhost:3000")
 
 def load_camera_tuning():
     """Load camera tuning file if available."""

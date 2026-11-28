@@ -5,6 +5,8 @@ import { getSessionStatus, startSession, stopSession } from "@/lib/api-client"
 
 vi.mock("@/lib/api-client", () => ({
   getSessionStatus: vi.fn(),
+  getSessionConfig: vi.fn(async () => ({})),
+  getCameraStatus: vi.fn(async () => ({ exposure_seconds: 0.1 })),
   startSession: vi.fn(),
   stopSession: vi.fn(),
 }))

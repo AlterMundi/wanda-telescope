@@ -1,0 +1,23 @@
+# Run WANDA locally on macOS
+
+Use a camera that macOS exposes as a video input, such as a USB UVC webcam or an HDMI-to-UVC capture adapter. A Raspberry Pi CSI ribbon camera still needs a Raspberry Pi. Astronomy cameras that require a vendor SDK need their own adapter unless they provide a macOS video input.
+
+Install [Python 3.13](https://www.python.org/downloads/macos/) and [Node.js 24 LTS](https://nodejs.org/en/download) and check that `python3`, `node`, and `npm` are on your Terminal path. Python 3.12–3.14 and supported Node.js 22 releases are also accepted by the launcher. macOS 14 or newer is the baseline for the checked NumPy wheels.
+
+From the WANDA repository, connect the camera and run:
+
+```bash
+./scripts/run-local.sh 0
+```
+
+The first run installs dependencies into `.venv` and `wanda-telescope/node_modules` and builds the frontend. WANDA opens [http://127.0.0.1:3000](http://127.0.0.1:3000) once it has a camera and the two processes have started. Press **Ctrl+C** in the same Terminal to stop them. The launcher uses loopback ports 3000 and 5055.
+
+1. If macOS asks for camera access, allow it for the Terminal or Python launcher. Run the same command again if the first attempt ended while the permission prompt was open. Check **System Settings → Privacy & Security → Camera** if access was denied.
+2. Move something in front of the external lens and verify that the **Camera Feed** changes. If you see the built-in camera, stop WANDA and try `./scripts/run-local.sh 1`. AVFoundation assigns device indices for the set of connected devices. Use `system_profiler SPCameraDataType` to check whether macOS sees the device. If the device is busy, close the other camera application and restart WANDA.
+3. Click **Capture Image** and open the newest JPEG under **Recent Captures**. Files are written to `~/Pictures/WANDA`. Set `WANDA_CAPTURE_DIR` before launching to choose a different directory.
+
+On macOS, this USB route uses the camera's automatic exposure and saves JPEGs at the active video resolution. It can use WANDA's live preview, single still capture, and capture sessions. The mount runs in simulation. A Raspberry Pi camera can supply the sensor controls and RAW capabilities exposed by its own backend.
+
+Use `./scripts/run-local.sh --mock` for a synthetic feed and a separate capture directory. Use `./scripts/run-local.sh --setup` to rebuild after switching revisions. A camera index that fails to open exits with an error so it cannot silently show simulated footage.
+
+Apple documents [camera permissions on macOS](https://support.apple.com/guide/mac-help/control-access-to-your-camera-mchlf6d108da/mac). The [OpenCV AVFoundation implementation](https://github.com/opencv/opencv/blob/4.x/modules/videoio/src/cap_avfoundation_mac.mm) defines device ordering and supported controls.

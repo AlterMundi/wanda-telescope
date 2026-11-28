@@ -61,7 +61,6 @@ export function SessionControls() {
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
-  const [validationWarning, setValidationWarning] = useState<string | null>(null)
   const [cameraExposure, setCameraExposure] = useState<number>(1.0)
   const { socket, isConnected, isReconnecting } = useWebSocket("/ws/session")
 
@@ -88,13 +87,9 @@ export function SessionControls() {
   }, [])
 
   useEffect(() => {
-    syncStatus()
+    const initialFetch = setTimeout(syncStatus, 0)
+    return () => clearTimeout(initialFetch)
   }, [syncStatus])
-
-  useEffect(() => {
-    loadSessionConfig()
-    loadCameraExposure()
-  }, [])
 
   const loadSessionConfig = useCallback(async () => {
     try {
@@ -126,25 +121,18 @@ export function SessionControls() {
     }
   }, [])
 
-  const validateTimedMode = useCallback(() => {
-    if (form.sessionMode === "timed") {
-      const totalDurationSeconds = form.totalTimeHours * 3600
-      const minRequiredSeconds = form.totalImages * cameraExposure
-      if (totalDurationSeconds < minRequiredSeconds) {
-        const minHours = minRequiredSeconds / 3600
-        setValidationWarning(
-          `Duration too short! Minimum ${minHours.toFixed(2)} hours required for ${form.totalImages} images with ${cameraExposure.toFixed(1)}s exposure each.`
-        )
-        return false
-      }
-    }
-    setValidationWarning(null)
-    return true
-  }, [form.sessionMode, form.totalTimeHours, form.totalImages, cameraExposure])
-
   useEffect(() => {
-    validateTimedMode()
-  }, [validateTimedMode])
+    const initialFetch = setTimeout(() => {
+      loadSessionConfig()
+      loadCameraExposure()
+    }, 0)
+    return () => clearTimeout(initialFetch)
+  }, [loadCameraExposure, loadSessionConfig])
+
+  const minimumHours = form.totalImages * cameraExposure / 3600
+  const validationWarning = form.sessionMode === "timed" && form.totalTimeHours < minimumHours
+    ? `Duration too short! Minimum ${minimumHours.toFixed(2)} hours required for ${form.totalImages} images with ${cameraExposure.toFixed(1)}s exposure each.`
+    : null
 
   useEffect(() => {
     if (!socket) return
@@ -190,7 +178,7 @@ export function SessionControls() {
       socket.off("session_stop", handleEvent)
       socket.off("session_error", handleError)
     }
-  }, [socket])
+  }, [socket, syncStatus])
 
   const handleInputChange = (field: keyof SessionFormState) => (value: string | number | boolean) => {
     setForm((prev) => ({
@@ -224,7 +212,7 @@ export function SessionControls() {
   }, [form])
 
   const handleStartSession = useCallback(async () => {
-    if (!validateTimedMode()) {
+    if (validationWarning) {
       setErrorMessage("Please fix validation errors before starting session.")
       return
     }
@@ -246,7 +234,7 @@ export function SessionControls() {
     } finally {
       setIsSubmitting(false)
     }
-  }, [form, validateTimedMode])
+  }, [form, validationWarning])
 
   const handleStopSession = useCallback(async () => {
     setIsSubmitting(true)

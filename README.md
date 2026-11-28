@@ -4,7 +4,11 @@ An open-source Raspberry Pi-based astrophotography system featuring an equatoria
 
 ## Overview
 
-WANDA (World-wide Area Network for Distributed Astronomy) is a full-stack astrophotography system for Raspberry Pi featuring a modern **Next.js 14** frontend with **React 19** and a **Python Flask** backend with **Socket.IO**. It provides a comprehensive solution for controlling camera and equatorial mount systems for celestial object tracking, with real-time WebSocket updates, automated capture sessions, and production-ready deployment via Nginx reverse proxy.
+A WANDA (World-wide Area Network for Distributed Astronomy) node is a Raspberry Pi with a camera. The Python service runs on the node and controls the camera, optional equatorial mount, capture sessions and local image storage. The Next.js interface displays the live feed, sends commands and browses the node's captures. Networked sharing between nodes is planned. The [modernization audit](docs/MODERNIZATION.md) records the deployed architecture, the IPFS proposal and the validation plan.
+
+## Optional macOS bench test
+
+For an external USB camera that macOS recognizes as a video input, follow the [macOS setup and capture guide](docs/MACOS.md).
 
 ## Features
 
@@ -16,18 +20,18 @@ WANDA (World-wide Area Network for Distributed Astronomy) is a full-stack astrop
 - **State Preservation**: Non-intrusive camera operation with state restoration
 
 ### Software Architecture
-- **Modern Web Interface**: Next.js 14 with App Router and React 19 + TypeScript
+- **Modern Web Interface**: Next.js 16 with App Router and React 19 + TypeScript
 - **REST API Backend**: Flask-based API with comprehensive endpoint coverage
 - **Real-Time Updates**: WebSocket (Socket.IO) communication via 3 namespaces (`/ws/camera`, `/ws/mount`, `/ws/session`)
 - **Production Ready**: Nginx reverse proxy unifying frontend (port 3000) and backend (port 5000) on port 80
 - **Auto-Startup**: Systemd services for both frontend and backend automatically start on boot
-- **Concurrent Operations**: ThreadPoolExecutor and eventlet for non-blocking camera operations
+- **Concurrent Operations**: ThreadPoolExecutor for blocking capture and Socket.IO with native threads in local mode. The legacy Pi deployment uses Eventlet
 
 ### User Features
 - **Session Management**: Automated capture sessions with progress tracking and metadata export
-- **Live Preview**: MJPEG video streaming with histogram and focus assist overlays
+- **Live Preview**: MJPEG video streaming
 - **Capture Gallery**: Browse and download captured images
-- **Storage Management**: Automatic USB drive detection and fallback storage
+- **Storage Management**: Captures are written to the configured capture directory
 - **Responsive UI**: Modern glassmorphism design with dark theme
 
 ## Hardware Support
@@ -64,7 +68,7 @@ WANDA uses a decoupled architecture with separate frontend and backend services 
 │   │ wanda-frontend   │      │  wanda-backend       │   │
 │   │  (systemd)       │      │   (systemd)          │   │
 │   │                  │      │                      │   │
-│   │  Next.js 14      │◄────►│  Flask + SocketIO   │   │
+│   │  Next.js 16      │◄────►│  Flask + SocketIO   │   │
 │   │  React 19        │ REST │  Python 3.11+        │   │
 │   │  TypeScript      │ WS   │  Eventlet            │   │
 │   │  shadcn/ui       │      │  ThreadPoolExecutor  │   │
@@ -130,8 +134,8 @@ rpicam-still --list-cameras
 # Install Python and camera libraries
 sudo apt install -y git python3-libcamera python3-picamera2 python3-pip python3-venv
 
-# Install Node.js 20.x (required for Next.js)
-curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+# Install Node.js 24.x LTS (frontend runtime)
+curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
 sudo apt install -y nodejs
 
 # Install Nginx
@@ -139,7 +143,7 @@ sudo apt install -y nginx
 
 # Verify installations
 python3 --version  # Should be 3.11+
-node --version     # Should be v20.x
+node --version     # Should be v24.x
 nginx -v          # Should be 1.18+
 ```
 
@@ -293,16 +297,16 @@ npm run dev  # Runs on port 3000
 The web interface is a standalone Next.js application located in `wanda-telescope/`:
 
 #### Technology Stack
-- **Next.js 14.2.25** with App Router
-- **React 18.2** (compatible with React 19 features) with TypeScript 5.6
+- **Next.js 16** with App Router
+- **React 19** with TypeScript
 - **Tailwind CSS 3.4** + **shadcn/ui** components (Radix UI primitives)
-- **Socket.IO Client 4.7** for WebSocket communication
-- **Vitest 2.1** + Testing Library for component testing
+- **Socket.IO Client 4.8** for WebSocket communication
+- **Vitest 5** + Testing Library for component testing
 - **Lucide React** for icons
 
 #### Key Features
 - **Real-time Updates**: WebSocket integration for live camera/mount status
-- **Live Preview**: MJPEG stream with histogram and focus assist overlays
+- **Live Preview**: MJPEG video streaming
 - **Camera Controls**: Exposure, ISO, gain, and capture settings
 - **Mount Controls**: Tracking start/stop and speed adjustments
 - **Session Management**: Automated capture with progress tracking
@@ -355,25 +359,17 @@ pytest tests/ --cov=camera.implementations --cov=camera.factory --cov=main --cov
 
 ```
 
-### Development Environment
+### Local test environment
+
 ```bash
-# Create virtual environment with system package access
-# (Required for picamera2 on Raspberry Pi)
-python3 -m venv --system-site-packages venv
-source venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Install development dependencies
-pip install pytest pytest-cov
-
-# Run Flask backend
-python main.py
-
-# (optional) start Next.js frontend in another terminal
-# cd wanda-telescope && npm run dev
+./scripts/run-local.sh --setup
+.venv/bin/python -m pip install -r requirements-test.txt
+WANDA_LOCAL=1 .venv/bin/python -m pytest
+npm --prefix wanda-telescope run lint
+npm --prefix wanda-telescope test -- --run
 ```
+
+The Pi camera test module requires the Raspberry Pi system bindings. Run it on the Pi using its hardware profile.
 
 ## Project Structure
 
@@ -536,7 +532,7 @@ sudo systemctl disable wanda-frontend.service
 
 ### Backend Concurrency Fix
 
-The Flask backend uses **selective eventlet monkey patching** to prevent deadlocks:
+The legacy Raspberry Pi service uses selective Eventlet monkey patching. Local macOS and Linux launch use native threads.
 
 ```python
 # main.py (lines 5-8)

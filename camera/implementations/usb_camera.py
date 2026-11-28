@@ -5,6 +5,8 @@ import cv2
 import numpy as np
 import math
 import logging
+import sys
+import threading
 import time
 from typing import Tuple, Optional, Any, Dict
 
@@ -18,10 +20,16 @@ logger = logging.getLogger(__name__)
 class USBCamera(AbstractCamera):
     """USB camera implementation using OpenCV."""
     
-    def __init__(self, capture_dir=None):
+    source = "usb"
+    supports_raw = False
+
+    def __init__(self, capture_dir=None, *, device_index=0):
         """Initialize the USB camera."""
         super().__init__()  # This will set self.started = False
         self.camera = None
+        self.device_index = device_index
+        self.supports_manual_controls = sys.platform != "darwin"
+        self._capture_lock = threading.RLock()
         self.is_recording = False
         self.video_writer = None
         self.status = "USB camera initialized"
@@ -47,7 +55,7 @@ class USBCamera(AbstractCamera):
         super().save_original_state()
         
         # Save hardware-specific state
-        if self.camera and self.camera.isOpened():
+        if self.supports_manual_controls and self.camera and self.camera.isOpened():
             try:
                 self._original_hardware_state = {
                     'brightness': self.camera.get(cv2.CAP_PROP_BRIGHTNESS),
@@ -81,9 +89,18 @@ class USBCamera(AbstractCamera):
         """Initialize the USB camera hardware."""
         logger.info("USB camera: initialize()")
         try:
-            self.camera = cv2.VideoCapture(0)
+            if self.supports_manual_controls:
+                self.camera = cv2.VideoCapture(self.device_index)
+            else:
+                self.camera = cv2.VideoCapture(self.device_index, cv2.CAP_AVFOUNDATION)
             if not self.camera.isOpened():
-                raise Exception("Failed to open USB camera")
+                raise RuntimeError(f"Failed to open USB camera at index {self.device_index}")
+            if not self.supports_manual_controls:
+                ready, frame = self.camera.read()
+                if not ready or frame is None:
+                    raise RuntimeError(f"No video from USB camera at index {self.device_index}")
+                self.status = "USB camera ready"
+                return
             # Force MJPG format to get higher resolutions
             self.camera.set(cv2.CAP_PROP_FOURCC, fourcc('M','J','P','G'))
             # Force 1280x720 resolution
@@ -99,6 +116,9 @@ class USBCamera(AbstractCamera):
             
             self.status = "USB camera ready"
         except Exception as e:
+            if self.camera is not None:
+                self.camera.release()
+                self.camera = None
             self.status = f"USB camera error: {str(e)}"
             raise
     
@@ -185,14 +205,15 @@ class USBCamera(AbstractCamera):
     def stop(self):
         """Stop the camera."""
         logger.info("USB camera: stop()")
-        if self.is_recording:
-            self.stop_recording()
-        if self.camera:
-            self.camera.release()
-            self.camera = None
-        self.started = False
-        self.status = "USB camera stopped"
-    
+        with self._capture_lock:
+            if self.is_recording:
+                self.stop_recording()
+            if self.camera:
+                self.camera.release()
+                self.camera = None
+            self.started = False
+            self.status = "USB camera stopped"
+
     def start_recording(self, filename):
         """Start video recording."""
         logger.info(f"USB camera: start_recording({filename})")
@@ -222,37 +243,29 @@ class USBCamera(AbstractCamera):
         self.status = "Recording stopped"
     
     def capture_array(self):
-        """Capture a frame as a numpy array."""
-        logger.info("USB camera: capture_array()")
-        if not self.camera:
-            raise Exception("Camera not initialized")
-        
-        # Skip frames if needed for performance
-        for _ in range(self.skip_frames):
-            self.camera.grab()
-        
-        ret, frame = self.camera.read()
-        if not ret:
-            raise Exception("Failed to capture frame")
-        
-        print(f"[DEBUG] Captured frame shape: {frame.shape}")
-        # Flip the frame horizontally to correct mirroring
-        frame = cv2.flip(frame, 1)
-        
-        if self.is_recording and self.video_writer:
-            self.video_writer.write(frame)
-        
-        if self.use_digital_gain and self.digital_gain > 1.0:
-            frame = frame * self.digital_gain
-        
-        return frame
-    
+        """Read one BGR frame, serialized across preview and capture requests."""
+        with self._capture_lock:
+            if not self.camera:
+                raise RuntimeError("Camera not initialized")
+            for _ in range(self.skip_frames):
+                self.camera.grab()
+            ret, frame = self.camera.read()
+            if not ret or frame is None:
+                raise RuntimeError("Failed to capture frame")
+            if self.supports_manual_controls:
+                frame = cv2.flip(frame, 1)
+            if self.is_recording and self.video_writer:
+                self.video_writer.write(frame)
+            if self.use_digital_gain and self.digital_gain > 1.0:
+                frame = np.clip(frame * self.digital_gain, 0, 255).astype(np.uint8)
+            return frame
+
     def capture_file(self, filename):
-        """Capture a still image to a file."""
-        logger.info(f"USB camera: capture_file({filename})")
+        """Capture a JPEG and report write failures to the caller."""
         frame = self.capture_array()
-        cv2.imwrite(filename, frame)
-    
+        if not cv2.imwrite(filename, frame):
+            raise OSError(f"Could not write {filename}")
+
     def cleanup(self):
         """Clean up camera resources."""
         logger.info("USB camera: cleanup()")
@@ -362,7 +375,7 @@ class USBCamera(AbstractCamera):
         """
         return self.exposure_us
     
-    def set_exposure_us(self, us):
+    def set_exposure_us(self, us, gain=None):
         """Set the exposure time in microseconds.
         
         Args:
@@ -370,8 +383,11 @@ class USBCamera(AbstractCamera):
         """
         if not self.camera:
             raise Exception("Camera not initialized")
-        self.exposure_us = us
-        self.camera.set(cv2.CAP_PROP_EXPOSURE, us / 1000)  # Convert us to ms for OpenCV
+        if self.supports_manual_controls:
+            self.exposure_us = us
+            if gain is not None:
+                self.gain = gain
+            self.camera.set(cv2.CAP_PROP_EXPOSURE, us / 1000)
     
     def set_performance_mode(self, mode):
         """Set the performance mode.
@@ -395,6 +411,11 @@ class USBCamera(AbstractCamera):
         if not self.camera:
             raise Exception("Camera not initialized")
         
+        self.use_digital_gain = self.night_vision_mode
+        self.digital_gain = self.night_vision_intensity if self.night_vision_mode else 1.0
+        if not self.supports_manual_controls:
+            return
+
         # Try multiple approaches for exposure control
         exposure_set = False
         
@@ -441,18 +462,6 @@ class USBCamera(AbstractCamera):
             except Exception as e:
                 logger.warning(f"Brightness setting failed: {e}")
         
-        # Handle night vision mode (combines digital gain functionality)
-        if hasattr(self, 'night_vision_mode') and self.night_vision_mode:
-            # Enable digital gain with night vision intensity
-            self.use_digital_gain = True
-            self.digital_gain = self.night_vision_intensity
-            logger.info(f"Enabled night vision mode with intensity {self.night_vision_intensity}")
-        else:
-            # Disable digital gain if night vision is off
-            self.use_digital_gain = False
-            self.digital_gain = 1.0
-            logger.info("Disabled night vision mode")
-        
         # Verify settings were applied (for debugging)
         try:
             actual_exposure = self.camera.get(cv2.CAP_PROP_EXPOSURE)
@@ -471,13 +480,9 @@ class USBCamera(AbstractCamera):
         try:
             frame = self.capture_array()
             if frame is not None:
-                # Apply digital gain if enabled
-                if self.use_digital_gain and self.digital_gain > 1.0:
-                    frame = frame * self.digital_gain
-                
-                # Convert to JPEG
-                _, jpeg = cv2.imencode('.jpg', frame)
-                return jpeg.tobytes()
+                success, jpeg = cv2.imencode('.jpg', frame)
+                if success:
+                    return jpeg.tobytes()
         except Exception as e:
             logger.error(f"Error getting frame: {e}")
         return None
@@ -489,18 +494,10 @@ class USBCamera(AbstractCamera):
             bool: True if capture was successful
         """
         try:
-            self.capture_status = "Capturing..."
-            frame = self.capture_array()
-            
-            # Apply digital gain if enabled
-            if self.use_digital_gain and self.digital_gain > 1.0:
-                frame = frame * self.digital_gain
-            
-            # Save the image with sequential numbering
-            filename = self.get_next_capture_filename()
-            cv2.imwrite(filename, frame)
-            
-            self.capture_status = "Capture complete"
+            with self._capture_lock:
+                self.capture_status = "Capturing..."
+                self.capture_file(self.get_next_capture_filename())
+                self.capture_status = "Capture complete"
             return True
         except Exception as e:
             self.capture_status = f"Capture failed: {str(e)}"
@@ -532,4 +529,4 @@ class USBCamera(AbstractCamera):
             return True
         except Exception as e:
             logger.error(f"Error stopping video: {e}")
-            return False 
+            return False

@@ -18,14 +18,13 @@ export default function HomePage() {
             <img src="/favicon.ico" alt="WANDA" width={32} height={32} className="rounded" />
             <div>
               <h1 className="text-lg font-semibold">WANDA Telescope Control</h1>
-              <p className="text-xs text-muted-foreground">Raspberry Pi 5 • Flask API • Next.js UI</p>
             </div>
           </div>
         </div>
       </header>
 
       <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-6 py-6">
-        <section className="grid gap-6 md:grid-cols-[1.6fr_1fr]">
+        <section className="grid gap-6 md:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
           <div className="flex flex-col gap-6">
             <div className="flex flex-col rounded-xl border border-border bg-card shadow-sm">
               <div className="border-b border-border px-6 py-4">

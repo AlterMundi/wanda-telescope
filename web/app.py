@@ -3,7 +3,6 @@ Web application for Wanda astrophotography system.
 Provides a REST API, MJPEG video feed, and Socket.IO for the Next.js frontend.
 """
 import concurrent.futures
-import eventlet
 import json
 import logging
 import os
@@ -80,6 +79,8 @@ class WandaApp:
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
 
         self.app = Flask(__name__)
+        if config.LOCAL_MODE:
+            self.app.config["TRUSTED_HOSTS"] = ["127.0.0.1", "localhost"]
 
         self._cors_origins = list(cors_origins) if cors_origins else ["http://localhost:3000"]
         CORS(self.app, origins=self._cors_origins)
@@ -87,7 +88,7 @@ class WandaApp:
         socketio = SocketIO(
             self.app,
             cors_allowed_origins=self._cors_origins,
-            async_mode="eventlet",
+            async_mode="threading" if config.LOCAL_MODE else "eventlet",
         )
         socketio.camera_ref = self.camera  # type: ignore[attr-defined]
         socketio.mount_ref = self.mount    # type: ignore[attr-defined]
@@ -97,7 +98,8 @@ class WandaApp:
         socketio.on_namespace(MountNamespace(MountNamespace.namespace))
         socketio.on_namespace(SessionNamespace(SessionNamespace.namespace))
 
-        self.app.after_request(self._inject_default_cors_headers)  # type: ignore[arg-type]
+        if not config.LOCAL_MODE:
+            self.app.after_request(self._inject_default_cors_headers)  # type: ignore[arg-type]
 
         self._register_routes()
         logger.info("REST web application initialized with Socket.IO")
@@ -113,18 +115,24 @@ class WandaApp:
         """Run the web application."""
         try:
             logger.info("Starting web server on %s:%s", config.HOST, config.PORT)
-            socketio.run(self.app, host=config.HOST, port=config.PORT)  # type: ignore[union-attr]
-        except Exception as exc:  # pragma: no cover - defensive logging
-            logger.error("Error in web server: %s", exc)
+            options = {"allow_unsafe_werkzeug": True} if config.LOCAL_MODE else {}
+            socketio.run(self.app, host=config.HOST, port=config.PORT, **options)  # type: ignore[union-attr]
         finally:
             self.cleanup()
 
     def cleanup(self):
         """Clean up resources when shutting down."""
         logger.info("Application shutting down, cleaning up resources...")
-        self.camera.cleanup()
-        self.mount.cleanup()
         self.session_controller.cleanup()
+        self._executor.shutdown()
+        try:
+            if getattr(self.camera, "started", False):
+                self.camera.restore_original_state()
+        finally:
+            try:
+                self.camera.cleanup()
+            finally:
+                self.mount.cleanup()
         logger.info("Application shutdown complete")
 
     # ------------------------------------------------------------------
@@ -182,6 +190,14 @@ class WandaApp:
 
             exposure_seconds = payload.get("exposure_seconds")
             iso_value = payload.get("iso")
+
+            if (exposure_seconds is not None or iso_value is not None) and getattr(
+                self.camera, "supports_manual_controls", True
+            ) is False:
+                return error_response(code="UNSUPPORTED_CONTROL", message="This camera uses automatic exposure.")
+
+            if payload.get("save_raw") and getattr(self.camera, "supports_raw", True) is False:
+                return error_response(code="UNSUPPORTED_CONTROL", message="This camera saves JPEG captures.")
 
             exposure_us: Optional[int] = None
             gain: Optional[float] = None
@@ -257,7 +273,7 @@ class WandaApp:
                 "recording": True
             })
             
-            # Run blocking camera capture in thread pool to avoid blocking eventlet
+            # Keep blocking camera capture off the request server’s event loop on Pi.
             # Timeout based on exposure time + 30 second buffer
             exposure = getattr(self.camera, "exposure_seconds", 1.0)
             timeout = max(exposure + 30, 60)  # At least 60 seconds
@@ -265,9 +281,12 @@ class WandaApp:
             success = future.result(timeout=timeout)
 
             if not success:
+                capture_status = getattr(self.camera, "capture_status", "")
+                message = capture_status if capture_status.startswith("Capture failed:") else "Unable to capture image"
+                broadcast_capture_event("capture_error", {"error": message})
                 return error_response(
                     code="CAPTURE_FAILED",
-                    message="Unable to capture image",
+                    message=message,
                     http_status=500,
                 )
 
@@ -658,31 +677,36 @@ class WandaApp:
             )
 
     # ------------------------------------------------------------------
-    # Video feed (unchanged behaviour)
+    # Video feed
     # ------------------------------------------------------------------
     def _video_feed(self):
+        first_frame = self.camera.get_frame()
+        if not first_frame:
+            return error_response(
+                code="PREVIEW_UNAVAILABLE", message="Camera feed unavailable", http_status=503
+            )
+
         def generate():
-            while True:
-                try:
-                    frame_data = self.camera.get_frame()
-                    if frame_data is not None:
-                        yield (
-                            b"--frame\r\n"
-                            b"Content-Type: image/jpeg\r\n\r\n" + frame_data + b"\r\n"
-                        )
-                    else:
-                        yield (
-                            b"--frame\r\n"
-                            b"Content-Type: image/jpeg\r\n\r\n" + b"" + b"\r\n"
-                        )
-                except Exception as exc:  # pragma: no cover - generator resilience
-                    logger.error("Video feed error: %s", exc)
-                    break
+            frame = first_frame
+            while frame:
+                yield (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(frame)}\r\n\r\n".encode("ascii")
+                    + frame
+                    + b"\r\n"
+                )
                 time.sleep(0.1)
+                try:
+                    frame = self.camera.get_frame()
+                except Exception as exc:
+                    logger.warning("Video feed ended: %s", exc)
+                    break
 
         return Response(
             generate(),
             mimetype="multipart/x-mixed-replace; boundary=frame",
+            headers={"Cache-Control": "no-store"},
         )
 
     # ------------------------------------------------------------------
@@ -750,7 +774,11 @@ class WandaApp:
 
 
 def build_camera_status_payload(camera) -> Dict[str, Any]:
+    source = getattr(camera, "source", None)
     return {
+        "source": source if isinstance(source, str) else "unknown",
+        "supports_manual_controls": getattr(camera, "supports_manual_controls", True) is not False,
+        "supports_raw": getattr(camera, "supports_raw", True) is not False,
         "mode": getattr(camera, "mode", "still"),
         "capture_status": getattr(camera, "capture_status", "Idle"),
         "recording": getattr(camera, "recording", False),

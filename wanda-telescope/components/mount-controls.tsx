@@ -69,7 +69,8 @@ export function MountControls() {
   }, [])
 
   useEffect(() => {
-    syncStatus()
+    const initialFetch = setTimeout(syncStatus, 0)
+    return () => clearTimeout(initialFetch)
   }, [syncStatus])
 
   useEffect(() => {
