@@ -11,7 +11,7 @@ from camera.pi_still import save_still_evidence
 from dev_tools.export_pi_observation import export_pi_observation
 from utils.observation import OBSERVATORY_PREFIX, manifest_bytes
 from web.observation_access import ObservationAccess
-from web.observation_archive import create_archive_app
+from web.observation_archive import REVISION_HEADER, create_archive_app
 
 
 BUNDLE = Path(__file__).resolve().parents[1] / "fixtures/observations/fixed-night-v1"
@@ -51,15 +51,28 @@ def test_archive_auth_covers_manifest_media_and_ranges_without_assuming_live_sta
         assert denied.status_code == 403
         assert "ETag" not in denied.headers and "Content-Range" not in denied.headers
 
-    state = get("/status", "reader").get_json()["data"]
+    status = get("/status", "reader")
+    assert status.headers[REVISION_HEADER] == revision
+    state = status.get_json()["data"]
     assert state["availability"] == "archived" and state["camera_ready"] is False
     assert state["observation_revision"] == revision
     assert state["mode"] == "fixture"
     assert get("/latest", "reader").get_json()["data"] == observation
-    assert get("/latest.json", "reader").data == manifest
+    pinned = {REVISION_HEADER: revision}
+    document = get("/latest.json", "reader", **pinned)
+    assert document.data == manifest and document.headers[REVISION_HEADER] == revision
     assert get(path, "reader").data == expected
-    ranged = get(path, "reader", Range="bytes=0-5")
+    ranged = get(path, "reader", Range="bytes=0-5", **pinned)
     assert ranged.status_code == 206 and ranged.data == expected[:6]
+    assert ranged.headers[REVISION_HEADER] == revision
+    assert ranged.headers["ETag"] == f'"{image["sha256"]}"'
+    conditional = get(path, "reader", **{"If-None-Match": ranged.headers["ETag"], **pinned})
+    assert conditional.status_code == 304 and conditional.headers[REVISION_HEADER] == revision
+    bad = get("/latest.json", "reader", **{REVISION_HEADER: revision + ", " + revision})
+    assert bad.status_code == 400 and bad.get_json()["code"] == "BAD_OBSERVATION_REVISION"
+    stale = get(path, "reader", Range="bytes=0-5", **{REVISION_HEADER: "0" * 64})
+    assert stale.status_code == 409 and stale.get_json()["code"] == "OBSERVATION_CHANGED"
+    assert REVISION_HEADER not in stale.headers and "ETag" not in stale.headers
     assert get("/preview", "reader").status_code == 404
     assert get("/capture", "reader").status_code == 404
     assert client.post(OBSERVATORY_PREFIX + "/capture", headers={"X-Test-Identity": "reader"}).status_code == 404
@@ -67,7 +80,8 @@ def test_archive_auth_covers_manifest_media_and_ranges_without_assuming_live_sta
     image_path.write_bytes(b"on-disk change")
     assert get(path, "reader").data == expected
     active.clear()
-    assert get(path, "reader", **{"If-None-Match": f'"{image["sha256"]}"'}).status_code == 403
+    revoked = get(path, "reader", **{"If-None-Match": f'"{image["sha256"]}"', REVISION_HEADER: "0" * 64})
+    assert revoked.status_code == 403 and REVISION_HEADER not in revoked.headers
 
 
 def test_archive_refuses_wrong_revision_node_and_image(tmp_path):

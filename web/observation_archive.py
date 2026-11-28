@@ -5,7 +5,7 @@ import logging
 import sqlite3
 from threading import Lock
 
-from flask import Flask, Response, send_file
+from flask import Flask, Response, abort, make_response, request, send_file
 from PIL import Image
 
 from utils.observation import OBSERVATION_ID, OBSERVATORY_PREFIX, SHA256_HEX
@@ -16,6 +16,7 @@ from web.observation_capture import CAPTURE_PATH, CaptureJournal, register_captu
 
 
 logger = logging.getLogger(__name__)
+REVISION_HEADER = "Wanda-Observation-Revision"
 
 
 class ArchiveSelectionUnavailable(Exception):
@@ -71,10 +72,24 @@ def create_archive_app(bundle, *, node_id, revision, authorize, journal=None, re
     def unavailable(_error):
         return error_response(code="OBSERVATION_SELECTION_UNAVAILABLE", message="Selected observation unavailable", http_status=503)
 
+    def checked_snapshot():
+        wanted = request.headers.get(REVISION_HEADER)
+        if wanted is not None and not SHA256_HEX.fullmatch(wanted):
+            abort(make_response(error_response(code="BAD_OBSERVATION_REVISION", message="Expected one exact observation revision")))
+        selected = snapshot()
+        if wanted is not None and wanted != selected[0]:
+            abort(make_response(error_response(code="OBSERVATION_CHANGED", message="Read the current observation selection", http_status=409)))
+        return selected
+
+    def with_revision(response, selected_revision):
+        response = make_response(response)
+        response.headers[REVISION_HEADER] = selected_revision
+        return response
+
     @app.get(OBSERVATORY_PREFIX + "/status")
     def archive_status():
-        selected_revision, _, observation, _ = snapshot()
-        return success_response({
+        selected_revision, _, observation, _ = checked_snapshot()
+        return with_revision(success_response({
             "schema": "wanda.node-status/v1",
             "node_id": node_id, "latest_capture_id": observation["capture_id"],
             "observation_revision": selected_revision, "camera_ready": False, "availability": "archived",
@@ -83,22 +98,25 @@ def create_archive_app(bundle, *, node_id, revision, authorize, journal=None, re
                 "id": observation.get("session_id"), "state": "unknown",
                 "completed_images": None, "total_images": None,
             },
-        })
+        }), selected_revision)
 
     @app.get(OBSERVATORY_PREFIX + "/latest")
     def archive_latest():
-        return success_response(snapshot()[2])
+        selected_revision, _, observation, _ = checked_snapshot()
+        return with_revision(success_response(observation), selected_revision)
 
     @app.get(OBSERVATORY_PREFIX + "/latest.json")
     def archive_manifest():
-        return Response(snapshot()[1], mimetype="application/json")
+        selected_revision, manifest, _, _ = checked_snapshot()
+        return with_revision(Response(manifest, mimetype="application/json"), selected_revision)
 
     @app.get(OBSERVATORY_PREFIX + "/media/<name>")
     def archive_media(name):
-        _, _, observation, contents = snapshot()
+        selected_revision, _, observation, contents = checked_snapshot()
         image = observation["image"]
         if image["path"] != "media/" + name:
             return error_response(code="UNKNOWN_MEDIA", message="Unknown observation image", http_status=404)
-        return send_file(BytesIO(contents), mimetype="image/jpeg", conditional=True, etag=image["sha256"])
+        response = send_file(BytesIO(contents), mimetype="image/jpeg", conditional=True, etag=image["sha256"])
+        return with_revision(response, selected_revision)
 
     return app

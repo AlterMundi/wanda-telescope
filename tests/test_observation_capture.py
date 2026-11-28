@@ -16,7 +16,7 @@ from werkzeug.serving import make_server
 from camera.pi_still import PiStillBusy, save_still_evidence
 from utils.observation import OBSERVATORY_PREFIX
 from web.observation_access import ObservationAccess
-from web.observation_archive import create_archive_app
+from web.observation_archive import REVISION_HEADER, create_archive_app
 from web.observation_capture import CAPTURE_PATH, CaptureConflict, CaptureJournal, pi_still_recorder
 
 
@@ -308,8 +308,11 @@ def test_owner_selects_a_verified_capture_for_running_readers_and_current_admiss
     one = protected_app(store, recorder(camera), auth).test_client()
     two = protected_app(store, recorder(camera), auth).test_client()
 
-    def read(client, name, actor):
-        return client.get(OBSERVATORY_PREFIX + name, headers={"X-Test-Actor": actor})
+    def read(client, name, actor, revision=None):
+        headers = {"X-Test-Actor": actor}
+        if revision is not None:
+            headers[REVISION_HEADER] = revision
+        return client.get(OBSERVATORY_PREFIX + name, headers=headers)
 
     receipt = trigger(one).get_json()["data"]
     revision = receipt["observation_revision"]
@@ -327,14 +330,19 @@ def test_owner_selects_a_verified_capture_for_running_readers_and_current_admiss
     old_media = "/" + json.loads(MANIFEST)["image"]["path"]
     for client, actor in ((one, "reader-one"), (two, "reader-two")):
         status = read(client, "/status", actor).get_json()["data"]
-        manifest = read(client, "/latest.json", actor).data
-        observation = json.loads(manifest)
+        stale = read(client, "/latest.json", actor, REVISION)
+        assert stale.status_code == 409 and stale.get_json()["code"] == "OBSERVATION_CHANGED"
+        manifest = read(client, "/latest.json", actor, revision)
+        observation = manifest.get_json()
         media_path = "/" + observation["image"]["path"]
-        assert status["observation_revision"] == sha256(manifest).hexdigest() == revision
+        assert status["observation_revision"] == sha256(manifest.data).hexdigest() == revision
         assert status["latest_capture_id"] == receipt["capture_id"] == observation["capture_id"]
-        assert sha256(read(client, media_path, actor).data).hexdigest() == observation["image"]["sha256"]
+        image = read(client, media_path, actor, revision)
+        assert image.headers[REVISION_HEADER] == revision
+        assert sha256(image.data).hexdigest() == observation["image"]["sha256"]
         assert read(client, media_path, "stranger").status_code == 403
         assert read(client, old_media, actor).status_code == 404
+        assert read(client, old_media, actor, REVISION).status_code == 409
 
     assert trigger(two).get_json()["data"] == receipt  # The old exact request can still be read or replayed.
     assert trigger(two, request_id="stale-base").get_json()["code"] == "OBSERVATION_CHANGED"

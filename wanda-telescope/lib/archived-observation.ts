@@ -1,6 +1,13 @@
 const endpoint = "/observation-data"
 const sha256 = /^[a-f0-9]{64}$/
 const observationId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/
+const revisionHeader = "Wanda-Observation-Revision"
+
+class ArchiveSelectionChanged extends Error {
+  constructor() {
+    super("The selected observation changed. Refresh to load the current archive.")
+  }
+}
 
 function dataObject(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -13,11 +20,13 @@ function measured(value: unknown) {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null
 }
 
-async function readArchive(path: string, signal: AbortSignal) {
-  const response = await fetch(`${endpoint}/${path}`, { cache: "no-store", signal })
+async function readArchive(path: string, signal: AbortSignal, revision?: string) {
+  const headers = revision ? { [revisionHeader]: revision } : undefined
+  const response = await fetch(`${endpoint}/${path}`, { cache: "no-store", signal, headers })
   if (response.status === 401) throw new Error("Sign in through the authorized Home link to view this observation.")
   if (response.status === 403) throw new Error("Your account does not have permission to view this observation.")
   if (response.status === 404) throw new Error("No archived observation is available on this WANDA instance.")
+  if (revision && response.status === 409) throw new ArchiveSelectionChanged()
   if (!response.ok) throw new Error("The archive is temporarily unavailable.")
   return response
 }
@@ -31,17 +40,35 @@ export async function loadArchivedObservation(signal: AbortSignal) {
   if (!window.isSecureContext || !crypto.subtle) {
     throw new Error("Open WANDA through its secure address to verify an observation.")
   }
+  try {
+    return await loadSelection(signal)
+  } catch (error) {
+    if (!(error instanceof ArchiveSelectionChanged) || signal.aborted) throw error
+    return loadSelection(signal)
+  }
+}
 
-  const status = dataObject(dataObject(await (await readArchive("status", signal)).json()).data)
+async function loadSelection(signal: AbortSignal) {
+  const statusResponse = await readArchive("status", signal)
+  const status = dataObject(dataObject(await statusResponse.json()).data)
   if (
     status.schema !== "wanda.node-status/v1" || status.availability !== "archived" ||
     status.camera_ready !== false || typeof status.observation_revision !== "string" ||
     !sha256.test(status.observation_revision)
   ) throw new Error("WANDA returned an invalid archive status.")
   const revision = status.observation_revision
-  const manifest = await (await readArchive("latest.json", signal)).arrayBuffer()
+  const revisionAware = statusResponse.headers.has(revisionHeader)
+  if (revisionAware && statusResponse.headers.get(revisionHeader) !== revision) {
+    throw new Error("WANDA returned an invalid archive revision.")
+  }
+  const manifestResponse = await readArchive("latest.json", signal, revision)
+  if (revisionAware && manifestResponse.headers.get(revisionHeader) !== revision) {
+    throw new Error("WANDA returned an invalid archive revision.")
+  }
+  const manifest = await manifestResponse.arrayBuffer()
   if (await digest(manifest) !== revision) {
-    throw new Error("The selected observation changed. Refresh to load the current archive.")
+    if (!revisionAware) throw new Error("The selected observation changed. Refresh to load the current archive.")
+    throw new Error("The archive manifest did not match its verified revision.")
   }
 
   const observation = dataObject(JSON.parse(new TextDecoder().decode(manifest)))
@@ -63,7 +90,11 @@ export async function loadArchivedObservation(signal: AbortSignal) {
     typeof height !== "number" || !Number.isSafeInteger(height) || height <= 0
   ) throw new Error("WANDA returned an invalid archive manifest.")
 
-  const jpeg = await (await readArchive(image.path, signal)).arrayBuffer()
+  const jpegResponse = await readArchive(image.path, signal, revision)
+  if (revisionAware && jpegResponse.headers.get(revisionHeader) !== revision) {
+    throw new Error("WANDA returned an invalid archive revision.")
+  }
+  const jpeg = await jpegResponse.arrayBuffer()
   if (jpeg.byteLength !== bytes || await digest(jpeg) !== imageDigest) {
     throw new Error("The archived JPEG did not match its verified manifest.")
   }

@@ -109,6 +109,26 @@ protects status, both manifest forms and all media requests, including
 conditional and range reads. Responses use `Cache-Control: private, no-store`.
 Use the application's existing Home authority for a receiving deployment.
 
+### Keep one revision across a read
+
+For an authenticated multi-request read, fetch `/status` and retain its
+`observation_revision`. Send that value as `Wanda-Observation-Revision` on
+the manifest and media requests. Each successful response identifies the
+snapshot it served in the same header. The body remains independently
+verifiable by the SHA-256 values in the status and manifest. The JPEG's
+standard `ETag` identifies its own bytes and continues to work for range and
+conditional reads.
+
+When the owner changes the selection between requests, the archive returns
+`409 OBSERVATION_CHANGED` for the prior revision. Begin a new read at
+`/status` and discard the partial result. Exact stale revisions do not enable
+historical media reads. An invalid revision header returns 400. The server
+checks the current Home grant before processing the revision or disclosing
+archive state. Clients without the header continue to read the current
+selection and can still verify the digests. WANDA web retries the complete
+read once for a reported revision change. A Holodeck receiving adapter can
+use the same sequence with its existing reader grant.
+
 ### Bind the archive to a running WANDA node
 
 On the selected node, export the first verified local observation using the
