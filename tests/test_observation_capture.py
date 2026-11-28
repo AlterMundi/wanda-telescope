@@ -3,6 +3,8 @@ from hashlib import sha256
 from http.client import HTTPConnection
 import json
 from pathlib import Path
+import subprocess
+import sys
 from threading import Event
 from time import monotonic, sleep
 from urllib.parse import urlencode
@@ -12,6 +14,7 @@ import pytest
 from werkzeug.serving import make_server
 
 from camera.pi_still import PiStillBusy, save_still_evidence
+from utils.observation import OBSERVATORY_PREFIX
 from web.observation_access import ObservationAccess
 from web.observation_archive import create_archive_app
 from web.observation_capture import CAPTURE_PATH, CaptureConflict, CaptureJournal, pi_still_recorder
@@ -56,7 +59,7 @@ class SimulatedCamera:
         save_still_evidence(
             filename, np.zeros((8, 10, 3), dtype=np.uint8),
             {"ExposureTime": 82_000, "AnalogueGain": 1.25},
-            "2025-12-03T00:01:02Z", {},
+            "2025-12-03T00:01:02Z", {"fixture_shot": self.requests},
         )
         return True
 
@@ -135,6 +138,9 @@ def test_concurrent_and_unverified_requests_do_not_issue_another_capture(tmp_pat
             with pytest.raises(CaptureConflict) as active:
                 journal.review_local(NODE, pending["token"], close_note="test close")
             assert active.value.code == "CAPTURE_WORKER_ACTIVE"
+            with pytest.raises(CaptureConflict) as busy_selection:
+                journal.select_archive(NODE, None, expected=None)
+            assert busy_selection.value.code == "CAPTURE_WORKER_ACTIVE"
         finally:
             release.set()
         assert future.result(timeout=3).get_json()["code"] == "CAPTURE_OUTCOME_UNCERTAIN"
@@ -288,3 +294,67 @@ def test_capture_status_is_private_and_observes_but_does_not_recover_an_uncertai
     reopened = protected_app(store, recorder(camera), auth).test_client()
     assert reopened.get(receipt_url(), headers=OPERATOR).get_json()["data"]["receipt"] == recovered
     assert camera.requests == 1
+
+
+def test_owner_selects_a_verified_capture_for_running_readers_and_current_admission(tmp_path):
+    store = tmp_path / "private"
+    camera = SimulatedCamera()
+
+    def auth(request, node, operation):
+        actor = request.headers.get("X-Test-Actor")
+        allowed = {"reader-one": {"read"}, "reader-two": {"read"}, "operator": {"capture"}}
+        return ObservationAccess(actor, node == NODE and operation in allowed.get(actor, set()))
+
+    one = protected_app(store, recorder(camera), auth).test_client()
+    two = protected_app(store, recorder(camera), auth).test_client()
+
+    def read(client, name, actor):
+        return client.get(OBSERVATORY_PREFIX + name, headers={"X-Test-Actor": actor})
+
+    receipt = trigger(one).get_json()["data"]
+    revision = receipt["observation_revision"]
+    _, = store.glob("*/observation/latest.json")
+    assert read(one, "/latest.json", "reader-one").data == MANIFEST
+    assert read(two, "/status", "reader-two").get_json()["data"]["observation_revision"] == REVISION
+
+    selector = [sys.executable, "-m", "dev_tools.review_capture", str(store), "--node-id", NODE]
+    selected = subprocess.run(
+        [*selector, "select", revision, "--expected", "startup", "--provenance", "simulated"],
+        check=True, text=True, capture_output=True,
+    )
+    assert json.loads(selected.stdout)["capture_id"] == receipt["capture_id"]
+
+    old_media = "/" + json.loads(MANIFEST)["image"]["path"]
+    for client, actor in ((one, "reader-one"), (two, "reader-two")):
+        status = read(client, "/status", actor).get_json()["data"]
+        manifest = read(client, "/latest.json", actor).data
+        observation = json.loads(manifest)
+        media_path = "/" + observation["image"]["path"]
+        assert status["observation_revision"] == sha256(manifest).hexdigest() == revision
+        assert status["latest_capture_id"] == receipt["capture_id"] == observation["capture_id"]
+        assert sha256(read(client, media_path, actor).data).hexdigest() == observation["image"]["sha256"]
+        assert read(client, media_path, "stranger").status_code == 403
+        assert read(client, old_media, actor).status_code == 404
+
+    assert trigger(two).get_json()["data"] == receipt  # The old exact request can still be read or replayed.
+    assert trigger(two, request_id="stale-base").get_json()["code"] == "OBSERVATION_CHANGED"
+    next_capture = trigger(two, request_id="second", revision=revision).get_json()["data"]
+    next_revision = next_capture["observation_revision"]
+    assert next_revision != revision and camera.requests == 2
+
+    journal = CaptureJournal(store)
+    with pytest.raises(CaptureConflict, match="selection changed"):
+        journal.select_archive(NODE, next_revision, expected=None, provenance="simulated")
+    with pytest.raises(ValueError, match="provenance"):
+        journal.select_archive(NODE, next_revision, expected=revision, provenance="physical")
+    next_manifest = next(path for path in store.glob("*/observation/latest.json") if sha256(path.read_bytes()).hexdigest() == next_revision)
+    next_manifest.write_bytes(b"incomplete manifest")
+    with pytest.raises(ValueError, match="selected revision"):
+        journal.select_archive(NODE, next_revision, expected=revision, provenance="simulated")
+    assert read(two, "/status", "reader-two").get_json()["data"]["observation_revision"] == revision
+
+    restored = subprocess.run(
+        [*selector, "select", "startup", "--expected", revision], check=True, text=True, capture_output=True,
+    )
+    assert json.loads(restored.stdout)["state"] == "startup_archive"
+    assert read(two, "/latest.json", "reader-two").data == MANIFEST

@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import logging
 from pathlib import Path
+import re
 import sqlite3
 from uuid import uuid4
 
@@ -20,6 +21,7 @@ from web.api_responses import error_response, success_response
 
 
 CAPTURE_PATH = OBSERVATORY_PREFIX + "/capture"
+WORKSPACE_TOKEN = re.compile(r"[a-f0-9]{32}")
 logger = logging.getLogger(__name__)
 
 
@@ -46,6 +48,32 @@ class CaptureJournal:
                     PRIMARY KEY (node, actor, request_id)
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS selected_observations (
+                    node TEXT PRIMARY KEY, token TEXT NOT NULL, revision TEXT NOT NULL
+                )
+            """)
+
+    def _read_db(self):
+        database = (self.directory / "requests.sqlite").as_uri() + "?mode=ro"
+        return closing(sqlite3.connect(database, uri=True))
+
+    @staticmethod
+    def _selected(db, node):
+        return db.execute("SELECT token, revision FROM selected_observations WHERE node=?", (node,)).fetchone()
+
+    def _bundle(self, token):
+        if not isinstance(token, str) or not WORKSPACE_TOKEN.fullmatch(token):
+            raise ValueError("Invalid capture workspace identity")
+        return self.directory / token / "observation"
+
+    def selected_archive(self, node):
+        with self._read_db() as db:
+            picked = self._selected(db, node)
+        if picked is None:
+            return None
+        token, revision = picked
+        return self._bundle(token), revision
 
     @contextmanager
     def _node_guard(self, node, *, observe=False):
@@ -82,7 +110,8 @@ class CaptureJournal:
             if prior is not None:
                 token, result = prior
                 return token, result, False
-            if expected != current:
+            selected = self._selected(db, node)
+            if expected != (selected[1] if selected is not None else current):
                 raise CaptureConflict("OBSERVATION_CHANGED", "Read the current observation before requesting a capture")
             if db.execute("SELECT 1 FROM captures WHERE node=? AND result IS NULL LIMIT 1", (node,)).fetchone():
                 raise CaptureConflict("CAPTURE_OUTCOME_PENDING", "A node capture still needs a verified outcome")
@@ -143,8 +172,7 @@ class CaptureJournal:
 
     def capture_status(self, node, actor, request_id, expected):
         """Observe one admitted request without replaying it or reconciling an outcome."""
-        database = (self.directory / "requests.sqlite").as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(database, uri=True)) as db:
+        with self._read_db() as db:
             prior = self._prior(db, node, actor, request_id, expected)
             if prior is None:
                 return None
@@ -160,6 +188,44 @@ class CaptureJournal:
         if receipt is not None and receipt["state"] == "completed":
             status["receipt"] = receipt
         return status
+
+    def select_archive(self, node, revision, *, expected, provenance=None):
+        """Pin a completed capture for existing readers, or restore the startup archive."""
+        if any(value is not None and (not isinstance(value, str) or not SHA256_HEX.fullmatch(value))
+               for value in (revision, expected)):
+            raise ValueError("Select exact observation revisions")
+        if revision is not None and provenance not in ("physical", "simulated"):
+            raise ValueError("Select physical or simulated provenance for the candidate")
+        with self._node_guard(node) as acquired:
+            if not acquired:
+                raise CaptureConflict("CAPTURE_WORKER_ACTIVE", "A journal operation is still active")
+            with closing(sqlite3.connect(self.directory / "requests.sqlite")) as db, db:
+                selected = self._selected(db, node)
+                current = selected[1] if selected is not None else None
+                if current != expected and current != revision:
+                    raise CaptureConflict("OBSERVATION_CHANGED", "The local archive selection changed")
+                if revision is None:
+                    db.execute("DELETE FROM selected_observations WHERE node=?", (node,))
+                    return {"node_id": node, "state": "startup_archive"}
+
+                candidate = db.execute("""
+                    SELECT token, result FROM captures
+                    WHERE node=? AND json_extract(result, '$.state')='completed'
+                      AND json_extract(result, '$.observation_revision')=?
+                    ORDER BY rowid DESC LIMIT 1
+                """, (node, revision)).fetchone()
+                if candidate is None:
+                    raise CaptureConflict("CAPTURE_NOT_FOUND", "No completed capture has the selected revision")
+                token, result = candidate
+                _, observation, _ = load_archive(self._bundle(token), node, revision)
+                receipt = json.loads(result)
+                if observation["capture_id"] != receipt.get("capture_id") or observation["provenance"]["kind"] != provenance:
+                    raise ValueError("The capture identity or provenance does not match the selected archive")
+                db.execute("""
+                    INSERT INTO selected_observations (node, token, revision) VALUES (?, ?, ?)
+                    ON CONFLICT(node) DO UPDATE SET token=excluded.token, revision=excluded.revision
+                """, (node, token, revision))
+                return {"node_id": node, "state": "selected", "observation_revision": revision, "capture_id": observation["capture_id"]}
 
     def pending(self, node):
         with closing(sqlite3.connect(self.directory / "requests.sqlite")) as db:

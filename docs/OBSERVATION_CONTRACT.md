@@ -141,8 +141,9 @@ pending command before the Pi's single-attempt still path starts.
 An initial completed request returns 201 with a `wanda.capture-receipt/v1`
 receipt containing the new capture ID and exact observation revision. That
 receipt refers to a local archive in the private journal directory. The
-owner can pin that archive for reading. The selected observation stays
-stable until the owner selects the new revision.
+owner can pin that archive for reading. Capture completion leaves the
+current selection in place until the node's owner explicitly selects a new
+revision.
 
 Exact replay by the same authorized actor returns the saved receipt with
 200, even across a process restart. If the JPEG and its complete archive
@@ -184,6 +185,36 @@ Status reads use the journal in read-only mode and share no capture token
 or workspace path. Resolve an uncertain outcome through the same authorized
 request ID or local reconciliation below. Use the verified revision from
 the receipt when selecting which capture the existing archive serves.
+
+### Select a completed capture for existing readers
+
+On the owning node, inspect the current journal selection and select the
+exact completed `observation_revision` returned by the capture receipt.
+The first journal selection compares against `startup`. For a subsequent
+selection, pass the currently selected SHA-256 in `--expected`.
+
+```sh
+python -m dev_tools.review_capture /path/to/private-journal --node-id wanda-fixed-01 selected
+python -m dev_tools.review_capture /path/to/private-journal --node-id wanda-fixed-01 \
+  select CAPTURE_REVISION --expected startup --provenance physical
+```
+
+The command verifies that the owning node has a completed receipt for the
+exact revision, checks the JPEG and manifest, and records the selection in
+the private journal under the same lock as capture admission. Use
+`--provenance simulated` with a simulated node. An archive app uses the
+provenance of its startup archive for the lifetime of that process.
+
+Running archive processes using that journal observe the selection through
+the same authenticated `/status`, `/latest`, `/latest.json` and `/media`
+routes. `/status` identifies the selected revision. Verify the manifest and
+JPEG digests and reread status if the selection changed between requests.
+New capture commands compare against the selected revision. Exact receipts
+previously admitted retain the original request revision.
+
+Restore the app's startup archive with `select startup --expected
+CURRENT_REVISION`. Failed verification leaves the previous selection in
+place. Use the existing reader grants for every selection.
 
 ### Local capture reconciliation
 
