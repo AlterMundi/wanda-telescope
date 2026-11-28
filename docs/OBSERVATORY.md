@@ -349,6 +349,56 @@ configuration. Qualify sky-coordinate conversion and the whole commanded path
 separately, including branch selection, waypoints, flips and running limits.
 [OnStepX GoTo stages](https://github.com/hjd1964/OnStepX/blob/dcf7e002a80c9b0fd522f506281e45f0152369b5/docs/GOTO_NOTES.md)
 
+### Reduce a recorded slew path
+
+At the restrained bench, record both mechanical axes independently of
+OnStepX from before motion through verified settle or stop. Use one timebase,
+retain the raw readings and controller status, and record the route and
+expected waypoints from the selected controller configuration. Include the
+initial and final pier sides. A flip may go through an avoidance waypoint
+and home, and the near-target correction can add further motion. Record the
+whole maneuver. [OnStepX GoTo stages](https://github.com/hjd1964/OnStepX/blob/dcf7e002a80c9b0fd522f506281e45f0152369b5/docs/GOTO_NOTES.md)
+
+Run the offline reducer with the travel report and the axis calibration
+report containing the resolved destination for this trial.
+
+```sh
+python -m mount.slew_trace "$SLEW_TRIAL" "$TRAVEL_REPORT" "$AXIS_REPORT" > "$SLEW_REPORT"
+```
+
+The private JSON trial uses `schema: "wanda.mount-slew-trial/v1"`, the same
+`assembly_id` and `provenance` as the reports, and `axis_report_sha256`.
+Record `angle_measurement` and `speed_cap_source` with the origin of those
+measurements and bounds. Use the following data fields.
+
+- `samples` is the ordered array of `elapsed_s` from zero and `mechanical_deg`
+  with unwrapped `ra` and `dec` angles relative to the same home as the travel
+  report. Record maximum angle error in `angle_uncertainty_deg` (`ra`, `dec`)
+  and timestamp error in `time_uncertainty_s`.
+- `speed_cap_deg_s` gives an independently established upper bound for each
+  physical axis throughout the recorded maneuver, within the operating rate
+  screened by the stop trials. Average motion between recorded samples can
+  conceal a faster excursion. Use the commissioned drive rate bound with its
+  uncertainty and applicable bench conditions.
+- `start_pier_side` is `east` or `west`. `finish` records `state` (`settled`,
+  `aborted` or `fault`) and the observed `pier_side` (`east`, `west` or `null`).
+  Use `pose_tolerance_deg` (`ra`, `dec`) for endpoint and waypoint checks.
+- `waypoints` lists the expected intermediate stops or passage poses, in
+  order, with `label`, `mechanical_deg` (`ra`, `dec`) and the zero-based
+  `sample_index` where each was observed. Include every applicable waypoint
+  from the selected trial plan.
+
+The reducer bounds the possible excursion between every pair of readings
+using each axis speed cap and the timing and angle errors. An interval can
+be unresolved even with both samples inside the travel range. The report
+also checks that there was measurable movement, that selected waypoints were
+observed, and that the settled destination and pier side agree with the
+calibrated candidate. Exit 2 flags a failed or inconclusive trial. Exit 1
+flags invalid input or mismatched evidence. This is a review of the recorded
+maneuver under its stated conditions. Trajectory prediction, powered
+interlocks, horizon limits, actual pier-side geometry, and astrometric
+pointing still have their own qualification steps.
+
 ### Reduce a narrow-field test offline
 
 Run Astrometry.net `solve-field` with local indexes on the exact JPEG in each
