@@ -444,14 +444,44 @@ Slew and tracking require the current control revision. A fresh authorized
 stop can also use an earlier control revision from the same simulated
 controller instance. A restart rejects the old instance's commands.
 The calibration revision pins the simulated envelope settings and rates.
-The controller instance and replay history are process-local. Exact replays
+The controller instance and default replay history are process-local. Exact replays
 by the same authorized actor return the original receipt with 200. A replay
 of a completed stop has no effect on later commands. Conflicting operation
 IDs, stale calibration or motion state, invalid reference and out-of-range
 targets return 409. Scope is checked before any receipt or command effect.
 
+### Rehearse motion interruption and recovery
+
+For a restart trial, construct the same `SimulatedMountControl` with
+`journal_directory` set to a private directory on the local filesystem.
+Use one controller process per journal and close the first fixture before
+starting another one. The journal commits admission before the controller
+acts and stores its acceptance readback separately. A saved receipt can
+be retrieved after restart with the original payload. The returned state
+describes acceptance on the original controller instance. Read `/mount`
+for current state.
+
+With the journal enabled, the same authorized actor can read
+`GET /mount/commands?operation_id=ID` under the same API prefix and current
+`motion` grant. Another actor receives `404 MOTION_NOT_FOUND` for that
+ID. The response schema is `wanda.motion-command-status/v1`.
+
+| State | Meaning |
+| --- | --- |
+| `accepted` | `receipt` holds the original acceptance readback. |
+| `outcome_uncertain` | The journal retained admission without a verified acceptance result. |
+| `closed_unverified` | Deliberate local recovery and home confirmation closed the uncertain command. |
+
+An uncertain command remains fenced across restart and cannot run again.
+A distinct, currently authorized stop can still be accepted. New slews
+and tracking stay fenced until the local harness has verified power and
+clear limits, acknowledged recovery and confirmed home. The old request
+remains closed without asserting a result. Run the process-interruption
+and scoped HTTP journeys with `python -m pytest -q tests/test_motion_journal.py`.
+
 These are mechanical simulation inputs. A physical node needs its own
-durable command outcomes, surveyed limits, local interlocks, motor stop,
+active controller and independent outcome readback, surveyed limits,
+local interlocks and motor power cut,
 calibrated pier-side/sky-coordinate routing and independently verified
 position. WANDA handles motion commands. Holodeck uses the observation
 read contract.

@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import sqlite3
 import tempfile
 from threading import RLock
 
@@ -169,6 +170,23 @@ def register_mount_routes(app, motion):
     def mount_status():
         return success_response({"node_id": NODE_ID, **motion.status()})
 
+    if motion.has_command_journal:
+        @app.get(MOUNT_COMMANDS)
+        def mount_command_status():
+            operation_id = request.args.get("operation_id", "")
+            if (
+                set(request.args) != {"operation_id"} or len(request.args.getlist("operation_id")) != 1
+                or not REQUEST_ID.fullmatch(operation_id)
+            ):
+                return error_response(code="BAD_MOTION_REQUEST", message="Expected one operation ID")
+            try:
+                state = motion.command_status(NODE_ID, g.observation_actor, operation_id)
+            except sqlite3.Error:
+                return error_response(code="MOTION_JOURNAL_UNAVAILABLE", message="Motion journal unavailable", http_status=503)
+            if state is None:
+                return error_response(code="MOTION_NOT_FOUND", message="No motion matches this operation ID", http_status=404)
+            return success_response(state)
+
     @app.post(MOUNT_COMMANDS)
     def mount_command():
         command = request.get_json(silent=True)
@@ -200,6 +218,8 @@ def register_mount_routes(app, motion):
             receipt, created = motion.command(g.observation_actor, command)
         except MotionConflict as error:
             return error_response(code=error.code, message=str(error), http_status=409)
+        except sqlite3.Error:
+            return error_response(code="MOTION_JOURNAL_UNAVAILABLE", message="Motion journal unavailable", http_status=503)
         return success_response(receipt, http_status=201 if created else 200)
 
 
@@ -217,9 +237,12 @@ def create_fixture(capture_dir, *, authorize=None, motion=None):
     app.config["TRUSTED_HOSTS"] = ["127.0.0.1", "localhost"]
     if authorize is not None:
         writes = {PREFIX + "/capture": "capture"}
+        reads = {}
         if motion is not None:
             writes[MOUNT_COMMANDS] = "motion"
-        protect_observations(app, NODE_ID, writes, authorize)
+            if motion.has_command_journal:
+                reads[MOUNT_COMMANDS] = "motion"
+        protect_observations(app, NODE_ID, writes, authorize, read_operations=reads)
     if motion is not None:
         register_mount_routes(app, motion)
 
