@@ -349,6 +349,42 @@ configuration. Qualify sky-coordinate conversion and the whole commanded path
 separately, including branch selection, waypoints, flips and running limits.
 [OnStepX GoTo stages](https://github.com/hjd1964/OnStepX/blob/dcf7e002a80c9b0fd522f506281e45f0152369b5/docs/GOTO_NOTES.md)
 
+### Compare OnStepX settings with the stop-trial baseline
+
+Keep a private readback from the same controller and configuration used for
+the measured stop and recovery trial. Bind that readback to its exact travel
+report before changing the controller or moving it to another installation.
+At commissioning, collect a new readback on the identified idle GEM with
+its drive power disconnected, using the same explicit port and baud.
+
+```sh
+python -m dev_tools.probe_onstepx "$DEVICE" --baud "$BAUD" --configuration > "$CURRENT_READBACK"
+python -m mount.onstepx_config_check "$BENCH_SELECTION" "$TRAVEL_REPORT" "$REFERENCE_READBACK" "$CURRENT_READBACK"
+```
+
+The private selection is a JSON object with `schema` set to
+`wanda.onstepx-bench-selection/v1`, the measured trial's `assembly_id` and
+`provenance`, and `travel_report_sha256` and `reference_readback_sha256`
+for the unchanged files. Use simulated inputs throughout when exercising
+the bench with a serial fixture.
+
+The configuration probe brackets two sets of read-only replies with the
+packed status and instrument angles. It records axis, meridian, horizon and
+overhead settings, step scales, slew periods, pier-side policy, home-sense
+offsets and auto-home status. The comparison detects changes to those
+readbacks or the firmware identity and allows separate stationary positions.
+Exit 2 reports changed settings. Exit 1 reports invalid or mismatched
+evidence. [Pinned OnStepX command reference](https://github.com/hjd1964/OnStepX/blob/dcf7e002a80c9b0fd522f506281e45f0152369b5/docs/COMMAND_REFERENCE.md#park--home--limits--status)
+
+Keep the raw limit replies in the firmware's coordinate system. The firmware
+rounds the limit values, and its slew periods describe configured step timing.
+Verify smaller changes, active limit enforcement, actual per-axis speed, the
+compiled axis-2 rate percentage and physical stop directions with the as-built
+controller configuration and the independent bench instruments. A match
+identifies the observed settings at the two readback times.
+[OnStepX limit implementation](https://github.com/hjd1964/OnStepX/blob/dcf7e002a80c9b0fd522f506281e45f0152369b5/src/telescope/mount/limits/Limits.command.cpp)
+· [GoTo per-axis rates](https://github.com/hjd1964/OnStepX/blob/dcf7e002a80c9b0fd522f506281e45f0152369b5/src/telescope/mount/goto/Goto.cpp)
+
 ### Reduce a recorded slew path
 
 At the restrained bench, record both mechanical axes independently of
