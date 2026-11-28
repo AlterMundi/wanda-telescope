@@ -28,8 +28,9 @@ def pi(monkeypatch):
         monkeypatch, clock=SimpleNamespace(sleep=lambda _: None, monotonic_ns=lambda: 1_000, time_ns=lambda: EPOCH_NS),
     )
     driver = sys.modules["picamera2"].Picamera2
-    driver.global_camera_info.return_value = [{"Model": SOURCE["sensor"]}]
+    driver.global_camera_info.return_value = [{"Model": SOURCE["sensor"], "Id": "/fixture/csi-0"}]
     hardware = driver.return_value
+    hardware.camera.id = "/fixture/csi-0"
     hardware.camera_properties = {"Model": SOURCE["sensor"]}
     hardware.create_still_configuration.return_value = {
         "main": {"size": (24, 12), "format": "RGB888"}, "controls": {"FrameDurationLimits": (100, 30_000_000)},
@@ -68,6 +69,7 @@ def test_two_stills_use_the_real_session_camera_pipeline_and_export_exact_bytes(
 
     assert report["session_verified"] and report["tracking_enabled"] is False
     assert report["opened_sensor_model"] == SOURCE["sensor"]
+    assert report["opened_camera_id"] == "/fixture/csi-0"
     assert report["session"] == {"status": "completed", "images_captured": 2, "total_images": 2}
     assert report["field_of_view"] == SOURCE["field_of_view"]
     assert len({frame["capture_id"] for frame in report["frames"]}) == 2

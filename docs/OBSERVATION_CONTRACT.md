@@ -123,14 +123,26 @@ the following fields in the node's private JSON configuration.
 | `readers`, `capturers` | Arrays of exact human references selected by the node owner from the existing Home authority. The two grants are independent. Set `capturers` to `[]` for archive reads only. |
 | `journal`, `source` | With capture enabled, the private journal directory and the physical source information used for the baseline, as a JSON object. Use the opened Pi sensor's advertised model as `source.sensor`. |
 
-Activate the protected routes on the normal WANDA process with its existing
-Python environment. The listener is loopback-bound and uses the same Pi
-camera as the local control interface. Restart without the optional setting to
-remove the binding. Keep the journal and the unchanged startup bundle for
-replay and rollback.
+For a fixed node on Raspberry Pi OS Trixie, build on the
+[first-light system packages](PI_FIRST_LIGHT.md#use-the-system-camera-packages).
+Install the system web dependencies and run the check from the checkout.
 
 ```sh
-WANDA_LOCAL=1 WANDA_PORT=5055 WANDA_OBSERVATORY_CONFIG=/path/to/private/node.json python main.py
+sudo apt install --no-install-recommends python3-flask python3-flask-cors \
+    python3-flask-socketio python3-simple-websocket
+/usr/bin/python3 -Es -m dev_tools.check_pi_runtime --node
+```
+
+Activate the protected routes on the normal WANDA process. The listener is
+loopback-bound and uses the same Pi camera as the local control interface.
+For the fixed-camera bench use the mock mount and the same
+`WANDA_PI_CAMERA_ID` selected at first light if you have multiple cameras.
+Restart without the optional configuration to remove the binding. Keep the
+journal and the unchanged startup bundle for replay and rollback.
+
+```sh
+MOCK_MOUNT=1 WANDA_LOCAL=1 WANDA_PORT=5055 \
+    WANDA_OBSERVATORY_CONFIG=/path/to/private/node.json /usr/bin/python3 -Es main.py
 ```
 
 The receiving adapter validates the existing `__Host-home` session against

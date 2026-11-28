@@ -46,10 +46,18 @@ class CameraFactory:
         Raises:
             Exception: If camera initialization fails
         """
-        if os.environ.get("MOCK_CAMERA") == "1":
+        index = os.environ.get("WANDA_CAMERA_INDEX")
+        pi_id = os.environ.get("WANDA_PI_CAMERA_ID")
+        mock = os.environ.get("MOCK_CAMERA") == "1"
+        if pi_id is not None:
+            if index is not None or mock:
+                raise ValueError("Select only one of WANDA_PI_CAMERA_ID, WANDA_CAMERA_INDEX or MOCK_CAMERA")
+            if PiCamera is None:
+                raise RuntimeError("Raspberry Pi camera system bindings are not available")
+            return PiCamera(camera_id=pi_id)
+        if mock:
             return MockCamera(use_webcam=False)
 
-        index = os.environ.get("WANDA_CAMERA_INDEX")
         if index is not None:
             if not index.isascii() or not index.isdecimal():
                 raise ValueError("WANDA_CAMERA_INDEX must be a non-negative integer")

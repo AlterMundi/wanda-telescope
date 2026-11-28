@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime, timezone
 from hashlib import sha256
+import os
 from pathlib import Path
 from threading import Event
 
@@ -23,7 +24,7 @@ def open_pi_camera(directory):
         from camera.implementations.pi_camera import PiCamera
     except ImportError as error:
         raise RuntimeError("Install the Raspberry Pi camera system bindings in this environment") from error
-    return PiCamera(capture_dir=str(directory))
+    return PiCamera(capture_dir=str(directory), camera_id=os.environ.get("WANDA_PI_CAMERA_ID"))
 
 
 def utc_now():
@@ -46,6 +47,7 @@ def record_session(directory, session_id, expected_sensor, exposure_us, gain, re
         camera.initialize()
         model = camera.sensor_model
         report["opened_sensor_model"] = model
+        report["opened_camera_id"] = camera.opened_camera_id
         if not model or model.casefold() != expected_sensor.casefold():
             raise ValueError("The opened sensor does not match the selected sensor")
         camera.set_exposure_us(exposure_us, gain=gain)
@@ -115,7 +117,7 @@ def run_first_light(directory, *, source, node_id, session_id, exposure_us, gain
     report = {
         "schema": "wanda.pi-first-light-run/v1", "node_id": node_id, "session_id": session_id,
         "source": provenance, "field_of_view": field_of_view, "tracking_enabled": False,
-        "opened_sensor_model": None, "run_started_at_utc": utc_now(),
+        "opened_sensor_model": None, "opened_camera_id": None, "run_started_at_utc": utc_now(),
         "requested_exposure_us": exposure_us, "requested_analogue_gain": gain,
         "frames": [], "session": None, "issues": [],
     }

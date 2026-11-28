@@ -41,9 +41,12 @@ class PiCamera(AbstractCamera):
     CAPTURE_RETRY_BACKOFF = 0.5  # seconds
     STILL_AWB_SETTLE_SECONDS = 0.5
     
-    def __init__(self, capture_dir=None):
+    def __init__(self, capture_dir=None, *, camera_id=None):
         """Initialize the Pi camera."""
         super().__init__()
+        if camera_id is not None and (not isinstance(camera_id, str) or not camera_id.strip()):
+            raise ValueError("Select the exact nonempty libcamera camera ID")
+        self.selected_camera_id = camera_id
         self._still_lock = RLock()
         self.camera = None
         self.is_recording = False
@@ -74,6 +77,12 @@ class PiCamera(AbstractCamera):
             return None
         model = self.camera.camera_properties.get("Model")
         return model.strip() if isinstance(model, str) and model.strip() else None
+
+    @property
+    def opened_camera_id(self):
+        """Return the libcamera ID of the opened device."""
+        identifier = getattr(getattr(self.camera, "camera", None), "id", None)
+        return identifier if isinstance(identifier, str) and identifier else None
     
     def save_original_state(self):
         """Save the current camera state as the original state to restore on exit."""
@@ -130,14 +139,28 @@ class PiCamera(AbstractCamera):
                     raise Exception(error_msg)
 
                 logger.info(f"Detected {len(camera_info)} camera(s)")
-                model = str(camera_info[0].get("Model", "")).casefold()
+                index = 0
+                options = {}
+                if self.selected_camera_id is not None:
+                    matches = [index for index, info in enumerate(camera_info) if info.get("Id") == self.selected_camera_id]
+                    if len(matches) != 1:
+                        raise ValueError("The selected libcamera camera ID was not found exactly once")
+                    index = matches[0]
+                    options["camera_num"] = index
+                model = str(camera_info[index].get("Model", "")).casefold()
                 tuning = None
                 if model == "imx477":
                     try:
                         tuning = Picamera2.load_tuning_file("imx477_scientific.json")
                     except (OSError, RuntimeError, ValueError) as exc:
                         logger.warning("Using default IMX477 tuning after the scientific profile failed to load: %s", exc)
-                self.camera = Picamera2(tuning=tuning) if tuning is not None else Picamera2()
+                if tuning is not None:
+                    options["tuning"] = tuning
+                self.camera = Picamera2(**options)
+                if self.selected_camera_id is not None and self.opened_camera_id != self.selected_camera_id:
+                    self.camera.close()
+                    self.camera = None
+                    raise RuntimeError("Picamera2 opened a different camera than the selected ID")
                 logger.info("Opened Pi camera model %s with %s tuning", model or "unknown", "scientific" if tuning else "default")
 
                 # Create still config with buffers for efficiency

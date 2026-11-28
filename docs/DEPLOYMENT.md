@@ -2,6 +2,10 @@
 
 The Raspberry Pi hosts the Python hardware service and web interface for a WANDA node. These steps describe the legacy Bookworm deployment. Check the [modernization audit](MODERNIZATION.md) before applying them to a newer OS or changing the camera stack.
 
+For the fixed-camera observatory on Trixie, use the
+[first-light bench](PI_FIRST_LIGHT.md#use-the-system-camera-packages) and
+[protected node setup](OBSERVATION_CONTRACT.md#bind-the-archive-to-a-running-wanda-node).
+
 ## Overview
 
 This deployment creates a production-ready astrophotography system with:

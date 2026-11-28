@@ -5,6 +5,26 @@ The bench establishes the detected sensor, usable exposure range and image
 coverage before selecting a permanent all-sky enclosure. Keep the mount motors
 unpowered for this test.
 
+## Use the system camera packages
+
+On a selected Raspberry Pi OS Trixie bench, use the Raspberry Pi OS packages
+for the camera bindings and their Python imaging dependencies. Install any
+missing packages through the OS package manager, then check the exact system
+interpreter that will run WANDA.
+
+```sh
+sudo apt install --no-install-recommends rpicam-apps-lite python3-picamera2 \
+    python3-libcamera python3-numpy python3-opencv python3-pil
+/usr/bin/python3 -Es -m dev_tools.check_pi_runtime
+```
+
+Run the import check from the WANDA checkout. It reports the actual module
+origins and path to `rpicam-still`. The stock profile expects the imports from
+`/usr/lib/python3/dist-packages`. Python's `-Es` flags ignore Python path
+overrides and user-site packages. This check imports the bindings without
+opening a device. Sensor detection and capture are the next bench steps.
+[Raspberry Pi camera packages](https://www.raspberrypi.com/documentation/accessories/camera-software.html#picamera2)
+
 ## Identify the camera
 
 With the Pi powered off, check that the CSI cable matches the Pi connector and
@@ -22,6 +42,25 @@ actual module before selecting overlays or drivers. The historical
 [UC-955 setup](ARDUCAM_UC955_SETUP.md) describes a particular Pivariety camera.
 Select that setup only after identifying matching hardware.
 [Raspberry Pi camera software reference](https://www.raspberrypi.com/documentation/accessories/camera-software.html#list-cameras)
+
+When several devices are attached, record the exact `Id` from the Picamera2
+inventory alongside its model and physical connector. The numeric order of
+the enumeration can differ. Keep the same selected ID for the bench and
+when starting the protected node.
+
+```sh
+/usr/bin/python3 -Es - <<'PY'
+from picamera2 import Picamera2
+
+for camera in Picamera2.global_camera_info():
+    print(camera.get("Model"), camera["Id"])
+PY
+export WANDA_PI_CAMERA_ID='exact-libcamera-Id'
+```
+
+The Pi path checks the opened libcamera ID before configuring stills. Leave
+the variable unset for the existing automatic selection.
+[Picamera2 multiple-camera reference](https://datasheets.raspberrypi.com/camera/picamera2-manual.pdf)
 
 ## Confirm exposure with saved-frame metadata
 
@@ -58,7 +97,7 @@ interrupted ladder. Substitute the path printed by the capture shell or the
 directory where its JPEG and JSON pairs were copied.
 
 ```sh
-python -m dev_tools.check_pi_first_light /path/to/wanda-first-light
+/usr/bin/python3 -Es -m dev_tools.check_pi_first_light /path/to/wanda-first-light
 ```
 
 For a different ladder, add its requested exposures in microseconds in capture
@@ -103,7 +142,7 @@ bindings, run the session into a new private output directory. Substitute the
 shutter and gain that the bench verified for this setup.
 
 ```sh
-python -m dev_tools.run_pi_first_light /path/to/new-private-run \
+/usr/bin/python3 -Es -m dev_tools.run_pi_first_light /path/to/new-private-run \
     --node-id wanda-fixed-01 --source-info /path/to/local-source.json \
     --exposure-us 5000000 --gain 1
 ```
@@ -114,7 +153,8 @@ camera. It keeps the original JPEGs and same-request evidence in `first-light/`
 and copies verified JPEGs into individual bundles under `observations/`.
 Open `first-light-report.json` for the exact manifest digests, measured
 exposure and gain, and capture timestamps. A failed second shot preserves a
-verified first frame. Use a fresh directory to repeat the bench.
+verified first frame. The private report includes the opened libcamera ID.
+Use a fresh directory to repeat the bench.
 
 Exit 0 means both stills and readbacks passed the session check. Exit 2
 reports incomplete evidence or an exposure outside the larger of 1 ms or
