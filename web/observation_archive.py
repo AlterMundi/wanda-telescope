@@ -8,7 +8,7 @@ from threading import Lock
 from flask import Flask, Response, abort, make_response, request, send_file
 from PIL import Image
 
-from utils.observation import OBSERVATION_ID, OBSERVATORY_PREFIX, SHA256_HEX
+from utils.observation import OBSERVATION_ID, OBSERVATION_REVISION_HEADER as REVISION_HEADER, OBSERVATORY_PREFIX, SHA256_HEX
 from utils.observation_files import load_archive
 from web.api_responses import error_response, success_response
 from web.observation_access import protect_observations
@@ -16,7 +16,6 @@ from web.observation_capture import CAPTURE_PATH, CaptureJournal, register_captu
 
 
 logger = logging.getLogger(__name__)
-REVISION_HEADER = "Wanda-Observation-Revision"
 
 
 class ArchiveSelectionUnavailable(Exception):

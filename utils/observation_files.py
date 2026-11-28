@@ -27,9 +27,7 @@ def read_archive_file(path, limit):
     return contents
 
 
-def load_archive(bundle, node_id, revision):
-    root = Path(bundle).resolve(strict=True)
-    manifest = read_archive_file(root / "latest.json", MAX_MANIFEST_BYTES)
+def validate_archive_manifest(manifest, node_id, revision):
     if sha256(manifest).hexdigest() != revision:
         raise ValueError("Observation manifest does not match the selected revision")
     observation = json.loads(manifest)
@@ -53,11 +51,23 @@ def load_archive(bundle, node_id, revision):
     ):
         raise ValueError("Invalid observation JPEG reference")
 
-    contents = read_archive_file(root / image["path"], image["byte_count"])
+    return observation
+
+
+def validate_archive_jpeg(contents, image):
     if len(contents) != image["byte_count"] or sha256(contents).hexdigest() != image.get("sha256"):
         raise ValueError("Archive JPEG does not match the selected observation")
     with Image.open(BytesIO(contents), formats=["JPEG"]) as decoded:
         decoded.load()
         if decoded.size != (image["width_px"], image["height_px"]):
             raise ValueError("Archive JPEG dimensions do not match the selected observation")
+
+
+def load_archive(bundle, node_id, revision):
+    root = Path(bundle).resolve(strict=True)
+    manifest = read_archive_file(root / "latest.json", MAX_MANIFEST_BYTES)
+    observation = validate_archive_manifest(manifest, node_id, revision)
+    image = observation["image"]
+    contents = read_archive_file(root / image["path"], image["byte_count"])
+    validate_archive_jpeg(contents, image)
     return manifest, observation, contents

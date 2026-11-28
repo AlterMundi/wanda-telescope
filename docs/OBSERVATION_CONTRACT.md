@@ -227,6 +227,47 @@ localhost for the browser test. Unavailable and denied archives are
 displayed as such. The page renders archive metadata with simulation marked
 explicitly and offers a download of the verified JPEG.
 
+### Verify delivery to WANDA web and Holodeck
+
+Select the pinned node and the manifest SHA-256 from the owning archive.
+Use the exact HTTPS WANDA web data prefix ending before `/status`, such as
+`/observation-data` on the normal WANDA web origin. Supply a current Home
+session already authorized to read that node. The command prompts on a
+terminal with input hidden. For an operator-controlled scripted run,
+`--session-file` accepts an existing private file containing only the
+session value. Keep the credential, report and live media outside Git.
+
+```sh
+python -m dev_tools.verify_observation_delivery "$WANDA_ARCHIVE_HTTPS" \
+  --node-id "$NODE_ID" --revision "$REVISION" --provenance physical
+```
+
+The command checks that status, manifest and the original JPEG require
+authentication. It verifies the authorized responses against the exact
+revision and validates the JPEG bytes and decoded dimensions. If the
+selection changes during this acceptance check, confirm the new revision
+before running it again. Use `--provenance simulated` for a fixture.
+Physical first light requires the sensor, lens, clock source, same-frame
+exposure and gain, and measured field of view.
+
+To check the same observation in Holodeck, have the room owner save the
+`wandaObservatory` object from its authorized room response and download
+the full eyepiece JPEG from that same projection. Add both files to the
+same invocation.
+
+```sh
+python -m dev_tools.verify_observation_delivery "$WANDA_ARCHIVE_HTTPS" \
+  --node-id "$NODE_ID" --revision "$REVISION" --provenance physical \
+  --holodeck-projection "$AUTHORIZED_ROOM_PROJECTION" --holodeck-jpeg "$EYEPIECE_ORIGINAL"
+```
+
+The comparison covers the selected capture and revision, UTC completion,
+exposure and gain, orientation, source label and clock, dimensions and
+exact JPEG digest. The operator also verifies the room's access behavior
+when collecting the projection and JPEG. The current Holodeck fixture can
+exercise this check with simulated data. A physical run requires the
+room's authorized receiving adapter and the admitted Pi observation.
+
 ### Protected capture commands
 
 An owning service can enable `POST /api/observatory/v1/capture` by passing
