@@ -16,6 +16,8 @@ import numpy as np
 
 import config
 from camera.implementations.mock_camera import MockCamera
+from dev_tools.wanda_motion import MotionConflict, SimulatedMountControl
+from mount.equatorial_bench import finite_number
 from web.api_responses import error_response, success_response
 from web.app import WandaApp
 from web.observation_access import protect_observations
@@ -28,6 +30,9 @@ EPOCH = datetime(2025, 11, 28, 3, tzinfo=timezone.utc)
 WIDTH, HEIGHT = 640, 480
 REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 SHA256 = re.compile(r"[a-f0-9]{64}")
+MOUNT_STATUS = PREFIX + "/mount"
+MOUNT_COMMANDS = MOUNT_STATUS + "/commands"
+CONTROL_REVISION = re.compile(r"[a-f0-9]{32}:(?:0|[1-9][0-9]{0,19})")
 
 
 def utc(when):
@@ -163,9 +168,50 @@ class FixtureCamera(MockCamera):
         return True
 
 
-def create_fixture(capture_dir, *, authorize=None):
+def register_mount_routes(app, motion):
+    @app.get(MOUNT_STATUS)
+    def mount_status():
+        return success_response({"node_id": NODE_ID, **motion.status()})
+
+    @app.post(MOUNT_COMMANDS)
+    def mount_command():
+        command = request.get_json(silent=True)
+        if not isinstance(command, dict):
+            return error_response(code="BAD_MOTION_REQUEST", message="Expected a mount command object")
+
+        fields = {"node_id", "operation", "operation_id", "calibration_revision", "control_revision"}
+        operation = command.get("operation")
+        if operation == "slew":
+            fields.add("target")
+        if set(command) != fields or operation not in ("slew", "track", "stop"):
+            return error_response(code="BAD_MOTION_REQUEST", message="Unknown mount operation or command fields")
+        if command["node_id"] != NODE_ID or any(
+            not isinstance(command[key], str) or not pattern.fullmatch(command[key])
+            for key, pattern in (
+                ("operation_id", REQUEST_ID), ("calibration_revision", SHA256), ("control_revision", CONTROL_REVISION),
+            )
+        ):
+            return error_response(code="BAD_MOTION_REQUEST", message="Invalid node, operation ID or revision")
+        if operation == "slew":
+            target = command["target"]
+            if (
+                not isinstance(target, dict) or set(target) != {"ra_deg", "dec_deg"}
+                or not all(finite_number(degrees) for degrees in target.values())
+            ):
+                return error_response(code="BAD_MOTION_REQUEST", message="Expected finite mechanical RA and DEC angles")
+
+        try:
+            receipt, created = motion.command(g.observation_actor, command)
+        except MotionConflict as error:
+            return error_response(code=error.code, message=str(error), http_status=409)
+        return success_response(receipt, http_status=201 if created else 200)
+
+
+def create_fixture(capture_dir, *, authorize=None, motion=None):
     if not config.LOCAL_MODE or os.environ.get("MOCK_MOUNT") != "1":
         raise RuntimeError("The observation fixture requires WANDA_LOCAL=1 and MOCK_MOUNT=1")
+    if motion is not None and (type(motion) is not SimulatedMountControl or not callable(authorize)):
+        raise ValueError("The mount fixture requires a simulated mount and server-side authorization")
 
     camera = FixtureCamera(capture_dir)
     camera.initialize()
@@ -174,7 +220,12 @@ def create_fixture(capture_dir, *, authorize=None):
     app = Flask(__name__, static_folder=None)
     app.config["TRUSTED_HOSTS"] = ["127.0.0.1", "localhost"]
     if authorize is not None:
-        protect_observations(app, NODE_ID, PREFIX + "/capture", authorize)
+        writes = {PREFIX + "/capture": "capture"}
+        if motion is not None:
+            writes[MOUNT_COMMANDS] = "motion"
+        protect_observations(app, NODE_ID, writes, authorize)
+    if motion is not None:
+        register_mount_routes(app, motion)
 
     preview_dir = capture_dir / "preview"
     preview_dir.mkdir()

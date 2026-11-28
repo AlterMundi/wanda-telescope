@@ -92,4 +92,40 @@ The automated loopback test uses synthetic identities with the existing Home
 cookie name and separate grants for each operation. This exercises protected
 WANDA HTTP and byte-level agreement with the Holodeck fixture. A deployment
 will need the owning service's real identity/grant adapter, production
-capture journal and an authorized node. The fixture does not trigger motion.
+capture journal and an authorized node.
+
+## Simulated mount command contract
+
+An embedding service can pass a `SimulatedMountControl` instance as the
+`motion` argument of the protected loopback fixture. The default fixture
+and static export are camera-only. This route advances the bench model on
+an injected monotonic clock and has no hardware adapter.
+
+| Method and path | Required scope | Response |
+| --- | --- | --- |
+| `GET /mount` | `read` | Simulated position, reference validity, state, fault, mechanical travel and calibration/control revisions. |
+| `POST /mount/commands` | `motion` | Initial acceptance returns 201 with the modeled state at acceptance. Read mount status again to verify progress or completion. |
+
+Commands carry the exact `node_id`, `operation_id`, `operation`,
+`calibration_revision` and `control_revision` from the selected node.
+Use the capture request ID format for the operation ID. `slew` also
+takes a `target` object with finite `ra_deg` and `dec_deg` in mechanical
+degrees relative to home. `track` starts modeled sidereal motion.
+`stop` halts modeled motion without clearing interlocks or establishing
+a position reference. Local home and fault recovery are harness controls.
+
+Slew and tracking require the current control revision. A fresh authorized
+stop can also use an earlier control revision from the same simulated
+controller instance. A restart rejects the old instance's commands.
+The calibration revision pins the simulated envelope settings and rates.
+The controller instance and replay history are process-local. Exact replays
+by the same authorized actor return the original receipt with 200. A replay
+of a completed stop has no effect on later commands. Conflicting operation
+IDs, stale calibration or motion state, invalid reference and out-of-range
+targets return 409. Scope is checked before any receipt or command effect.
+
+These are mechanical simulation inputs. A physical node needs its own
+durable command outcomes, surveyed limits, local interlocks, motor stop,
+calibrated pier-side/sky-coordinate routing and independently verified
+position. WANDA handles motion commands. Holodeck uses the observation
+read contract.
