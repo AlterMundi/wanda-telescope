@@ -1,5 +1,6 @@
 {
   "provenance": "simulated",
+  "assembly_id": "wanda-stop-fixture",
   "components": [
     {
       "id": "camera-lens-and-saddle",

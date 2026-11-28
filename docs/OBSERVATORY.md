@@ -209,12 +209,68 @@ new arm lies inside the real counterweight travel and rerun the clearance
 model with that arm. Off-axis mass can leave a residual torque, and a
 balanced mount still carries the weight of both moving assemblies.
 
+For a holding trial, enter the same `assembly_id` in the load and stop
+trials. Use a passing travel report for the exact envelope and the same
+evidence provenance. This puts both predicted peak poses inside the travel
+selected by the stop and clearance checks.
+
+```sh
+python -m mount.static_loads "$ENVELOPE" "$LOAD_TRIAL" \
+  --travel-report "$TRAVEL_REPORT" > "$STATIC_LOAD_REPORT"
+```
+
 Use the peak poses for the restrained holding and deflection tests. Measure
 cable forces and holding margin at the real lever arms. Size the shaft,
 bearings and supports from the actual load path and spacing. The calculation
 covers static gravity and the supplied disturbance bounds. Acceleration,
 wind, braking, printed-part stiffness and power-loss retention each require
 their own evidence before a physical slew trial.
+
+### Review a restrained powered holding trial
+
+Use a local restrained bench with equivalent dead weight and an independent
+angle reference. Select a proof load, sampling interval, dwell duration and
+movement tolerances from the measured assembly and the intended payload.
+Record whether the selected powered holding path carried the load through
+the dwell without support from the safety restraint or other parts of the
+bench. Keep the safety restraint in place. Record when the pose after
+unloading has settled. Add the signed torques that the drive must resist,
+including gravity and the applied proof load. Leave the drive's reaction
+torque out of that sum. Record how this disturbing torque was measured or
+derived and include the associated uncertainty.
+[Torque convention](https://openstax.org/books/university-physics-volume-1/pages/12-1-conditions-for-static-equilibrium)
+
+Keep a private `wanda.mount-holding-trial/v1` JSON file. Set `schema`,
+`provenance` (`measured` or `simulated`), `assembly_id`, `travel_report_sha256`,
+`static_load_report_sha256`, and `proof_multiplier` (at least 1). Describe the
+selected drive, power and holding setup in `holding_configuration` and the
+measurement methods in `angle_measurement` and `torque_measurement`.
+Under `axes`, supply one `ra` and one `dec` record with these fields.
+
+| Fields | Recorded values |
+| --- | --- |
+| `before_deg`, `released_deg` | Both home-relative mechanical angles as `{ "ra": value, "dec": value }`, settled before loading and after release. |
+| `angle_uncertainty_deg`, `torque_uncertainty_nm` | Absolute measurement bounds. Use the larger of the two angle uncertainties when the measurements differ. |
+| `peak_pose_tolerance_deg` | Allowed deviation on either axis from the modeled peak pose. The pre-load pose and the observed dwell poses must also stay inside screened travel. |
+| `minimum_dwell_s`, `max_sample_gap_s` | Minimum loaded observation span and maximum interval between samples. |
+| `max_deflection_deg`, `max_creep_deg`, `max_residual_deg` | Tested-axis limits for departure from baseline, variation during the dwell and remaining offset after unloading. |
+| `powered_hold_unassisted_verified`, `release_settled_verified` | Boolean bench observations of the powered load path and settling after unloading. |
+| `dwell` | At least two ordered entries with `elapsed_s` starting at zero once loaded, `net_torque_nm` in the signed mechanical axis convention and `pose_deg` containing both angles. |
+
+```sh
+python -m mount.holding_trial "$HOLDING_TRIAL" "$TRAVEL_REPORT" "$STATIC_LOAD_REPORT"
+```
+
+The report checks the weakest recorded net load after torque uncertainty
+against the selected multiplier times the modeled static torque bound. The
+test direction follows the signed modeled peak. If the nominal peak is zero,
+the first torque sample selects the direction. Displacement bounds include
+uncertainty at both ends of each comparison. Exit 0 means the recorded
+samples met the selected checks on both axes. Exit 2 identifies a failed
+bench gate and exit 1 identifies malformed or mismatched evidence. The report
+covers the sampled, powered hold near the selected pose in one direction
+per axis. Reversed loads, motion between samples, dynamics and retention
+without power need separate evidence.
 
 ## Simulated motion bench
 

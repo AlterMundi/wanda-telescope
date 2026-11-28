@@ -96,6 +96,7 @@ def summarize_axis(extrema, uncertainty_nm, other_nm):
     return {
         "nominal_gravity_range_nm": [extrema[0][0], extrema[1][0]],
         "nominal_peak_gravity_torque_nm": abs(peak),
+        "nominal_peak_gravity_torque_signed_nm": peak,
         "nominal_peak_pose_deg": {"ra": ra_deg, "dec": dec_deg},
         "mass_and_center_uncertainty_bound_nm": uncertainty_nm,
         "additional_static_torque_bound_nm": other_nm,
@@ -164,16 +165,44 @@ def check_static_loads(envelope, trial):
     }
 
 
+def static_load_report(envelope_bytes, trial_bytes, travel_bytes=None):
+    envelope, trial = map(json.loads, (envelope_bytes, trial_bytes))
+    geometry_digest = sha256(envelope_bytes).hexdigest()
+    binding = {}
+    if travel_bytes is not None:
+        travel = json.loads(travel_bytes)
+        assembly = trial["assembly_id"]
+        if (
+            travel["schema"] != "wanda.mount-travel-screen/v1"
+            or travel["envelope_sha256"] != geometry_digest
+            or travel["continuous_clearance_pass"] is not True
+            or not isinstance(travel["candidate_ranges_deg"], dict)
+            or travel["input_provenance"] != trial["provenance"]
+            or not isinstance(assembly, str) or not assembly.strip() or travel["assembly_id"] != assembly
+        ):
+            raise ValueError("Select passing travel for the exact geometry, assembly and load provenance")
+        for key in ("ra_range_deg", "dec_range_deg"):
+            lower, upper = angle_range(travel["candidate_ranges_deg"][key])
+            outer_lower, outer_upper = angle_range(envelope[key])
+            if not outer_lower <= lower < 0 < upper <= outer_upper:
+                raise ValueError("The selected travel must enclose home inside the geometry ranges")
+            envelope[key] = [lower, upper]
+        binding = {"assembly_id": assembly, "travel_report_sha256": sha256(travel_bytes).hexdigest()}
+    return {
+        **check_static_loads(envelope, trial), **binding,
+        "envelope_sha256": geometry_digest, "load_trial_sha256": sha256(trial_bytes).hexdigest(),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("envelope", type=Path, help="WANDA clearance configuration JSON")
     parser.add_argument("trial", type=Path, help="Mass, center-of-mass and disturbance bounds JSON")
+    parser.add_argument("--travel-report", type=Path, help="Restrict the load screen to the selected bench travel")
     args = parser.parse_args()
     try:
-        envelope, trial = args.envelope.read_bytes(), args.trial.read_bytes()
-        report = check_static_loads(json.loads(envelope), json.loads(trial))
-        report["envelope_sha256"] = sha256(envelope).hexdigest()
-        report["load_trial_sha256"] = sha256(trial).hexdigest()
+        travel = args.travel_report.read_bytes() if args.travel_report else None
+        report = static_load_report(args.envelope.read_bytes(), args.trial.read_bytes(), travel)
         output = json.dumps(report, indent=2, allow_nan=False)
     except (OSError, ValueError, TypeError, KeyError, OverflowError) as error:
         parser.exit(1, f"{error}\n")
