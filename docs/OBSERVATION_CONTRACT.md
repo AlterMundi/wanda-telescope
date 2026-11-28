@@ -210,6 +210,27 @@ session and video routes on that loopback listener are for local operation.
 Qualify the receiving route with its operator before using a real session
 or distributing the archive to another application.
 
+### Read the mount through the existing node grant
+
+An optional `mount_readback` entry in the owning node's private
+configuration enables `GET /api/observatory/v1/mount/readback` under
+the same current `read` grant. Set `assembly_id` to the selected physical
+or simulated assembly, `snapshot` to an absolute path in an existing private
+directory, and `firmware` to the selected controller's `product`,
+`version` and `pinmap` from the probe. Choose `provenance` as
+`controller-reported` for a bench controller or `simulated` for an emulator.
+Set `max_age_seconds` to the maximum age of the oldest part of the sample.
+Use the [local probe](OBSERVATORY.md#publish-one-local-controller-readback-to-the-protected-node)
+to write or refresh the sample.
+
+The response includes the controller's reported coordinates, tracking,
+GoTo, home, park, pier side and error state, with the capture interval
+and SHA-256 of the exact snapshot. It reports `command_enabled: false`.
+An absent, stale, future-dated or mismatched snapshot yields
+`503 MOUNT_READBACK_UNAVAILABLE`. The node's configured Home route
+can carry the readback along with the other protected APIs. No mount
+telemetry is included in the Holodeck observation projection.
+
 ### WANDA web
 
 WANDA Telescope Control links to `/observation`. The Next.js runtime

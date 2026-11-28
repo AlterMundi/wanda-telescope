@@ -7,6 +7,7 @@ from camera.pi_still import PiStillProfile
 from dev_tools.export_pi_observation import load_object, select_provenance, selected_coverage, verify_coverage
 from utils.observation import OBSERVATORY_PREFIX
 from utils.observation_files import MAX_MANIFEST_BYTES, read_archive_file
+from web.mount_readback import register_mount_readback
 from web.observation_archive import create_archive_app
 from web.observation_capture import CaptureJournal, pi_still_recorder
 from web.observation_home import create_home_authorizer
@@ -64,7 +65,10 @@ def create_configured_observatory(path, camera):
         journal = CaptureJournal(settings["journal"])
         recorder = pi_still_recorder(camera, source, still_profile=profile)
 
-    return create_archive_app(bundle, node_id=node, revision=revision, authorize=authorize, journal=journal, recorder=recorder)
+    archive = create_archive_app(bundle, node_id=node, revision=revision, authorize=authorize, journal=journal, recorder=recorder)
+    if "mount_readback" in settings:
+        register_mount_readback(archive, node, settings["mount_readback"])
+    return archive
 
 
 def attach_observatory(application, archive):

@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from types import SimpleNamespace
@@ -10,10 +11,13 @@ import pytest
 
 from camera.pi_still import save_still_evidence
 from dev_tools.export_pi_observation import export_pi_observation
+from dev_tools.probe_onstepx import publish_snapshot, read_controller
 from tests.test_fixed_fov import IMAGING, NODE as OPTICS_NODE, surveyed_optics
+from tests.test_onstepx_probe import STATIONARY_REPLIES, TestPort
 from tests.test_pi_still_evidence import stub_pi_camera
 from utils.observation import OBSERVATORY_PREFIX, manifest_bytes
-from web import observation_home
+from web import mount_readback, observation_home
+from web.mount_readback import MOUNT_READBACK_PATH
 from web.observation_capture import CAPTURE_AVAILABILITY_PATH, CAPTURE_PATH, CaptureJournal
 from web.observatory_node import attach_observatory, create_configured_observatory
 
@@ -171,6 +175,78 @@ def test_read_only_binding_does_not_create_or_admit_capture(selected, home):
     assert client.get(OBSERVATORY_PREFIX + "/latest.json").status_code == 200
     assert client.get(CAPTURE_AVAILABILITY_PATH).status_code == 404
     assert client.post(CAPTURE_PATH, json={}, headers={"Origin": ORIGIN}).status_code == 404
+
+
+@pytest.fixture
+def mount_selection(selected, tmp_path):
+    path, settings = selected
+    readback = read_controller(TestPort(STATIONARY_REPLIES), timeout=1, simulated=True, status_bracket=True)
+    directory = tmp_path / "mount"
+    directory.mkdir(mode=0o700)
+    snapshot = directory / "current.json"
+    settings["capturers"] = []
+    settings["mount_readback"] = {
+        "snapshot": str(snapshot), "firmware": readback["firmware"], "provenance": "simulated",
+        "max_age_seconds": 60, "assembly_id": "fixture-assembly",
+    }
+    path.write_bytes(manifest_bytes(settings))
+    return path, snapshot, readback
+
+
+def test_mount_readback_needs_a_current_grant_and_reloads_new_observations(mount_selection, home, monkeypatch):
+    path, snapshot, readback = mount_selection
+    client = create_configured_observatory(path, object()).test_client()
+    read_file = Mock(wraps=mount_readback.read_archive_file)
+    monkeypatch.setattr(mount_readback, "read_archive_file", read_file)
+    assert client.get(MOUNT_READBACK_PATH).status_code == 401
+    client.set_cookie("__Host-home", OUTSIDER_COOKIE)
+    assert client.get(MOUNT_READBACK_PATH).status_code == 403
+    read_file.assert_not_called()
+
+    client.set_cookie("__Host-home", READER_COOKIE)
+    unavailable = client.get(MOUNT_READBACK_PATH)
+    assert unavailable.status_code == 503
+    assert unavailable.get_json()["code"] == "MOUNT_READBACK_UNAVAILABLE"
+    publish_snapshot(snapshot, json.dumps(readback))
+    reply = client.get(MOUNT_READBACK_PATH)
+    assert reply.status_code == 200 and reply.headers["Cache-Control"] == "private, no-store"
+    state = reply.get_json()["data"]
+    assert state["readback_sha256"] == sha256(snapshot.read_bytes()).hexdigest()
+    assert state["provenance"] == "simulated" and state["assembly_id"] == "fixture-assembly"
+    assert not state["mount"]["tracking"] and state["command_enabled"] is False
+    assert state["reported_coordinates"] == readback["reported_coordinates"]
+    replies = {**STATIONARY_REPLIES, b":GU#": b"NpET320#"}
+    next_readback = read_controller(TestPort(replies), timeout=1, simulated=True, status_bracket=True)
+    publish_snapshot(snapshot, json.dumps(next_readback))
+    later = client.get(MOUNT_READBACK_PATH).get_json()["data"]
+    assert later["mount"]["tracking"] and later["readback_sha256"] != state["readback_sha256"]
+    headers = {"Origin": ORIGIN}
+    assert client.post(MOUNT_READBACK_PATH, headers=headers).status_code == 405
+    assert client.post(OBSERVATORY_PREFIX + "/mount/commands", headers=headers).status_code == 404
+
+
+@pytest.mark.parametrize("case", ("expired", "future", "different_firmware", "changed_flags", "wrong_kind", "unbracketed"))
+def test_mount_readback_refuses_unusable_telemetry(mount_selection, home, case):
+    path, snapshot, readback = mount_selection
+    if case in ("expired", "future"):
+        shift = -120 if case == "expired" else 120
+        moment = datetime.now(timezone.utc) + timedelta(seconds=shift)
+        readback["read_started_at_utc"] = readback["read_at_utc"] = moment.isoformat()
+    elif case == "different_firmware":
+        readback["firmware"]["pinmap"] = "other controller"
+    elif case == "changed_flags":
+        readback["mount"]["tracking"] = 0
+    elif case == "wrong_kind":
+        readback["provenance"] = "controller-reported"
+    else:
+        del readback["status_bracket"]
+    publish_snapshot(snapshot, json.dumps(readback))
+    client = create_configured_observatory(path, object()).test_client()
+    client.set_cookie("__Host-home", READER_COOKIE)
+    response = client.get(MOUNT_READBACK_PATH)
+    assert response.status_code == 503
+    assert response.get_json()["code"] == "MOUNT_READBACK_UNAVAILABLE"
+    assert str(snapshot) not in response.get_data(as_text=True)
 
 
 def test_capture_profile_requires_a_compatible_startup_measurement(selected):

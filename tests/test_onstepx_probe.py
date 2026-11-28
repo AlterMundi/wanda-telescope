@@ -2,7 +2,7 @@ from collections import deque
 
 import pytest
 
-from dev_tools.probe_onstepx import ProbeError, read_controller
+from dev_tools.probe_onstepx import ProbeError, private_snapshot_path, publish_snapshot, read_controller
 
 
 REPLIES = {
@@ -109,3 +109,32 @@ def test_stationary_probe_rejects_a_changed_angle_or_status(command, final_reply
     port = TestPort({**STATIONARY_REPLIES, command: deque((STATIONARY_REPLIES[command], final_reply))})
     with pytest.raises(ProbeError, match="changed during the stationary sample"):
         read_controller(port, timeout=1, stationary_axes=True)
+
+
+def test_snapshot_brackets_tracking_status_without_a_control_command():
+    tracking = {**REPLIES, b":GU#": b"NpET320#"}
+    port = TestPort(tracking)
+    result = read_controller(port, timeout=1, simulated=True, status_bracket=True)
+    assert port.sent == [*REPLIES, b":GU#"]
+    assert result["mount"]["tracking"] is True and result["status_bracket"] is True
+    assert result["read_started_at_utc"] <= result["read_at_utc"]
+    port = TestPort({**tracking, b":GU#": deque((tracking[b":GU#"], STATIONARY_REPLIES[b":GU#"]))})
+    with pytest.raises(ProbeError, match="state changed during the coordinate sample"):
+        read_controller(port, timeout=1, status_bracket=True)
+
+
+def test_snapshot_is_private_and_replaced_as_a_complete_file(tmp_path):
+    directory = tmp_path / "snapshots"
+    directory.mkdir()
+    directory.chmod(0o755)
+    with pytest.raises(ProbeError, match="private directory"):
+        private_snapshot_path(directory / "status.json")
+    directory.chmod(0o700)
+    path = private_snapshot_path(directory / "status.json")
+    publish_snapshot(path, '{"snapshot":1}')
+    with path.open() as previous:
+        publish_snapshot(path, '{"snapshot":2}')
+        assert previous.read() == '{"snapshot":1}'
+    assert path.read_text() == '{"snapshot":2}'
+    assert path.stat().st_mode & 0o077 == 0
+    assert list(directory.iterdir()) == [path]

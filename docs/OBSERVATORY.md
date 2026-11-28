@@ -104,6 +104,30 @@ drives unpowered for the connection check and mark emulator runs with
 [Pinned OnStepX command reference](https://github.com/hjd1964/OnStepX/blob/dcf7e002a80c9b0fd522f506281e45f0152369b5/docs/COMMAND_REFERENCE.md#status)
 · [pySerial port behavior](https://pyserial.readthedocs.io/en/latest/pyserial_api.html#serial.Serial.open)
 
+### Publish one local controller readback to the protected node
+
+The operator can collect a bounded-age readback for an authorized reader
+without opening the controller from an HTTP request. Use the same selected
+port and first verify its product, firmware version and pinmap. In an
+existing private directory on the owning node, replace the complete
+snapshot with the following command.
+
+```sh
+python -m dev_tools.probe_onstepx "$SERIAL_DEVICE" --baud "$SERIAL_BAUD" \
+  --output "$PRIVATE_MOUNT_SNAPSHOT"
+```
+
+The probe reads packed status before and after the reported RA and DEC, and
+writes the result only when that status agrees. RA and DEC are sequential
+controller replies. Independently check the mechanical position and
+pointing when qualifying a move. A failed refresh leaves the preceding
+sample with its original timestamps. Follow the owning node's
+[readback binding](OBSERVATION_CONTRACT.md#read-the-mount-through-the-existing-node-grant)
+to select the assembly, firmware and maximum age. Use `--simulated`
+with an emulator, including in the first end-to-end route check.
+
+### Check the moving envelope
+
 The [parametric model](../mount/envelope.py) checks the camera and
 counterweight envelopes against a pier and base at sampled RA/DEC poses.
 It also computes a lower bound on clearance over the full modeled angle
