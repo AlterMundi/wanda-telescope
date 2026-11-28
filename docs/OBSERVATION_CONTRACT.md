@@ -84,6 +84,29 @@ Simulated exports carry explicit fixture provenance and the existing
 reader that admits the physical node and its private media. The current
 Holodeck fixture reader qualifies the simulated contract.
 
+## Protected archive reader
+
+An owning service can use `create_archive_app(bundle, node_id=..., revision=...,
+authorize=...)` from `web.observation_archive`. Select the node and
+SHA-256 of the exact completed `latest.json` through the service's trusted
+configuration. The reader checks that revision and the selected JPEG's
+digest, size and decoded dimensions before taking a read-only snapshot.
+Select a new revision explicitly when the owner wants a different capture.
+
+| Method and path | Response |
+| --- | --- |
+| `GET /status` | Selected node and capture, exact `observation_revision`, `availability: archived` and `camera_ready: false`. |
+| `GET /latest` | Wrapped observation, in the same format as the camera fixture. |
+| `GET /latest.json` | Exact manifest bytes for a consumer that checks the revision directly. |
+| `GET /media/<capture_id>.jpg` | Selected JPEG, with its SHA-256 as ETag. Range reads use the same grant. |
+
+The paths sit under `/api/observatory/v1`. There are no preview or command
+routes in this reader. The embedding service supplies its current identity
+and node grant through `authorize`, with operation `read`. The same grant
+protects status, both manifest forms and all media requests, including
+conditional and range reads. Responses use `Cache-Control: private, no-store`.
+Use the application's existing Home authority for a receiving deployment.
+
 ## Protected loopback contract
 
 An embedding service can initialize the fixture with

@@ -18,19 +18,18 @@ import config
 from camera.implementations.mock_camera import MockCamera
 from dev_tools.wanda_motion import MotionConflict, SimulatedMountControl
 from mount.equatorial_bench import finite_number
-from utils.observation import manifest_bytes
+from utils.observation import OBSERVATORY_PREFIX, SHA256_HEX, manifest_bytes
 from web.api_responses import error_response, success_response
 from web.app import WandaApp
 from web.observation_access import protect_observations
 
-PREFIX = "/api/observatory/v1"
+PREFIX = OBSERVATORY_PREFIX
 NODE_ID = "wanda-fixture-01"
 FIXTURE_ID = "fixed-night-v1"
 BASELINE_SESSION = "fixed-night-baseline"
 EPOCH = datetime(2025, 11, 28, 3, tzinfo=timezone.utc)
 WIDTH, HEIGHT = 640, 480
 REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-SHA256 = re.compile(r"[a-f0-9]{64}")
 MOUNT_STATUS = PREFIX + "/mount"
 MOUNT_COMMANDS = MOUNT_STATUS + "/commands"
 CONTROL_REVISION = re.compile(r"[a-f0-9]{32}:(?:0|[1-9][0-9]{0,19})")
@@ -185,7 +184,7 @@ def register_mount_routes(app, motion):
         if command["node_id"] != NODE_ID or any(
             not isinstance(command[key], str) or not pattern.fullmatch(command[key])
             for key, pattern in (
-                ("operation_id", REQUEST_ID), ("calibration_revision", SHA256), ("control_revision", CONTROL_REVISION),
+                ("operation_id", REQUEST_ID), ("calibration_revision", SHA256_HEX), ("control_revision", CONTROL_REVISION),
             )
         ):
             return error_response(code="BAD_MOTION_REQUEST", message="Invalid node, operation ID or revision")
@@ -296,7 +295,7 @@ def create_fixture(capture_dir, *, authorize=None, motion=None):
             return error_response(code="BAD_CAPTURE_REQUEST", message="Invalid request_id")
         expected = payload.get("observed_revision")
         if authorize is not None and (
-            payload["node_id"] != NODE_ID or not isinstance(expected, str) or not SHA256.fullmatch(expected)
+            payload["node_id"] != NODE_ID or not isinstance(expected, str) or not SHA256_HEX.fullmatch(expected)
         ):
             return error_response(code="BAD_CAPTURE_REQUEST", message="Invalid node or observation revision")
         key = (getattr(g, "observation_actor", None), request_id)

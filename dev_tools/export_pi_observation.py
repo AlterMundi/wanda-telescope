@@ -6,15 +6,13 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
-import re
 
 from PIL import Image
 
 from camera.pi_still import STILL_PRIVATE_PREFIX, positive_gain, positive_integer
-from utils.observation import manifest_bytes
+from utils.observation import OBSERVATION_ID, manifest_bytes
 
 
-IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}")
 UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -28,7 +26,7 @@ def load_object(raw, description):
 def select_provenance(source):
     if source.get("kind") == "simulated":
         fixture_id = source.get("fixture_id")
-        if not isinstance(fixture_id, str) or not IDENTIFIER.fullmatch(fixture_id):
+        if not isinstance(fixture_id, str) or not OBSERVATION_ID.fullmatch(fixture_id):
             raise ValueError("A simulated export requires a fixture ID")
         return {"kind": "simulated", "fixture_id": fixture_id}
     if source.get("kind") != "physical":
@@ -79,7 +77,7 @@ def export_pi_observation(jpeg, output, *, node_id, session_id=None, source):
     for label, key in (("node", node_id), ("session", session_id)):
         if label == "session" and key is None:
             continue
-        if not isinstance(key, str) or not IDENTIFIER.fullmatch(key):
+        if not isinstance(key, str) or not OBSERVATION_ID.fullmatch(key):
             raise ValueError(f"Invalid {label} ID")
     provenance = select_provenance(source)
     field_of_view = measured_field_of_view(source)
