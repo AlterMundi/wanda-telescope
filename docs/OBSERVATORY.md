@@ -386,6 +386,49 @@ identifies the observed settings at the two readback times.
 [OnStepX limit implementation](https://github.com/hjd1964/OnStepX/blob/dcf7e002a80c9b0fd522f506281e45f0152369b5/src/telescope/mount/limits/Limits.command.cpp)
 · [GoTo per-axis rates](https://github.com/hjd1964/OnStepX/blob/dcf7e002a80c9b0fd522f506281e45f0152369b5/src/telescope/mount/goto/Goto.cpp)
 
+### Reduce measured home cycles
+
+After screening stops and clearance, record ten or more supervised local
+home cycles with the restrained assembly. Start from different measured
+poses on both sides of home for each axis. Record the signed mechanical
+angles before motion and again after reaching rest. Use the independent
+home reference from the stop trial. Collect an idle `--configuration`
+readback at each endpoint so the report can compare controller settings and
+capture the controller's home indication separately from the measured pose.
+Include a power cycle and independently observe whether the mount stayed
+stationary after power returned until the operator initiated homing.
+[OnStepX home and status reference](https://github.com/hjd1964/OnStepX/blob/dcf7e002a80c9b0fd522f506281e45f0152369b5/docs/COMMAND_REFERENCE.md#park--home--limits--status)
+
+The private trial uses `schema: "wanda.mount-homing-trial/v1"`. Record its
+`assembly_id`, `provenance` (`measured` or `simulated`), `angle_measurement`,
+`travel_report_sha256` and `configuration_report_sha256`. Select the exact
+current readback from the configuration comparison in
+`configuration_readback` (an object with `readback` path and `sha256`).
+Enter per-axis `tolerance_deg` and `uncertainty_deg` with `ra` and `dec`
+values. The initial repeatability and home-reference target is 0.1° per
+axis, including the measurement uncertainty.
+
+Each entry in `cycles` carries a distinct `id`, a `start` and `settled`
+record (each with `readback`, `sha256` and independently measured
+`mechanical_deg` containing `ra` and `dec`), and
+`local_home_started_at_utc` between the two readbacks. For a power cycle,
+add `power_cycle` with `off_at_utc`, `restored_at_utc`,
+`restored_without_motion` and `evidence` identifying the local record.
+Use UTC throughout. Readback paths can be absolute or relative to the trial.
+
+```sh
+python -m mount.homing_trial "$HOME_TRIAL" "$TRAVEL_REPORT" "$CONFIG_REPORT" > "$HOME_REPORT"
+```
+
+The reducer checks distinct readbacks in time order, matching firmware and
+settings, and endpoint positions within the screened travel. It reports
+the settled position spread plus twice the measurement uncertainty and
+the maximum error from marked home plus one uncertainty. Exit 0 means
+the recorded cycles met the selected home tolerance and observed the
+power-restore conditions. Exit 2 preserves a valid but unsuccessful trial.
+Exit 1 reports invalid or mismatched evidence. The reducer runs offline.
+Use the separate path and stop measurements for motion between endpoints.
+
 ### Reduce a recorded slew path
 
 At the restrained bench, record both mechanical axes independently of
