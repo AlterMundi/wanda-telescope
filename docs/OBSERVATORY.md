@@ -77,9 +77,11 @@ operations. Verify the chosen board, drive ratio, axis direction, switches
 and pier-side policy before adapting WANDA to its commands.
 
 The [parametric model](../mount/envelope.py) checks the camera and
-counterweight envelopes against a pier and base at sampled RA/DEC poses and
-can export the closest pose as STEP. Its [example dimensions](../mount/envelope-example.json)
-are placeholders. For the next revision measure the complete moving head
+counterweight envelopes against a pier and base at sampled RA/DEC poses.
+It also computes a lower bound on clearance over the full modeled angle
+ranges and can export the closest sampled pose as STEP.
+Its [example dimensions](../mount/envelope-example.json) are placeholders.
+For the next revision measure the complete moving head
 including connectors and cable service loops, weigh it and locate its center
 of mass relative to each axis. Record rail and fastener geometry, available
 motor and driver models, transmission ratio, bearings and shaft dimensions,
@@ -92,10 +94,26 @@ python -m mount.envelope mount/envelope-example.json --step /tmp/wanda-envelope.
 
 Use a separate CAD environment. Model coordinates have +Z up and +Y toward
 the elevated celestial pole. RA/DEC angles are mechanical relative to the
-modeled home. The envelopes omit the drive housings and transmission.
-Before routing cables or fabricating parts, include the actual hardware,
-full cable sweep and hard stops, refine sampling near the closest poses
-and check continuous paths. A STEP envelope is a clearance study.
+modeled home. Each pose can be at most half a grid interval from the nearest
+sample along either axis. The model bounds the resulting travel of each
+body by its maximum rotation radius times that angle in radians. It adds
+both axis contributions for the head and uses RA alone for the
+counterweight. Subtracting those travel bounds from the minimum sampled
+distances gives the reported continuous lower bound.
+
+The command exits 0 when the lower bound meets the requested clearance.
+Exit 1 means a sampled pose is below the requirement. Exit 2 means the
+samples pass and the bound is inconclusive. Use a smaller sample interval
+to tighten an inconclusive bound or find an interference. Reproduce both
+cases with `python -m unittest tests.test_mount_envelope` in the CAD environment.
+In JSON, `clearance_pass` reports the sampled result and
+`continuous_clearance_pass` reports the full-range result.
+
+The calculation covers the camera and counterweight envelopes against the
+base and pier. The model omits the drive housings, transmission and cable
+sweep. Include the measured hardware, full cable sweep and hard stops
+before using the ranges for a physical trial. A STEP envelope is a
+clearance study.
 
 ## Simulated motion bench
 
