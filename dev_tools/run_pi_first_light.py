@@ -2,6 +2,7 @@
 
 import argparse
 from datetime import datetime, timezone
+from functools import partial
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -10,22 +11,27 @@ from threading import Event
 from PIL import Image
 
 from camera.pi_still import STILL_PRIVATE_PREFIX, parse_still_mode, positive_gain, positive_integer
+from dev_tools.check_pi_camera import MAX_LISTING_BYTES, select_camera
 from dev_tools.export_pi_observation import export_pi_observation, load_object, select_provenance, selected_coverage
 from session.controller import SessionController
 from utils.observation import OBSERVATION_ID, manifest_bytes
+from utils.observation_files import read_archive_file
 
 
 FRAME_COUNT = 2
 REPORT_NAME = "first-light-report.json"
 
 
-def open_pi_camera(directory):
+def open_pi_camera(directory, *, camera_id=None, still_mode=None):
     try:
         from camera.implementations.pi_camera import PiCamera
     except ImportError as error:
         raise RuntimeError("Install the Raspberry Pi camera system bindings in this environment") from error
-    return PiCamera(capture_dir=str(directory), camera_id=os.environ.get("WANDA_PI_CAMERA_ID"),
-                    still_mode=parse_still_mode(os.environ.get("WANDA_PI_STILL_MODE")))
+    return PiCamera(
+        capture_dir=str(directory),
+        camera_id=camera_id if camera_id is not None else os.environ.get("WANDA_PI_CAMERA_ID"),
+        still_mode=still_mode if still_mode is not None else parse_still_mode(os.environ.get("WANDA_PI_STILL_MODE")),
+    )
 
 
 def utc_now():
@@ -54,6 +60,11 @@ def record_session(directory, session_id, expected_sensor, exposure_us, gain, re
         report["opened_camera_id"] = camera.opened_camera_id
         if not model or model.casefold() != expected_sensor.casefold():
             raise ValueError("The opened sensor does not match the selected sensor")
+        native = report.get("native_camera_selection")
+        if native is not None and (
+            camera.opened_camera_id != native["camera_id"] or report.get("selected_still_mode") != native["selected_still_mode"]
+        ):
+            raise ValueError("The opened camera and selected still mode must match the native inventory")
         camera.set_exposure_us(exposure_us, gain=gain)
         # The regular session controller supplies the still capture pipeline.
         # This bench uses fixed optics and never constructs a mount adapter.
@@ -107,7 +118,8 @@ def verify_frames(directory, *, node_id, session_id, source, exposure_us, report
         })
 
 
-def run_first_light(directory, *, source, node_id, session_id, exposure_us, gain, camera_factory=open_pi_camera):
+def run_first_light(directory, *, source, node_id, session_id, exposure_us, gain,
+                    camera_factory=open_pi_camera, native_selection=None):
     provenance = select_provenance(source)
     field_of_view, _ = selected_coverage(source)
     if provenance["kind"] != "physical" or type(source.get("mirrored", False)) is not bool:
@@ -118,6 +130,11 @@ def run_first_light(directory, *, source, node_id, session_id, exposure_us, gain
         raise ValueError("The session ID conflicts with the first-light output names")
     if positive_integer(exposure_us) is None or positive_gain(gain) is None:
         raise ValueError("Select a positive exposure in microseconds and finite analogue gain")
+    if native_selection is not None:
+        if native_selection["sensor"].casefold() != provenance["sensor"].casefold():
+            raise ValueError("The selected native inventory sensor does not match the source information")
+        camera_factory = partial(camera_factory, camera_id=native_selection["camera_id"],
+                                 still_mode=tuple(native_selection["selected_still_mode"]))
     directory = Path(directory).resolve()
     directory.mkdir(mode=0o700, exist_ok=False)
     report = {
@@ -127,6 +144,10 @@ def run_first_light(directory, *, source, node_id, session_id, exposure_us, gain
         "requested_exposure_us": exposure_us, "requested_analogue_gain": gain,
         "frames": [], "session": None, "issues": [],
     }
+    if native_selection is not None:
+        report["native_camera_selection"] = {
+            key: native_selection[key] for key in ("listing_sha256", "rpicam_index", "camera_id", "sensor", "selected_still_mode")
+        }
     record_session(directory, session_id, provenance["sensor"], exposure_us, gain, report, camera_factory)
     verify_frames(directory, node_id=node_id, session_id=session_id, source=source, exposure_us=exposure_us, report=report)
     status, frames = report["session"], report["frames"]
@@ -153,11 +174,19 @@ def main():
     parser.add_argument("--session-id", default="first-light")
     parser.add_argument("--exposure-us", required=True, type=int)
     parser.add_argument("--gain", required=True, type=float)
+    parser.add_argument("--rpicam-listing", type=Path, help="Bind the run to the saved native camera inventory")
     args = parser.parse_args()
     try:
         source = load_object(args.source_info.read_bytes(), "Source information")
+        selection = None
+        if args.rpicam_listing is not None:
+            mode = parse_still_mode(os.environ.get("WANDA_PI_STILL_MODE"))
+            if mode is None:
+                raise ValueError("Select WANDA_PI_STILL_MODE when binding the session to a native listing")
+            raw = read_archive_file(args.rpicam_listing.resolve(strict=True), MAX_LISTING_BYTES)
+            selection = select_camera(raw, os.environ.get("WANDA_PI_CAMERA_ID"), mode)
         report = run_first_light(args.directory, source=source, node_id=args.node_id, session_id=args.session_id,
-                                 exposure_us=args.exposure_us, gain=args.gain)
+                                exposure_us=args.exposure_us, gain=args.gain, native_selection=selection)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     print(args.directory.resolve() / REPORT_NAME)

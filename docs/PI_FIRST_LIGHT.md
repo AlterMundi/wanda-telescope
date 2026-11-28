@@ -62,13 +62,39 @@ The Pi path checks the opened libcamera ID before configuring stills. Leave
 the variable unset for the existing automatic selection.
 [Picamera2 multiple-camera reference](https://datasheets.raspberrypi.com/camera/picamera2-manual.pdf)
 
+### Match the native listing to WANDA's camera
+
+Keep the original output privately and select the exact libcamera ID if
+the listing contains several cameras. Select the size and bit depth using
+the native mode rows. The check reports the corresponding index for
+`rpicam-still --camera`, the listing digest, and the selected camera's modes.
+Picamera2 can enumerate the same devices in a different order.
+
+```sh
+rpicam-still --list-cameras > "$NATIVE_LISTING"
+export WANDA_PI_CAMERA_ID='exact-libcamera-Id'
+export WANDA_PI_STILL_MODE='WIDTH:HEIGHT:BIT_DEPTH'
+/usr/bin/python3 -Es -m dev_tools.check_pi_camera "$NATIVE_LISTING" --configure
+```
+
+Run `--configure` on the selected Pi while other camera apps are stopped.
+It opens the camera through WANDA, checks the driver-negotiated sensor mode,
+reports available control ranges, and releases the camera without starting
+the stream or making an exposure. The command can read an existing listing
+offline without `--configure`. Reported ranges describe the configuration.
+Use a completed still to establish delivered exposure and gain. The camera
+identifier and raw inventory remain with the private bench record.
+[Native camera and mode options](https://www.raspberrypi.com/documentation/accessories/camera-software.html#list-cameras)
+· [Picamera2 sensor modes](https://datasheets.raspberrypi.com/camera/picamera2-manual.pdf)
+
 ## Confirm exposure with saved-frame metadata
 
 Set up a stable temporary support with the optics in clear view. At night,
 start with a short native still and repeat at longer exposures while retaining
 the same camera, sensor mode, gain and lens. Run one camera application at a
 time. The example uses camera index 0. Confirm the index against the listing.
-Use `--mode` if you need to fix a supported sensor mode.
+For the pinned bench, use the index printed by the native listing check and
+pass `--mode "$WANDA_PI_STILL_MODE"` to keep the same sensor mode.
 
 ```sh
 (
@@ -165,6 +191,13 @@ shutter and gain that the bench verified for this setup.
     --node-id wanda-fixed-01 --source-info /path/to/local-source.json \
     --exposure-us 5000000 --gain 1
 ```
+
+Add `--rpicam-listing "$NATIVE_LISTING"` to bind the run to the exact
+saved native inventory. With that option, WANDA checks the selected still
+mode and source sensor against the listing before opening the camera.
+The run then uses the exact libcamera ID and mode. The private report
+records the native index, still mode and listing SHA-256 alongside the
+actual opened device and completed image evidence.
 
 The command opens the Pi camera, verifies its advertised sensor, runs two
 stills through WANDA's session controller with tracking off, and releases the

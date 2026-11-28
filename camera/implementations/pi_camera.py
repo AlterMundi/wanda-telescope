@@ -17,22 +17,11 @@ from picamera2.encoders import H264Encoder
 from picamera2.outputs import FileOutput
 from ..base import AbstractCamera
 from ..pi_still import (
-    STILL_PRIVATE_PREFIX, PiStillBusy, PiStillModeMismatch, PiStillProfileMismatch, configured_still_mode, pixel_vector,
+    STILL_PRIVATE_PREFIX, PiStillBusy, PiStillModeMismatch, PiStillProfileMismatch, configured_still_mode, control_range, pixel_vector,
     positive_gain, positive_integer, read_completed_frame, save_still_evidence, still_imaging,
 )
 
 logger = logging.getLogger(__name__)
-
-
-def control_range(limits):
-    """Read Picamera2's (min, max, default) or older control ranges."""
-    if isinstance(limits, (tuple, list)) and len(limits) >= 2:
-        lower, upper = limits[:2]
-    else:
-        lower, upper = getattr(limits, "min", None), getattr(limits, "max", None)
-    if positive_gain(lower) is not None and positive_gain(upper) is not None and lower <= upper:
-        return lower, upper
-    return None
 
 
 class PiCamera(AbstractCamera):

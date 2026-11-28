@@ -1,0 +1,139 @@
+"""Cross-check the selected CSI camera and mode before a WANDA first-light run."""
+
+import argparse
+from hashlib import sha256
+import os
+from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+
+from camera.pi_still import configured_still_mode, control_range, parse_still_mode
+from utils.observation import manifest_bytes
+from utils.observation_files import read_archive_file
+
+
+CAMERA_ROW = re.compile(r"\s*(\d+)\s*:\s*([^\[\n]+?)\s*\[[^\]]*\]\s*\(([^\n]+)\)\s*")
+FORMAT_ROW = re.compile(r"\s*(?:Modes:\s*)?'([\w-]+)'\s*:\s*(.*)")
+RAW_DEPTH = re.compile(r"(?:S(?:RGGB|GRBG|GBRG|BGGR)|R)([1-9][0-9]?)(?:_(CSI2P|PISP_COMP[12]))?")
+MODE_ROW = re.compile(
+    r"\s*([1-9]\d*)x([1-9]\d*)\s*\[(\d+(?:\.\d+)?|nan) fps\s*-\s*"
+    r"\((-?\d+),\s*(-?\d+)\)/([1-9]\d*)x([1-9]\d*) crop\]\s*",
+)
+MAX_LISTING_BYTES = 256 * 1024
+
+
+def parse_listing(raw):
+    cameras, camera, pixel_format = [], None, None
+    lines = raw.decode("utf-8").splitlines()
+    first = next((index for index, line in enumerate(lines) if line.strip() == "Available cameras"), None)
+    if first is None:
+        raise ValueError("No native camera inventory found in rpicam-still --list-cameras output")
+    for line in lines[first + 1:]:
+        item = CAMERA_ROW.fullmatch(line)
+        if item is not None:
+            index, model, identifier = item.groups()
+            camera = {"rpicam_index": int(index), "sensor": model.strip(), "camera_id": identifier, "modes": []}
+            cameras.append(camera)
+            pixel_format = None
+            continue
+        if camera is None:
+            continue
+        format_row = FORMAT_ROW.fullmatch(line)
+        if format_row:
+            pixel_format, line = format_row.groups()
+        mode = MODE_ROW.fullmatch(line)
+        if mode and pixel_format is not None:
+            width, height, fps, *crop = mode.groups()
+            depth = RAW_DEPTH.fullmatch(pixel_format)
+            bit_depth = None
+            if depth is not None:
+                bit_depth = 16 if depth[2] in ("PISP_COMP1", "PISP_COMP2") else int(depth[1])
+            camera["modes"].append({
+                "size_px": [int(width), int(height)], "bit_depth": bit_depth,
+                "format": pixel_format, "max_fps": None if fps == "nan" else float(fps),
+                "native_reported_crop_px": list(map(int, crop)),
+            })
+    if not cameras:
+        raise ValueError("No CSI camera rows found in the native inventory")
+    if any(len({camera[key] for camera in cameras}) != len(cameras) for key in ("rpicam_index", "camera_id")):
+        raise ValueError("The native inventory contains duplicate camera indices or IDs")
+    return cameras
+
+
+def select_camera(raw, camera_id=None, still_mode=None):
+    cameras = parse_listing(raw)
+    matches = [camera for camera in cameras if camera_id is None or camera_id == camera["camera_id"]]
+    if len(matches) != 1:
+        raise ValueError("Select one exact libcamera ID from the native inventory")
+    camera = matches[0]
+    report = {"listing_sha256": sha256(raw).hexdigest(), **camera}
+    if still_mode is not None:
+        width, height, depth = still_mode
+        modes = [mode for mode in camera["modes"] if (mode["size_px"], mode["bit_depth"]) == ([width, height], depth)]
+        if not modes:
+            raise ValueError("The exact still size and bit depth are absent from this camera's native listing")
+        if any(
+            (mode["native_reported_crop_px"], mode["max_fps"]) != (modes[0]["native_reported_crop_px"], modes[0]["max_fps"])
+            for mode in modes[1:]
+        ):
+            raise ValueError("The native listing has different crops or rates at the selected size and depth")
+        report["selected_still_mode"] = list(still_mode)
+    return report
+
+
+def probe_configuration(selection, *, camera_type=None):
+    """Configure with the same WANDA driver as capture, then release it without starting the stream."""
+    if camera_type is None:
+        from camera.implementations.pi_camera import PiCamera
+        camera_type = PiCamera
+    mode = tuple(selection["selected_still_mode"])
+    with TemporaryDirectory(prefix="wanda-pi-camera-check-") as folder:
+        backend = camera_type(capture_dir=folder, camera_id=selection["camera_id"], still_mode=mode)
+        try:
+            try:
+                backend.initialize()
+            except Exception as error:
+                raise RuntimeError(f"WANDA could not configure the selected camera: {error}") from error
+            model = backend.sensor_model
+            negotiated = configured_still_mode(backend.camera.camera_configuration())
+            if (
+                backend.opened_camera_id != selection["camera_id"] or not model
+                or model.casefold() != selection["sensor"].casefold() or negotiated != mode
+            ):
+                raise ValueError("WANDA opened a sensor or configured a still mode different from the native selection")
+            controls = backend.camera.camera_controls
+            return {
+                "opened_camera_id": backend.opened_camera_id, "sensor": model,
+                "negotiated_still_mode": list(negotiated),
+                "reported_control_ranges": {
+                    name: control_range(controls.get(name)) for name in ("ExposureTime", "AnalogueGain", "FrameDurationLimits")
+                },
+            }
+        finally:
+            backend.cleanup()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("listing", type=Path, help="Saved stdout from rpicam-still --list-cameras")
+    parser.add_argument("--camera-id", default=os.environ.get("WANDA_PI_CAMERA_ID"))
+    parser.add_argument("--still-mode", default=os.environ.get("WANDA_PI_STILL_MODE"))
+    parser.add_argument("--configure", action="store_true", help="Configure the selected WANDA camera and close it without capturing")
+    args = parser.parse_args()
+    try:
+        mode = parse_still_mode(args.still_mode)
+        if args.configure and mode is None:
+            raise ValueError("Select the exact still mode before configuring the camera")
+        raw = read_archive_file(args.listing.resolve(strict=True), MAX_LISTING_BYTES)
+        selection = select_camera(raw, args.camera_id, mode)
+        report = {"schema": "wanda.pi-camera-check/v1", "native": selection}
+        if args.configure:
+            report["wanda_configuration"] = probe_configuration(selection)
+        print(manifest_bytes(report).decode(), end="")
+    except (OSError, ValueError, RuntimeError, ImportError, KeyError) as error:
+        parser.exit(1, f"{error}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
