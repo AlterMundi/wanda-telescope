@@ -34,6 +34,7 @@ Use `--mode` if you need to fix a supported sensor mode.
 ```sh
 (
     bench_dir=$(mktemp -d "${PWD}/wanda-first-light.XXXXXXXX") || exit 1
+    printf '%s\n' "$bench_dir"
     for shutter_us in 100000 1000000 5000000 15000000 30000000
     do
         rpicam-still --camera 0 --nopreview --immediate \
@@ -49,11 +50,29 @@ JSON. Record `AnalogueGain`, image dimensions and mode crop as reported.
 Treat a missing readback as unknown and repeat a clamped shutter to confirm
 the limit in that configuration. The sequence is a starting ladder. If longer
 times are needed, extend it only after the shorter frames decode and the
-metadata follows the requested values. Capture a matching dark frame at the
-chosen settings. A native JPEG and metadata pair prove the camera stack for
-that setting. Run the WANDA two-frame session separately with tracking off
-and compare its own output before declaring WANDA first light.
+metadata follows the requested values.
 [Raspberry Pi long-exposure guide](https://www.raspberrypi.com/documentation/accessories/camera-software.html#capture-long-exposures)
+
+From the WANDA checkout with Pillow installed, summarize a finished or
+interrupted ladder. Substitute the path printed by the capture shell or the
+directory where its JPEG and JSON pairs were copied.
+
+```sh
+python -m dev_tools.check_pi_first_light /path/to/wanda-first-light
+```
+
+For a different ladder, add its requested exposures in microseconds in capture
+order. The report includes both file hashes and the decoded JPEG dimensions.
+It flags exposure differences beyond the larger of 1 ms or 1% of the request.
+That comparison is a bench diagnostic. The command exits with status 1 if any
+expected pair or exposure/gain readback is missing or invalid. A complete
+report can still show a mismatch. Preserve the actual sensor mode and clock
+source with the bench notes and keep the images and metadata local.
+
+Capture a matching dark frame at the chosen settings. A native JPEG and
+metadata pair document the sensor settings recorded for that frame. Run the WANDA
+two-frame session separately with tracking off and compare its own output
+before declaring WANDA first light.
 
 ## Qualify a lens and choose the enclosure
 
