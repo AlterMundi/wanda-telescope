@@ -347,7 +347,8 @@ class SessionController:
         
         # Capture image using camera
         if hasattr(self.camera, 'capture_file'):
-            self.camera.capture_file(filename)
+            if self.camera.capture_file(filename) is False:
+                raise RuntimeError("Camera did not save the requested session still")
             return True
         elif hasattr(self.camera, 'capture_still'):
             # For cameras that use capture_still, we need to handle the filename differently

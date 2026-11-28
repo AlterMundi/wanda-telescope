@@ -90,6 +90,38 @@ white-balance settling window. Compare actual elapsed time and captured
 metadata during the Pi bench to measure the selected driver's startup cost.
 [Picamera2 request timestamp selection](https://datasheets.raspberrypi.com/camera/picamera2-manual.pdf)
 
+## Run the two-frame WANDA session from the Pi
+
+At the fixed nighttime bench, finish the native ladder and release its camera
+process before starting WANDA. Use the selected sensor's advertised model
+as `sensor` in the local [source information](#export-one-observation-locally).
+Fill in the actual lens and clock source. Include the angular coverage if the
+survey used this same sensor, lens, focus, recording mode and cover.
+
+From the WANDA checkout, using the Python environment with the Pi camera
+bindings, run the session into a new private output directory. Substitute the
+shutter and gain that the bench verified for this setup.
+
+```sh
+python -m dev_tools.run_pi_first_light /path/to/new-private-run \
+    --node-id wanda-fixed-01 --source-info /path/to/local-source.json \
+    --exposure-us 5000000 --gain 1
+```
+
+The command opens the Pi camera, verifies its advertised sensor, runs two
+stills through WANDA's session controller with tracking off, and releases the
+camera. It keeps the original JPEGs and same-request evidence in `first-light/`
+and copies verified JPEGs into individual bundles under `observations/`.
+Open `first-light-report.json` for the exact manifest digests, measured
+exposure and gain, and capture timestamps. A failed second shot preserves a
+verified first frame. Use a fresh directory to repeat the bench.
+
+Exit 0 means both stills and readbacks passed the session check. Exit 2
+reports incomplete evidence or an exposure outside the larger of 1 ms or
+1% of the requested value. Exit 1 means invalid input or a failure writing
+the report. Review the actual sky image, timing provenance and measured
+coverage before choosing a bundle as the startup observation.
+
 ## Read the WANDA session evidence
 
 For stills saved by a Pi session or the normal WANDA capture action, WANDA
