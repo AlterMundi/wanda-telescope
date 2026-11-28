@@ -11,13 +11,14 @@ import tempfile
 from threading import RLock
 
 import cv2
-from flask import Flask, request, send_file
+from flask import Flask, g, request, send_file
 import numpy as np
 
 import config
 from camera.implementations.mock_camera import MockCamera
 from web.api_responses import error_response, success_response
 from web.app import WandaApp
+from web.observation_access import protect_observations
 
 PREFIX = "/api/observatory/v1"
 NODE_ID = "wanda-fixture-01"
@@ -26,6 +27,7 @@ BASELINE_SESSION = "fixed-night-baseline"
 EPOCH = datetime(2025, 11, 28, 3, tzinfo=timezone.utc)
 WIDTH, HEIGHT = 640, 480
 REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+SHA256 = re.compile(r"[a-f0-9]{64}")
 
 
 def utc(when):
@@ -66,6 +68,14 @@ def image_ref(name, contents):
         "sha256": hashlib.sha256(contents).hexdigest(),
         "byte_count": len(contents),
     }
+
+
+def manifest_bytes(data):
+    return (json.dumps(data, sort_keys=True, indent=2) + "\n").encode()
+
+
+def observation_revision(observation):
+    return hashlib.sha256(manifest_bytes(observation)).hexdigest()
 
 
 class FixtureCamera(MockCamera):
@@ -153,7 +163,7 @@ class FixtureCamera(MockCamera):
         return True
 
 
-def create_fixture(capture_dir):
+def create_fixture(capture_dir, *, authorize=None):
     if not config.LOCAL_MODE or os.environ.get("MOCK_MOUNT") != "1":
         raise RuntimeError("The observation fixture requires WANDA_LOCAL=1 and MOCK_MOUNT=1")
 
@@ -163,6 +173,8 @@ def create_fixture(capture_dir):
     wanda = WandaApp(camera=camera)
     app = Flask(__name__, static_folder=None)
     app.config["TRUSTED_HOSTS"] = ["127.0.0.1", "localhost"]
+    if authorize is not None:
+        protect_observations(app, NODE_ID, PREFIX + "/capture", authorize)
 
     preview_dir = capture_dir / "preview"
     preview_dir.mkdir()
@@ -182,26 +194,28 @@ def create_fixture(capture_dir):
         "frames": frames,
     }
     captures = {}
-    request_lock = RLock()
 
     @app.get(PREFIX + "/status")
     def observation_status():
         session_status = wanda.session_controller.get_session_status()
         with camera.lock:
-            latest_id = camera.latest["capture_id"] if camera.latest else None
-        return success_response({
+            latest = camera.latest
+        status = {
             "schema": "wanda.node-status/v1",
             "node_id": NODE_ID,
             "mode": "fixture",
             "camera_ready": camera.started,
-            "latest_capture_id": latest_id,
+            "latest_capture_id": latest["capture_id"] if latest else None,
             "session": {
                 "id": session_status["name"] or None,
                 "state": session_status["status"],
                 "completed_images": session_status["images_captured"],
                 "total_images": session_status["total_images"],
             },
-        })
+        }
+        if authorize is not None:
+            status["observation_revision"] = observation_revision(latest)
+        return success_response(status)
 
     @app.get(PREFIX + "/latest")
     def latest_observation():
@@ -226,20 +240,32 @@ def create_fixture(capture_dir):
     @app.post(PREFIX + "/capture")
     def capture_observation():
         payload = request.get_json(silent=True)
-        if not isinstance(payload, dict) or set(payload) != {"request_id"}:
-            return error_response(code="BAD_CAPTURE_REQUEST", message="Expected a request_id")
+        fields = {"request_id"} if authorize is None else {"node_id", "request_id", "observed_revision"}
+        if not isinstance(payload, dict) or set(payload) != fields:
+            return error_response(code="BAD_CAPTURE_REQUEST", message="Unexpected capture fields")
         request_id = payload["request_id"]
         if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
             return error_response(code="BAD_CAPTURE_REQUEST", message="Invalid request_id")
-        with request_lock:
-            if request_id in captures:
-                return success_response(captures[request_id])
+        expected = payload.get("observed_revision")
+        if authorize is not None and (
+            payload["node_id"] != NODE_ID or not isinstance(expected, str) or not SHA256.fullmatch(expected)
+        ):
+            return error_response(code="BAD_CAPTURE_REQUEST", message="Invalid node or observation revision")
+        key = (getattr(g, "observation_actor", None), request_id)
+        with camera.lock:
+            if key in captures:
+                revision, result = captures[key]
+                if expected != revision:
+                    return error_response(code="CAPTURE_REQUEST_CONFLICT", message="Request ID already used with another revision", http_status=409)
+                return success_response(result)
+            if expected is not None and expected != observation_revision(camera.latest):
+                return error_response(code="OBSERVATION_CHANGED", message="Read current observation status before capturing", http_status=409)
             try:
                 result = camera.capture_manual()
             except OSError:
                 app.logger.exception("Fixture capture failed")
                 return error_response(code="CAPTURE_FAILED", message="Fixture capture failed", http_status=500)
-            captures[request_id] = result
+            captures[key] = (expected, result)
         return success_response(result, http_status=201)
 
     return wanda, app
@@ -283,7 +309,7 @@ def export_baseline(output):
             output.mkdir(parents=True, exist_ok=False)
             (output / "media").mkdir()
             for name, data in (("status", status), ("latest", latest), ("preview", preview)):
-                (output / f"{name}.json").write_text(json.dumps(data, indent=2) + "\n")
+                (output / f"{name}.json").write_bytes(manifest_bytes(data))
             for path, data in assets.items():
                 (output / path).write_bytes(data)
         finally:

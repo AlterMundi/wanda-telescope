@@ -61,3 +61,35 @@ belong to the later physical adapter.
 Regenerate into a new directory with `--export <directory>`. The committed
 manifest and assets are the byte-level reference because encoder builds can
 produce different JPEGs from the same pixels.
+
+## Protected loopback contract
+
+An embedding service can initialize the fixture with
+`create_fixture(capture_dir, authorize=...)` to exercise the protected
+route. The callback receives the request, exact node ID and `read` or
+`capture` operation. It returns `ObservationAccess(actor_ref, allowed)`
+from the receiving service's verified identity and current node grant.
+Status, preview and every JPEG read use the same read decision. Capture
+requires a separate current grant. The protected fixture returns 401 for
+an unauthenticated actor, 403 for a refused grant and 503 when it cannot
+obtain a decision. Its responses use `Cache-Control: private, no-store`.
+The caller owns identity verification, expiry, revocation, origin checks
+and cache boundaries. Use the existing Home or selected service authority
+at that boundary.
+
+In protected mode `GET /status` also returns `observation_revision`.
+It is SHA-256 over the latest observation serialized as JSON with sorted keys,
+two-space indentation and one trailing newline. It matches the pinned
+`latest.json` digest after the baseline session. A protected capture takes
+`node_id`, `request_id` and `observed_revision`. The fixture checks the
+revision and records capture under one lock. A stale revision returns
+`409 OBSERVATION_CHANGED`. An exact replay from the same authorized actor
+returns the original receipt. Reusing that actor's request ID for another
+revision returns `409 CAPTURE_REQUEST_CONFLICT`. A grant is checked before
+each replay. Request history is process-local in this fixture.
+
+The automated loopback test uses synthetic identities with the existing Home
+cookie name and separate grants for each operation. This exercises protected
+WANDA HTTP and byte-level agreement with the Holodeck fixture. A deployment
+will need the owning service's real identity/grant adapter, production
+capture journal and an authorized node. The fixture does not trigger motion.
