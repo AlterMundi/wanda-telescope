@@ -76,6 +76,33 @@ supports GEM configuration and distinct home, park, slew and tracking
 operations. Verify the chosen board, drive ratio, axis direction, switches
 and pier-side policy before adapting WANDA to its commands.
 
+### OnStepX read-only bench probe
+
+With the drives unpowered and the controller logic powered, use the
+known serial device and baud rate from its operator configuration.
+Install pySerial in the selected bench environment and use the local
+probe on the machine that owns that port.
+
+```sh
+python -m pip install pyserial==3.5
+python -m dev_tools.probe_onstepx /dev/serial/by-id/SELECTED_DEVICE --baud SELECTED_BAUD
+```
+
+The probe checks the product reply before it reads firmware version,
+hardware pinmap, packed status and the telescope's reported RA and DEC.
+It uses fixed, read-only queries and stops on unexpected framing, replies
+or timeouts. Its output records whether the controller reports home,
+park and tracking, plus mount geometry, pier side and general error
+code. Retain these values and the host UTC readback time next to the
+bench measurements. Verify switch positions and pointing independently.
+
+Use a port free of other clients. Opening USB serial can briefly change
+DTR or RTS on some hardware, even with both requested low. Keep the
+drives unpowered for the connection check and mark emulator runs with
+`--simulated`.
+[Pinned OnStepX command reference](https://github.com/hjd1964/OnStepX/blob/dcf7e002a80c9b0fd522f506281e45f0152369b5/docs/COMMAND_REFERENCE.md#status)
+· [pySerial port behavior](https://pyserial.readthedocs.io/en/latest/pyserial_api.html#serial.Serial.open)
+
 The [parametric model](../mount/envelope.py) checks the camera and
 counterweight envelopes against a pier and base at sampled RA/DEC poses.
 It also computes a lower bound on clearance over the full modeled angle
