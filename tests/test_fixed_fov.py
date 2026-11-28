@@ -17,6 +17,11 @@ NODE = "wanda-fov-test"
 SETUP = "fixed-optics-fixture"
 SOURCE = {"kind": "simulated", "fixture_id": SETUP}
 CENTER = [160, 140]
+IMAGING = {
+    "sensor_model": "fixture-sensor", "sensor_output_size_px": [800, 700], "sensor_bit_depth": 12,
+    "scaler_crop_px": [10, 20, 790, 675], "transform": {"hflip": False, "vflip": False, "transpose": False},
+}
+OPTICS = {"kind": "physical", "sensor": "fixture-sensor", "lens": "fixture-lens", "clock_source": "fixture-clock", "optics_setup_id": SETUP}
 
 
 def marked_xy(bearing, radius):
@@ -24,7 +29,7 @@ def marked_xy(bearing, radius):
     return [CENTER[0] + radius * math.cos(angle), CENTER[1] + radius * math.sin(angle)]
 
 
-def survey(root, assembly="bare", *, obstructed=None):
+def survey(root, assembly="bare", *, obstructed=None, source=SOURCE, imaging=None):
     rays = []
     jpeg = root / f"{assembly}.jpg"
     pixels = np.full((280, 320, 3), 12, dtype=np.uint8)
@@ -42,11 +47,11 @@ def survey(root, assembly="bare", *, obstructed=None):
         pixels[y-1:y+2, x-1:x+2] = 240
         rays.append(ray)
 
-    save_still_evidence(jpeg, pixels, {"ExposureTime": 100_000, "AnalogueGain": 1.0}, "2025-01-01T00:00:00Z", {})
+    save_still_evidence(jpeg, pixels, {"ExposureTime": 100_000, "AnalogueGain": 1.0}, "2025-01-01T00:00:00Z", {}, imaging=imaging)
     bundle = root / f"{assembly}-frame"
-    observation = export_pi_observation(jpeg, bundle, node_id=NODE, source=SOURCE)
+    observation = export_pi_observation(jpeg, bundle, node_id=NODE, source=source)
     return observation, {
-        "node_id": NODE, "provenance": "simulated", "optics_setup_id": SETUP,
+        "node_id": NODE, "provenance": source["kind"], "optics_setup_id": SETUP,
         "assembly": assembly, "survey_method": "Scripted surveyed targets", "zenith_xy": CENTER,
         "cross_ray_tolerance_px": 1, "rays": rays,
         "bundle": bundle.name, "manifest_sha256": sha256((bundle / "latest.json").read_bytes()).hexdigest(),
@@ -106,3 +111,63 @@ def test_refuses_provenance_mismatch_unpinned_image_and_bad_survey_geometry(tmp_
         measure_selection(tmp_path, {**selection, "rays": [{**rays[0], "visible_xy": marked_xy(90, 100)}, *rays[1:]]})
     with pytest.raises(ValueError, match="more than once"):
         measure_selection(tmp_path, {**selection, "rays": [*rays, rays[0]]})
+
+
+@pytest.fixture
+def surveyed_optics(tmp_path):
+    _, selection = survey(tmp_path, source=OPTICS, imaging=IMAGING)
+    report = measure_selection(tmp_path, selection)
+    path = tmp_path / "coverage.json"
+    raw = manifest_bytes(report)
+    path.write_bytes(raw)
+    return report, {**OPTICS, "coverage_report": {"path": str(path), "sha256": sha256(raw).hexdigest()}}
+
+
+def test_qualifies_a_new_frame_using_the_exact_surveyed_optics(tmp_path, surveyed_optics):
+    report, selected = surveyed_optics
+    assert report["optics_profile"]["pi_imaging"] == IMAGING
+    jpeg = tmp_path / "night.jpg"
+    save_still_evidence(jpeg, np.zeros((280, 320, 3), dtype=np.uint8), {}, "2025-01-02T00:00:00Z", {}, imaging=IMAGING)
+    exported = export_pi_observation(jpeg, tmp_path / "night", node_id=NODE, source=selected)
+
+    assert exported["capture_id"] != report["capture_id"]
+    assert exported["field_of_view"] == report["field_of_view"]
+    assert exported["provenance"]["coverage_report_sha256"] == selected["coverage_report"]["sha256"]
+    assert exported["pi_imaging"] == IMAGING
+    assert str(tmp_path) not in (tmp_path / "night/latest.json").read_text()
+
+
+@pytest.mark.parametrize("change", ["crop", "mode", "image", "transform", "lens", "setup", "mirror", "unobserved"])
+def test_rejects_coverage_reuse_when_frame_profile_changes(tmp_path, surveyed_optics, change):
+    _, selected = surveyed_optics
+    jpeg = tmp_path / "night.jpg"
+    imaging = dict(IMAGING)
+    shape = (280, 320, 3)
+    if change in ("crop", "unobserved"):
+        imaging["scaler_crop_px"] = [17, 20, 783, 675] if change == "crop" else None
+    elif change == "mode":
+        imaging["sensor_bit_depth"] = 10
+    elif change == "image":
+        shape = (240, 320, 3)
+    elif change == "transform":
+        imaging["transform"] = {**IMAGING["transform"], "hflip": True}
+    elif change == "lens":
+        selected["lens"] = "different-lens"
+    elif change == "setup":
+        selected["optics_setup_id"] = "different-assembly"
+    elif change == "mirror":
+        selected["mirrored"] = True
+    save_still_evidence(jpeg, np.zeros(shape, dtype=np.uint8), {}, "2025-01-02T00:00:00Z", {}, imaging=imaging)
+    with pytest.raises(ValueError, match="does not match the frame's optics"):
+        export_pi_observation(jpeg, tmp_path / "night", node_id=NODE, source=selected)
+    assert not (tmp_path / "night").exists()
+
+
+def test_rejects_different_report_bytes_and_wrong_sensor_label(tmp_path, surveyed_optics):
+    _, selected = surveyed_optics
+    jpeg = tmp_path / "bare.jpg"
+    with pytest.raises(ValueError, match="does not match the still evidence"):
+        export_pi_observation(jpeg, tmp_path / "night", node_id=NODE, source={**selected, "sensor": "wrong-sensor"})
+    (tmp_path / "coverage.json").write_bytes(b"{}")
+    with pytest.raises(ValueError, match="does not match the selected SHA-256"):
+        export_pi_observation(jpeg, tmp_path / "night", node_id=NODE, source=selected)

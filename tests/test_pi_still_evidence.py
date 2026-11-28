@@ -243,7 +243,14 @@ def test_preview_ceiling_does_not_replace_the_next_still_request(tmp_path, monke
 
     request = Mock()
     request.make_array.return_value = np.zeros((8, 10, 3), dtype=np.uint8)
-    request.get_metadata.return_value = {"ExposureTime": 49_998_000, "AnalogueGain": 4.0}
+    request.get_metadata.return_value = {
+        "ExposureTime": 49_998_000, "AnalogueGain": 4.0,
+        "ScalerCrop": SimpleNamespace(x=15, y=24, width=3190, height=2330),
+    }
+    request.config = {
+        "sensor": {"output_size": (3280, 2464), "bit_depth": 10},
+        "transform": SimpleNamespace(hflip=False, vflip=False, transpose=False),
+    }
     hardware.capture_request.return_value = request
     hardware.reset_mock()
     jpeg = tmp_path / "still.jpg"
@@ -260,6 +267,10 @@ def test_preview_ceiling_does_not_replace_the_next_still_request(tmp_path, monke
     evidence = json.loads((tmp_path / ".wanda-frame-still.jpg.json").read_bytes())
     assert evidence["requested"] == {"exposure_mode": "manual", "exposure_us": 60_000_000, "analogue_gain": 8.0}
     assert evidence["exposure_us"] == 49_998_000 and evidence["analogue_gain"] == 4.0
+    assert evidence["pi_imaging"] == {
+        "sensor_model": "imx219", "sensor_output_size_px": [3280, 2464], "sensor_bit_depth": 10,
+        "scaler_crop_px": [15, 24, 3190, 2330], "transform": {"hflip": False, "vflip": False, "transpose": False},
+    }
 
 
 @pytest.mark.parametrize("scientific_profile", [{"version": 2}, None])

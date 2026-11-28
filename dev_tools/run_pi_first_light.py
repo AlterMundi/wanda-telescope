@@ -10,7 +10,7 @@ from threading import Event
 from PIL import Image
 
 from camera.pi_still import STILL_PRIVATE_PREFIX, positive_gain, positive_integer
-from dev_tools.export_pi_observation import export_pi_observation, load_object, measured_field_of_view, select_provenance
+from dev_tools.export_pi_observation import export_pi_observation, load_object, select_provenance, selected_coverage
 from session.controller import SessionController
 from utils.observation import OBSERVATION_ID, manifest_bytes
 
@@ -97,13 +97,15 @@ def verify_frames(directory, *, node_id, session_id, source, exposure_us, report
             "capture_id": observation["capture_id"],
             "started_at_utc": observation["started_at_utc"], "completed_at_utc": observation["completed_at_utc"],
             "exposure_us": measured, "analogue_gain": observation["analogue_gain"], "image": observation["image"],
+            "pi_imaging": observation.get("pi_imaging"),
+            "coverage_report_sha256": observation["provenance"].get("coverage_report_sha256"),
             "exposure_within_tolerance": None if measured is None else abs(measured - exposure_us) <= tolerance,
         })
 
 
 def run_first_light(directory, *, source, node_id, session_id, exposure_us, gain, camera_factory=open_pi_camera):
     provenance = select_provenance(source)
-    field_of_view = measured_field_of_view(source)
+    field_of_view, _ = selected_coverage(source)
     if provenance["kind"] != "physical" or type(source.get("mirrored", False)) is not bool:
         raise ValueError("Select the local physical camera, lens, clock source and image orientation")
     if not all(isinstance(value, str) and OBSERVATION_ID.fullmatch(value) for value in (node_id, session_id)):

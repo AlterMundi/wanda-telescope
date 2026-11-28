@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from dev_tools.export_pi_observation import load_object
+from dev_tools.export_pi_observation import load_object, optics_profile
 from utils.observation import OBSERVATION_ID, SHA256_HEX, manifest_bytes
 from utils.observation_files import load_archive, read_archive_file
 
@@ -123,7 +123,7 @@ def measure_selection(root, selection):
 
     axes = {"horizontal": axis_bracket(results[0], results[180]), "vertical": axis_bracket(results[90], results[270])}
     visible_horizon = [item["horizon_point"] for item in results.values() if item["horizon"] == "visible"]
-    return {
+    report = {
         "schema": "wanda.fixed-fov/v1", "node_id": node, "optics_setup_id": setup,
         "assembly": selection["assembly"], "survey_method": survey, "provenance": kind,
         "capture_id": observation["capture_id"], "manifest_sha256": digest, "image_sha256": image["sha256"],
@@ -143,6 +143,13 @@ def measure_selection(root, selection):
         },
         "rays": [results[key] for key in sorted(results)],
     }
+    archived_setup = observation["provenance"].get("optics_setup_id")
+    if archived_setup is not None and archived_setup != setup:
+        raise ValueError("The survey optics setup differs from the selected observation")
+    profile = optics_profile(observation)
+    if archived_setup == setup and profile is not None:
+        report["optics_profile"] = profile
+    return report
 
 
 def main():

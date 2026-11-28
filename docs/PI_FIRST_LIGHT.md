@@ -135,7 +135,9 @@ At the fixed nighttime bench, finish the native ladder and release its camera
 process before starting WANDA. Use the selected sensor's advertised model
 as `sensor` in the local [source information](#export-one-observation-locally).
 Fill in the actual lens and clock source. Include the angular coverage if the
-survey used this same sensor, lens, focus, recording mode and cover.
+survey used this same sensor, lens, focus, recording mode and cover. Use the
+[coverage report selection](#record-a-fixed-camera-coverage-survey) to check
+that the frame's recorded imaging profile matches the survey.
 
 From the WANDA checkout, using the Python environment with the Pi camera
 bindings, run the session into a new private output directory. Substitute the
@@ -172,6 +174,12 @@ those controls to the JPEG by SHA-256, byte count and dimensions. Check the
 digest before using the values and keep the sidecars on the node until the
 observation has a selected private sharing route. Missing controls are null.
 The configured manual settings are recorded separately under `requested`.
+The `pi_imaging` object records the opened sensor model, sensor output size,
+bit depth and orientation transform of the completed still, plus its
+`ScalerCrop` in native sensor pixels. Missing fields are null. The decoded
+JPEG dimensions stay separate from the sensor mode and crop.
+[Picamera2 sensor configuration](https://datasheets.raspberrypi.com/camera/picamera2-manual.pdf)
+· [libcamera ScalerCrop](https://docs.libcamera.org/master/internal-api/namespacelibcamera_1_1controls.html)
 
 `frame_received_at_utc` is when the node received the completed request.
 `sensor_timestamp_ns` is the camera's boot-relative sensor timestamp and
@@ -209,7 +217,8 @@ where linear sensor values are useful and allow disk space for each DNG.
 Create a local source information JSON object with `kind: "physical"` and
 the identified `sensor`, `lens` and `clock_source` only after verifying that
 unit. Optionally include `field_of_view` with numeric `horizontal_deg` and
-`vertical_deg` and a `method` string describing the measurement. Set
+`vertical_deg` and a `method` string describing an operator-supplied
+measurement, or select the surveyed report as described below. Set
 `mirrored` if the stored image is mirrored. For simulated trials use
 `{"kind":"simulated","fixture_id":"pi-export-trial"}`.
 
@@ -249,7 +258,9 @@ For a natural horizon, distinguish the surveyed 0° level from terrain and
 buildings. A strongly tilted view needs its own calibration.
 [All-sky camera calibration example](https://arxiv.org/abs/2501.08358)
 
-Export the selected calibration JPEG to a local observation bundle. Create a
+Set `optics_setup_id` in the source information for the current sensor, lens,
+focus, mode and cover, then export the selected calibration JPEG to a local
+observation bundle. Create a
 private survey JSON file with `node_id`, `provenance`, `bundle` and
 `manifest_sha256` as for the other reducers. Supply `optics_setup_id` for the
 specific sensor, lens, focus and recording mode, and set `assembly` to `bare`
@@ -277,11 +288,15 @@ at those bearings. Inspect the arcs between them for localized clipping and
 check glare separately. Compare bare and enclosed reports for the same
 `optics_setup_id` and orientation.
 
-Copy the report's `field_of_view` object into the source information for the
-night observation only when its sensor, lens, focus, mode and cover match the
-calibration. Keep the coverage report and its selection digest in the private
-bench record. The exported angular values are the surveyed visible lower
-bounds.
+After verifying the focus and cover are still the same, use the same
+`optics_setup_id` for the night observation. Add `coverage_report` with the
+absolute local `path` and the exact `sha256` of `coverage.json` to the source
+information. The report must belong to the same node and setup. WANDA also
+matches the lens, sensor mode, crop, image dimensions and orientation before
+including the measured field and the report's digest in a new observation.
+If the recorded profile changes or is incomplete, export the frame without
+that coverage reference or survey its actual setup. The coverage files, local
+paths and lens/focus notes stay with the private bench record.
 
 The [July 2025 WANDA OWNI concept](https://github.com/AlterMundi/wanda-telescope-HW/blob/0f81dfe306945254a3a008f9a961726fe7b69107/images/wanda-concept.jpg)
 shows a dome, a zenith-facing optical stack over a level chassis and a

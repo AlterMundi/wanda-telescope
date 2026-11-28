@@ -9,11 +9,13 @@ from pathlib import Path
 
 from PIL import Image
 
-from camera.pi_still import STILL_PRIVATE_PREFIX, positive_gain, positive_integer
-from utils.observation import OBSERVATION_ID, manifest_bytes
+from camera.pi_still import STILL_PRIVATE_PREFIX, pixel_vector, positive_gain, positive_integer
+from utils.observation import OBSERVATION_ID, SHA256_HEX, manifest_bytes
+from utils.observation_files import read_archive_file
 
 
 UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+MAX_COVERAGE_BYTES = 256 * 1024
 
 
 def load_object(raw, description):
@@ -24,18 +26,22 @@ def load_object(raw, description):
 
 
 def select_provenance(source):
+    setup = source.get("optics_setup_id")
+    if setup is not None and (not isinstance(setup, str) or not OBSERVATION_ID.fullmatch(setup)):
+        raise ValueError("Select a valid optics setup ID")
+    optics = {} if setup is None else {"optics_setup_id": setup}
     if source.get("kind") == "simulated":
         fixture_id = source.get("fixture_id")
         if not isinstance(fixture_id, str) or not OBSERVATION_ID.fullmatch(fixture_id):
             raise ValueError("A simulated export requires a fixture ID")
-        return {"kind": "simulated", "fixture_id": fixture_id}
+        return {"kind": "simulated", "fixture_id": fixture_id, **optics}
     if source.get("kind") != "physical":
         raise ValueError("Select physical or simulated provenance")
     fields = ("sensor", "lens", "clock_source")
     if not all(isinstance(source.get(key), str) and source[key].strip() for key in fields):
         raise ValueError("Physical provenance requires the operator's sensor, lens and clock source")
     return {
-        "kind": "physical", "identification": "operator-reported",
+        "kind": "physical", "identification": "operator-reported", **optics,
         **{key: source[key].strip() for key in fields},
     }
 
@@ -52,6 +58,73 @@ def measured_field_of_view(source):
     ) or not isinstance(fov["method"], str) or not fov["method"].strip():
         raise ValueError("Invalid measured field of view")
     return fov
+
+
+def selected_coverage(source):
+    field = measured_field_of_view(source)
+    selection = source.get("coverage_report")
+    if selection is None:
+        return field, None
+    if not isinstance(selection, dict):
+        raise ValueError("Select a local coverage report and its SHA-256")
+    path, digest = selection.get("path"), selection.get("sha256")
+    if not isinstance(path, str) or not Path(path).is_absolute() or not isinstance(digest, str) or not SHA256_HEX.fullmatch(digest):
+        raise ValueError("Select an absolute coverage report path and its SHA-256")
+    raw = read_archive_file(Path(path).resolve(strict=True), MAX_COVERAGE_BYTES)
+    if sha256(raw).hexdigest() != digest:
+        raise ValueError("Coverage report does not match the selected SHA-256")
+    report = load_object(raw, "Coverage report")
+    reported_field = measured_field_of_view(report)
+    if (report.get("schema") != "wanda.fixed-fov/v1" or reported_field is None
+            or not all(isinstance(report.get(key), str) and SHA256_HEX.fullmatch(report[key])
+                       for key in ("manifest_sha256", "image_sha256"))
+            or (field is not None and field != reported_field)):
+        raise ValueError("The selected coverage report must pin its calibration frame and supply the declared field of view")
+    return reported_field, report
+
+
+def validate_imaging(imaging):
+    if not isinstance(imaging, dict) or set(imaging) != {
+        "sensor_model", "sensor_output_size_px", "sensor_bit_depth", "scaler_crop_px", "transform",
+    }:
+        raise ValueError("Invalid Pi imaging evidence")
+    sensor, size, depth, crop, transform = (
+        imaging[key] for key in ("sensor_model", "sensor_output_size_px", "sensor_bit_depth", "scaler_crop_px", "transform")
+    )
+    if (
+        (sensor is not None and (not isinstance(sensor, str) or not sensor.strip()))
+        or (size is not None and pixel_vector(size, 2) is None)
+        or (depth is not None and positive_integer(depth) is None)
+        or (crop is not None and pixel_vector(crop, 4, offset_count=2) is None)
+        or (transform is not None and (not isinstance(transform, dict) or set(transform) != {"hflip", "vflip", "transpose"}
+                                      or any(type(value) is not bool for value in transform.values())))
+    ):
+        raise ValueError("Invalid Pi imaging evidence")
+
+
+def optics_profile(observation):
+    imaging = observation.get("pi_imaging")
+    if imaging is None:
+        return None
+    validate_imaging(imaging)
+    if any(value is None for value in imaging.values()):
+        return None
+    image, provenance, orientation = (observation[key] for key in ("image", "provenance", "orientation"))
+    if type(orientation.get("mirrored")) is not bool:
+        return None
+    return {"pi_imaging": imaging, "image_size_px": [image["width_px"], image["height_px"]],
+            "lens": provenance.get("lens"), "mirrored": orientation["mirrored"]}
+
+
+def verify_coverage(observation, report):
+    provenance = observation["provenance"]
+    profile = optics_profile(observation)
+    if (
+        profile is None or not provenance.get("optics_setup_id")
+        or observation["node_id"] != report.get("node_id") or provenance["kind"] != report.get("provenance")
+        or provenance["optics_setup_id"] != report.get("optics_setup_id") or profile != report.get("optics_profile")
+    ):
+        raise ValueError("The selected coverage report does not match the frame's optics and imaging profile")
 
 
 def select_times(record):
@@ -101,7 +174,7 @@ def export_pi_observation(jpeg, output, *, node_id, session_id=None, source):
         if not isinstance(key, str) or not OBSERVATION_ID.fullmatch(key):
             raise ValueError(f"Invalid {label} ID")
     provenance = select_provenance(source)
-    field_of_view = measured_field_of_view(source)
+    field_of_view, coverage = selected_coverage(source)
     mirrored = source.get("mirrored", False)
     if type(mirrored) is not bool:
         raise ValueError("The mirrored field must be a boolean")
@@ -146,6 +219,16 @@ def export_pi_observation(jpeg, output, *, node_id, session_id=None, source):
             "mirrored": mirrored, "sky_solution": None,
         },
     }
+    imaging = record.get("pi_imaging")
+    if imaging is not None:
+        validate_imaging(imaging)
+        model = imaging["sensor_model"]
+        if not simulated and model is not None and model.casefold() != provenance["sensor"].casefold():
+            raise ValueError("The selected sensor does not match the still evidence")
+        observation["pi_imaging"] = imaging
+    if coverage is not None:
+        verify_coverage(observation, coverage)
+        provenance["coverage_report_sha256"] = source["coverage_report"]["sha256"]
     status = {
         "schema": "wanda.node-status/v1",
         "node_id": node_id, "latest_capture_id": capture_id, "camera_ready": False,

@@ -79,6 +79,10 @@ frame minus its measured exposure. Missing or inconsistent sensor timing
 leaves `started_at_utc` null. The source information also identifies
 sensor, lens and clock source as reported by the operator. Optional measured
 field of view gives the horizontal and vertical extents and method.
+Pi stills can include `pi_imaging` with the sensor mode, crop and transform
+recorded for the capture. When the selected surveyed report matches the
+recorded frame profile, provenance also carries `optics_setup_id` and
+`coverage_report_sha256`. These refer to the original private survey.
 `orientation.sky_solution` remains null until there is a sky calibration.
 
 Simulated exports carry explicit fixture provenance and the existing

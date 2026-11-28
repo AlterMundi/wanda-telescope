@@ -17,7 +17,7 @@ from picamera2.encoders import H264Encoder
 from picamera2.outputs import FileOutput
 from ..base import AbstractCamera
 from ..pi_still import (
-    STILL_PRIVATE_PREFIX, PiStillBusy, positive_gain, positive_integer, read_completed_frame, save_still_evidence,
+    STILL_PRIVATE_PREFIX, PiStillBusy, positive_gain, positive_integer, read_completed_frame, save_still_evidence, still_imaging,
 )
 
 logger = logging.getLogger(__name__)
@@ -409,7 +409,8 @@ class PiCamera(AbstractCamera):
                 )
                 with staging as directory:
                     raw_dng = Path(directory) / "frame.dng" if save_raw else None
-                    frame, metadata, received_at = read_completed_frame(self.camera, raw_dng, flush=flush)
+                    frame, metadata, received_at, configuration = read_completed_frame(self.camera, raw_dng, flush=flush)
+                    imaging = still_imaging(self.sensor_model, configuration, metadata)
 
                     self.camera.stop()
                     self.started = False
@@ -424,7 +425,7 @@ class PiCamera(AbstractCamera):
                     # Still RGB888 provides the BGR byte order expected by OpenCV.
                     save_still_evidence(
                         filename, frame, metadata, received_at, requested, raw_dng=raw_dng,
-                        earliest_start_utc_ns=earliest_start_utc_ns,
+                        earliest_start_utc_ns=earliest_start_utc_ns, imaging=imaging,
                     )
 
                 self.capture_status = "Ready"
@@ -676,7 +677,7 @@ class PiCamera(AbstractCamera):
         """Capture and verify exposure settings are applied correctly."""
         try:
             # Capture with flush to ensure fresh data
-            image, metadata, _ = read_completed_frame(self.camera)
+            image, metadata, _, _ = read_completed_frame(self.camera)
 
             # Verify exposure settings
             actual_us = metadata['ExposureTime']

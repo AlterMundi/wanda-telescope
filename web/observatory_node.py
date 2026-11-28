@@ -3,7 +3,7 @@
 from hashlib import sha256
 from pathlib import Path
 
-from dev_tools.export_pi_observation import load_object, measured_field_of_view, select_provenance
+from dev_tools.export_pi_observation import load_object, select_provenance, selected_coverage, verify_coverage
 from utils.observation import OBSERVATORY_PREFIX
 from utils.observation_files import MAX_MANIFEST_BYTES, read_archive_file
 from web.observation_archive import create_archive_app
@@ -30,12 +30,18 @@ def create_configured_observatory(path, camera):
         selected = load_object(raw, "Startup observation")
         source = settings["source"]
         physical = select_provenance(source)
+        field, coverage = selected_coverage(source)
         baseline = selected["provenance"]
         mirrored = source.get("mirrored", False)
         if (physical["kind"] != "physical" or any(baseline.get(key) != physical[key] for key in ("kind", "sensor", "lens"))
-                or selected.get("field_of_view") != measured_field_of_view(source)
+                or selected.get("field_of_view") != field
                 or type(mirrored) is not bool or selected["orientation"]["mirrored"] is not mirrored):
             raise ValueError("Protected capture requires a physical startup observation with the selected optics and image orientation")
+        if coverage is not None:
+            verify_coverage(selected, coverage)
+        expected_coverage = source["coverage_report"]["sha256"] if coverage is not None else None
+        if baseline.get("coverage_report_sha256") != expected_coverage:
+            raise ValueError("The startup observation and capture configuration must pin the same coverage report")
         model = getattr(camera, "sensor_model", None)
         if not isinstance(model, str) or model.casefold() != physical["sensor"].casefold():
             raise ValueError("The opened Pi sensor does not match the selected observation")

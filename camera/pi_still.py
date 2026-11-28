@@ -26,7 +26,7 @@ def read_completed_frame(camera, raw_output=None, *, flush=True):
         metadata = request.get_metadata()
         if raw_output is not None:
             request.save_dng(str(raw_output))
-        return frame, metadata, received
+        return frame, metadata, received, getattr(request, "config", None)
     finally:
         request.release()
 
@@ -39,7 +39,34 @@ def positive_gain(value):
     return value if type(value) in (int, float) and 0 < value < math.inf else None
 
 
-def save_still_evidence(filename, frame, metadata, received_at, requested, *, raw_dng=None, earliest_start_utc_ns=None):
+def pixel_vector(values, length, *, offset_count=0):
+    if not isinstance(values, (tuple, list)) or len(values) != length:
+        return None
+    if any(type(value) is not int or value < (0 if i < offset_count else 1) for i, value in enumerate(values)):
+        return None
+    return list(values)
+
+
+def still_imaging(sensor_model, configuration, metadata):
+    """Record configured sensor sampling and the completed frame's actual crop."""
+    config = configuration if isinstance(configuration, dict) else {}
+    sensor = config.get("sensor")
+    sensor = sensor if isinstance(sensor, dict) else {}
+    transform = config.get("transform")
+    flips = {name: getattr(transform, name, None) for name in ("hflip", "vflip", "transpose")}
+    crop = metadata.get("ScalerCrop")
+    if crop is not None and not isinstance(crop, (tuple, list)):
+        crop = [getattr(crop, name, None) for name in ("x", "y", "width", "height")]
+    return {
+        "sensor_model": sensor_model.casefold() if sensor_model else None,
+        "sensor_output_size_px": pixel_vector(sensor.get("output_size"), 2),
+        "sensor_bit_depth": positive_integer(sensor.get("bit_depth")),
+        "scaler_crop_px": pixel_vector(crop, 4, offset_count=2),
+        "transform": flips if all(type(value) is bool for value in flips.values()) else None,
+    }
+
+
+def save_still_evidence(filename, frame, metadata, received_at, requested, *, raw_dng=None, earliest_start_utc_ns=None, imaging=None):
     """Publish the evidence record last, bound to the JPEG and optional staged DNG."""
     destination = Path(filename)
     encoded, buffer = cv2.imencode(destination.suffix, frame)
@@ -66,6 +93,8 @@ def save_still_evidence(filename, frame, metadata, received_at, requested, *, ra
         record["raspberry_pi_timing"] = {
             "frame_wall_clock_reference": "first-pixel-readout", "earliest_start_utc_ns": earliest_start_utc_ns,
         }
+    if imaging is not None:
+        record["pi_imaging"] = imaging
     evidence_path = destination.with_name(f"{STILL_PRIVATE_PREFIX}{destination.name}.json")
     raw_path = evidence_path.with_suffix(".dng")
     if raw_dng is not None:

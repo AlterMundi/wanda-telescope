@@ -9,6 +9,7 @@ import pytest
 
 from camera.pi_still import save_still_evidence
 from dev_tools.export_pi_observation import export_pi_observation
+from tests.test_fixed_fov import IMAGING, NODE as OPTICS_NODE, surveyed_optics
 from utils.observation import OBSERVATORY_PREFIX, manifest_bytes
 from web import observation_home
 from web.observation_capture import CAPTURE_PATH, CaptureJournal
@@ -158,6 +159,45 @@ def test_read_only_binding_does_not_create_or_admit_capture(selected, home):
     client.set_cookie("__Host-home", READER_COOKIE)
     assert client.get(OBSERVATORY_PREFIX + "/latest.json").status_code == 200
     assert client.post(CAPTURE_PATH, json={}, headers={"Origin": ORIGIN}).status_code == 404
+
+
+def test_protected_capture_preserves_the_qualified_coverage_reference(tmp_path, surveyed_optics, home):
+    coverage, source = surveyed_optics
+    bundle = tmp_path / "baseline"
+    export_pi_observation(tmp_path / "bare.jpg", bundle, node_id=OPTICS_NODE, source=source)
+    revision = sha256((bundle / "latest.json").read_bytes()).hexdigest()
+    path = tmp_path / "config.json"
+    settings = {
+        "node_id": OPTICS_NODE, "bundle": str(bundle), "revision": revision, "home_origin": ORIGIN,
+        "readers": [READ], "capturers": [CAPTURE], "journal": str(tmp_path / "journal"), "source": source,
+    }
+
+    class OpticalPi(FixturePi):
+        sensor_model = IMAGING["sensor_model"]
+
+        def capture_file_once(self, filename):
+            self.requests += 1
+            save_still_evidence(filename, np.zeros((280, 320, 3), dtype=np.uint8), {}, "2025-01-03T00:00:00Z", {}, imaging=IMAGING)
+            return True
+
+    camera = OpticalPi()
+    manual = {key: value for key, value in source.items() if key != "coverage_report"}
+    path.write_bytes(manifest_bytes({**settings, "source": {**manual, "field_of_view": coverage["field_of_view"]}}))
+    with pytest.raises(ValueError, match="pin the same coverage report"):
+        create_configured_observatory(path, camera)
+    path.write_bytes(manifest_bytes(settings))
+    client = create_configured_observatory(path, camera).test_client()
+    client.set_cookie("__Host-home", CAPTURE_COOKIE)
+    data = {"node_id": OPTICS_NODE, "request_id": "surveyed-shutter", "observed_revision": revision}
+    result = client.post(CAPTURE_PATH, json=data, headers={"Origin": ORIGIN})
+    assert result.status_code == 201 and camera.requests == 1
+    receipt = result.get_json()["data"]
+    CaptureJournal(settings["journal"]).select_archive(OPTICS_NODE, receipt["observation_revision"], expected=None, provenance="physical")
+    client.set_cookie("__Host-home", READER_COOKIE)
+    frame = client.get(OBSERVATORY_PREFIX + "/latest.json").get_json()
+    assert frame["capture_id"] == receipt["capture_id"]
+    assert frame["provenance"]["coverage_report_sha256"] == source["coverage_report"]["sha256"]
+    assert frame["field_of_view"] == coverage["field_of_view"]
 
 
 def test_normal_launcher_attaches_the_api_to_its_camera(selected, home, monkeypatch):
