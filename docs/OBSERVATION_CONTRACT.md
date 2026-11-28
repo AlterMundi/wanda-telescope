@@ -151,6 +151,26 @@ reconciliation. Preserve that workspace and journal for inspection. A
 known busy refusal returns `CAPTURE_CAMERA_BUSY`, records that the Pi did
 not start a still request and leaves admission open for another command.
 
+### Local capture reconciliation
+
+On the owning node, inspect the journal with the same WANDA release that
+handles its capture commands. Its per-node file lock covers the worker
+from admission through completion. Keep the journal and lock files on the
+node's local filesystem and retain the workspace named by the pending token.
+
+```sh
+python -m dev_tools.review_capture /path/to/private-journal --node-id wanda-fixed-01 pending
+python -m dev_tools.review_capture /path/to/private-journal --node-id wanda-fixed-01 review REQUEST_TOKEN
+```
+
+Review recovers a completed receipt when the archived manifest and image
+verify. An active worker blocks local review. After inspecting an inactive
+workspace whose outcome cannot be verified, run the same review command
+with `--close-unverified "Observed local outcome"`. That records the note
+with a UTC timestamp, preserves the old request and files, and allows new
+requests. The old request still returns `CAPTURE_CLOSED_UNVERIFIED` and
+cannot trigger the camera again. Local review notes stay in the journal.
+
 ## Protected loopback contract
 
 An embedding service can initialize the fixture with

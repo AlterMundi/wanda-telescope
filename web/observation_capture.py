@@ -1,6 +1,7 @@
 """Persist admission before attempting a remotely requested WANDA still."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import logging
@@ -9,6 +10,7 @@ import sqlite3
 from uuid import uuid4
 
 from flask import g, request
+from PIL import Image
 
 from camera.pi_still import PiStillBusy
 from dev_tools.export_pi_observation import export_pi_observation
@@ -45,17 +47,41 @@ class CaptureJournal:
                 )
             """)
 
+    @contextmanager
+    def _node_guard(self, node):
+        # A process owns the lock before inserting an admission and until it
+        # returns or exits. A local reviewer uses the same persistent inode.
+        from fcntl import LOCK_EX, LOCK_NB, flock
+
+        filename = "node-" + sha256(node.encode()).hexdigest() + ".lock"
+        with (self.directory / filename).open("a+b") as handle:
+            try:
+                flock(handle, LOCK_EX | LOCK_NB)
+            except BlockingIOError:
+                yield False
+                return
+            yield True
+
+    @staticmethod
+    def _prior(db, node, actor, request_id, expected):
+        prior = db.execute(
+            "SELECT observed_revision, result, token FROM captures WHERE node=? AND actor=? AND request_id=?",
+            (node, actor, request_id),
+        ).fetchone()
+        if prior is None:
+            return None
+        revision, result, token = prior
+        if revision != expected:
+            raise CaptureConflict("CAPTURE_REQUEST_CONFLICT", "Request ID already used with another revision")
+        return token, json.loads(result) if result is not None else None
+
     def _admit(self, node, actor, request_id, expected, current):
         with closing(sqlite3.connect(self.directory / "requests.sqlite")) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            prior = db.execute(
-                "SELECT observed_revision, result, token FROM captures WHERE node=? AND actor=? AND request_id=?",
-                (node, actor, request_id),
-            ).fetchone()
+            prior = self._prior(db, node, actor, request_id, expected)
             if prior is not None:
-                if prior[0] != expected:
-                    raise CaptureConflict("CAPTURE_REQUEST_CONFLICT", "Request ID already used with another revision")
-                return prior[2], json.loads(prior[1]) if prior[1] is not None else None, False
+                token, result = prior
+                return token, result, False
             if expected != current:
                 raise CaptureConflict("OBSERVATION_CHANGED", "Read the current observation before requesting a capture")
             if db.execute("SELECT 1 FROM captures WHERE node=? AND result IS NULL LIMIT 1", (node,)).fetchone():
@@ -83,6 +109,18 @@ class CaptureJournal:
         })
 
     def capture(self, node, actor, request_id, expected, current, recorder):
+        with self._node_guard(node) as acquired:
+            if acquired:
+                return self._capture_guarded(node, actor, request_id, expected, current, recorder)
+            with closing(sqlite3.connect(self.directory / "requests.sqlite")) as db:
+                prior = self._prior(db, node, actor, request_id, expected)
+            if prior is None:
+                raise CaptureConflict("CAPTURE_OUTCOME_PENDING", "A node capture is still in progress")
+            if prior[1] is None:
+                raise CaptureConflict("CAPTURE_OUTCOME_UNCERTAIN", "The admitted capture needs outcome verification")
+            return prior[1], False
+
+    def _capture_guarded(self, node, actor, request_id, expected, current, recorder):
         token, previous, created = self._admit(node, actor, request_id, expected, current)
         if previous is not None:
             return previous, False
@@ -102,6 +140,45 @@ class CaptureJournal:
         except Exception:
             logger.exception("An admitted capture has no verified outcome")
         raise CaptureConflict("CAPTURE_OUTCOME_UNCERTAIN", "The admitted capture needs outcome verification")
+
+    def pending(self, node):
+        with closing(sqlite3.connect(self.directory / "requests.sqlite")) as db:
+            records = db.execute(
+                "SELECT token, request_id, observed_revision FROM captures WHERE node=? AND result IS NULL",
+                (node,),
+            ).fetchall()
+        return [
+            {"token": token, "request_id": request_id, "observed_revision": revision}
+            for token, request_id, revision in records
+        ]
+
+    def review_local(self, node, token, *, close_note=None):
+        """Recover a complete bundle or record a deliberate local close."""
+        if close_note is not None and (not close_note.strip() or len(close_note) > 512):
+            raise ValueError("Closing requires a review note of 1–512 characters")
+        with self._node_guard(node) as acquired:
+            if not acquired:
+                raise CaptureConflict("CAPTURE_WORKER_ACTIVE", "The capture worker is still active")
+            with closing(sqlite3.connect(self.directory / "requests.sqlite")) as db:
+                row = db.execute(
+                    "SELECT request_id, result FROM captures WHERE node=? AND token=?",
+                    (node, token),
+                ).fetchone()
+            if row is None:
+                raise CaptureConflict("CAPTURE_NOT_FOUND", "No capture matches the selected node and token")
+            request_id, outcome = row
+            if outcome is not None:
+                return json.loads(outcome)
+            try:
+                return self._finish(token, self.directory / token / "observation", node, request_id)
+            except (OSError, ValueError, Image.DecompressionBombError) as error:
+                if close_note is None:
+                    raise CaptureConflict("CAPTURE_OUTCOME_UNCERTAIN", str(error)) from error
+                return self._remember(token, {
+                    "schema": "wanda.capture-review/v1", "node_id": node, "request_id": request_id,
+                    "state": "closed_unverified", "review_note": close_note.strip(),
+                    "reviewed_at_utc": datetime.now(timezone.utc).isoformat(),
+                })
 
 
 def pi_still_recorder(camera, source):
@@ -137,4 +214,6 @@ def register_capture_command(app, node_id, revision, journal, recorder):
             return error_response(code="CAPTURE_JOURNAL_UNAVAILABLE", message="Capture admission unavailable", http_status=503)
         if receipt["state"] == "camera_busy":
             return error_response(code="CAPTURE_CAMERA_BUSY", message="The local camera is busy; this request did not capture", http_status=409)
+        if receipt["state"] == "closed_unverified":
+            return error_response(code="CAPTURE_CLOSED_UNVERIFIED", message="A local review closed the request without a verified observation", http_status=409)
         return success_response(receipt, http_status=201 if created else 200)

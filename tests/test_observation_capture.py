@@ -5,11 +5,12 @@ from pathlib import Path
 from threading import Event
 
 import numpy as np
+import pytest
 
 from camera.pi_still import PiStillBusy, save_still_evidence
 from web.observation_access import ObservationAccess
 from web.observation_archive import create_archive_app
-from web.observation_capture import CAPTURE_PATH, CaptureJournal, pi_still_recorder
+from web.observation_capture import CAPTURE_PATH, CaptureConflict, CaptureJournal, pi_still_recorder
 
 
 BUNDLE = Path(__file__).resolve().parents[1] / "fixtures/observations/fixed-night-v1"
@@ -121,6 +122,11 @@ def test_concurrent_and_unverified_requests_do_not_issue_another_capture(tmp_pat
             assert entered.wait(timeout=2)
             assert trigger(app.test_client()).get_json()["code"] == "CAPTURE_OUTCOME_UNCERTAIN"
             assert trigger(app.test_client(), request_id="different").get_json()["code"] == "CAPTURE_OUTCOME_PENDING"
+            journal = CaptureJournal(store)
+            pending, = journal.pending(NODE)
+            with pytest.raises(CaptureConflict) as active:
+                journal.review_local(NODE, pending["token"], close_note="test close")
+            assert active.value.code == "CAPTURE_WORKER_ACTIVE"
         finally:
             release.set()
         assert future.result(timeout=3).get_json()["code"] == "CAPTURE_OUTCOME_UNCERTAIN"
@@ -129,6 +135,45 @@ def test_concurrent_and_unverified_requests_do_not_issue_another_capture(tmp_pat
     assert trigger(reopened.test_client()).get_json()["code"] == "CAPTURE_OUTCOME_UNCERTAIN"
     assert trigger(reopened.test_client(), request_id="different").get_json()["code"] == "CAPTURE_OUTCOME_PENDING"
     assert len(calls) == 1
+
+    with pytest.raises(CaptureConflict) as missing:
+        journal.review_local(NODE, pending["token"])
+    assert missing.value.code == "CAPTURE_OUTCOME_UNCERTAIN"
+    note = "Local simulated failure reviewed; saved frame unavailable"
+    closure = journal.review_local(NODE, pending["token"], close_note=note)
+    assert closure["state"] == "closed_unverified"
+    assert closure["review_note"] == note
+    assert journal.pending(NODE) == []
+    assert calls[0][0].is_dir()
+
+    camera = SimulatedCamera()
+    repaired = protected_app(store, recorder(camera)).test_client()
+    response = trigger(repaired)
+    assert response.status_code == 409
+    assert response.get_json()["code"] == "CAPTURE_CLOSED_UNVERIFIED"
+    assert note not in response.get_data(as_text=True)
+    assert camera.requests == 0
+    assert trigger(repaired, request_id="different").status_code == 201
+    assert camera.requests == 1
+
+
+def test_local_review_prefers_a_verified_archive_to_an_unverified_close(tmp_path):
+    camera = SimulatedCamera()
+    store = tmp_path / "private"
+
+    def interrupted(workspace, node):
+        recorder(camera)(workspace, node)
+        raise OSError("Interrupted before receipt")
+
+    assert trigger(protected_app(store, interrupted).test_client()).status_code == 409
+    journal = CaptureJournal(store)
+    pending, = journal.pending(NODE)
+    recovered = journal.review_local(NODE, pending["token"], close_note="Fallback if genuinely unavailable")
+    assert recovered["state"] == "completed"
+    assert "review_note" not in recovered
+    assert journal.pending(NODE) == []
+    assert trigger(protected_app(store, recorder(camera)).test_client()).get_json()["data"] == recovered
+    assert camera.requests == 1
 
 
 def test_known_busy_refusal_can_be_replayed_and_does_not_fence_other_commands(tmp_path):
