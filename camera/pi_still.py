@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 
 import cv2
@@ -16,6 +17,18 @@ STILL_PRIVATE_PREFIX = ".wanda-frame-"
 
 class PiStillBusy(Exception):
     """The local camera refused a still before starting a capture request."""
+
+
+class PiStillModeMismatch(ValueError):
+    """The Pi could not deliver the exact selected sensor sampling."""
+
+
+def parse_still_mode(value):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,5}:[1-9][0-9]{0,5}:[1-9][0-9]?", value):
+        raise ValueError("WANDA_PI_STILL_MODE must be WIDTH:HEIGHT:BIT_DEPTH with positive integers")
+    return tuple(map(int, value.split(":")))
 
 
 def read_completed_frame(camera, raw_output=None, *, flush=True):
@@ -45,6 +58,15 @@ def pixel_vector(values, length, *, offset_count=0):
     if any(type(value) is not int or value < (0 if i < offset_count else 1) for i, value in enumerate(values)):
         return None
     return list(values)
+
+
+def configured_still_mode(configuration):
+    sensor = configuration.get("sensor") if isinstance(configuration, dict) else None
+    if not isinstance(sensor, dict):
+        return None
+    size = pixel_vector(sensor.get("output_size"), 2)
+    depth = positive_integer(sensor.get("bit_depth"))
+    return (*size, depth) if size is not None and depth is not None else None
 
 
 def still_imaging(sensor_model, configuration, metadata):

@@ -161,6 +161,9 @@ Activate the protected routes on the normal WANDA process. The listener is
 loopback-bound and uses the same Pi camera as the local control interface.
 For the fixed-camera bench use the mock mount and the same
 `WANDA_PI_CAMERA_ID` selected at first light if you have multiple cameras.
+Carry forward `WANDA_PI_STILL_MODE` when the bench selected an explicit
+mode. Protected capture then checks the startup observation for that
+mode's recorded sensor size and depth.
 Restart without the optional configuration to remove the binding. Keep the
 journal and the unchanged startup bundle for replay and rollback.
 

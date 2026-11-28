@@ -9,7 +9,7 @@ from threading import Event
 
 from PIL import Image
 
-from camera.pi_still import STILL_PRIVATE_PREFIX, positive_gain, positive_integer
+from camera.pi_still import STILL_PRIVATE_PREFIX, parse_still_mode, positive_gain, positive_integer
 from dev_tools.export_pi_observation import export_pi_observation, load_object, select_provenance, selected_coverage
 from session.controller import SessionController
 from utils.observation import OBSERVATION_ID, manifest_bytes
@@ -24,7 +24,8 @@ def open_pi_camera(directory):
         from camera.implementations.pi_camera import PiCamera
     except ImportError as error:
         raise RuntimeError("Install the Raspberry Pi camera system bindings in this environment") from error
-    return PiCamera(capture_dir=str(directory), camera_id=os.environ.get("WANDA_PI_CAMERA_ID"))
+    return PiCamera(capture_dir=str(directory), camera_id=os.environ.get("WANDA_PI_CAMERA_ID"),
+                    still_mode=parse_still_mode(os.environ.get("WANDA_PI_STILL_MODE")))
 
 
 def utc_now():
@@ -44,6 +45,9 @@ def record_session(directory, session_id, expected_sensor, exposure_us, gain, re
 
     try:
         camera = camera_factory(directory)
+        selected_mode = getattr(camera, "selected_still_mode", None)
+        if selected_mode is not None:
+            report["selected_still_mode"] = list(selected_mode)
         camera.initialize()
         model = camera.sensor_model
         report["opened_sensor_model"] = model

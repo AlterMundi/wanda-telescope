@@ -11,6 +11,7 @@ except ImportError:
     cv2 = None
 
 from .base import AbstractCamera
+from .pi_still import parse_still_mode
 from .implementations.mock_camera import MockCamera
 from .implementations.usb_camera import USBCamera
 try:
@@ -48,13 +49,17 @@ class CameraFactory:
         """
         index = os.environ.get("WANDA_CAMERA_INDEX")
         pi_id = os.environ.get("WANDA_PI_CAMERA_ID")
+        pi_mode = parse_still_mode(os.environ.get("WANDA_PI_STILL_MODE"))
         mock = os.environ.get("MOCK_CAMERA") == "1"
-        if pi_id is not None:
+        if pi_id is not None or pi_mode is not None:
             if index is not None or mock:
-                raise ValueError("Select only one of WANDA_PI_CAMERA_ID, WANDA_CAMERA_INDEX or MOCK_CAMERA")
+                raise ValueError("Select only one camera backend: explicit Pi settings, WANDA_CAMERA_INDEX or MOCK_CAMERA")
             if PiCamera is None:
                 raise RuntimeError("Raspberry Pi camera system bindings are not available")
-            return PiCamera(camera_id=pi_id)
+            options = {"camera_id": pi_id} if pi_id is not None else {}
+            if pi_mode is not None:
+                options["still_mode"] = pi_mode
+            return PiCamera(**options)
         if mock:
             return MockCamera(use_webcam=False)
 

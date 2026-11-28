@@ -1,14 +1,16 @@
 from hashlib import sha256
 import json
+from pathlib import Path
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
 
+from camera.pi_still import PiStillModeMismatch
 from dev_tools import run_pi_first_light as first_light
-from tests.test_pi_still_evidence import stub_pi_camera
+from tests.test_pi_still_evidence import simulated_dng, stub_pi_camera
 from utils.observation import manifest_bytes
 
 
@@ -20,6 +22,7 @@ NODE = "wanda-first-light-fixture"
 SHUTTER = 80_000
 GAIN = 1.25
 EPOCH_NS = 1_765_000_000_000_000_000
+MODE = (24, 12, 12)
 
 
 @pytest.fixture
@@ -31,6 +34,12 @@ def pi(monkeypatch):
     driver.global_camera_info.return_value = [{"Model": SOURCE["sensor"], "Id": "/fixture/csi-0"}]
     hardware = driver.return_value
     hardware.camera.id = "/fixture/csi-0"
+    hardware.sensor_modes = [{"size": MODE[:2], "bit_depth": MODE[2], "fps": 30, "crop_limits": (0, 0, 96, 48)}]
+    configuration = {
+        "sensor": {"output_size": MODE[:2], "bit_depth": MODE[2]},
+        "transform": SimpleNamespace(hflip=False, vflip=False, transpose=False),
+    }
+    hardware.camera_configuration.return_value = configuration
     hardware.camera_properties = {"Model": SOURCE["sensor"]}
     hardware.create_still_configuration.return_value = {
         "main": {"size": (24, 12), "format": "RGB888"}, "controls": {"FrameDurationLimits": (100, 30_000_000)},
@@ -42,9 +51,11 @@ def pi(monkeypatch):
 
     def still(level, exposure):
         request = Mock()
+        request.config = configuration
         request.make_array.return_value = np.full((12, 24, 3), level * 15, dtype=np.uint8)
         request.get_metadata.return_value = {
             "ExposureTime": exposure, "AnalogueGain": GAIN, "FrameWallClock": EPOCH_NS + level * 100_000_000,
+            "ScalerCrop": (0, 0, 96, 48),
         }
         return request
 
@@ -138,3 +149,47 @@ def test_cli_refuses_to_overwrite_existing_run(tmp_path, monkeypatch):
         first_light.main()
     assert exit_status.value.code == 1
     assert not (tmp_path / first_light.REPORT_NAME).exists()
+
+
+def test_first_light_applies_and_reports_the_same_pinned_mode_in_both_stills(tmp_path, pi):
+    backend, hardware = pi
+    _, report = run(tmp_path, pi, camera_factory=lambda directory: backend(str(directory), still_mode=MODE))
+
+    assert report["session_verified"] and report["selected_still_mode"] == list(MODE)
+    assert all(frame["pi_imaging"]["sensor_output_size_px"] == list(MODE[:2])
+               and frame["pi_imaging"]["sensor_bit_depth"] == MODE[2] for frame in report["frames"])
+    still = {"main": {"size": MODE[:2], "format": "RGB888"}, "sensor": {"output_size": MODE[:2], "bit_depth": MODE[2]}}
+    assert hardware.create_still_configuration.call_args_list == [call(**still, buffer_count=2), call(**still), call(**still)]
+
+
+def test_pinned_mode_keeps_raw_and_jpeg_from_the_same_completed_request(tmp_path, pi):
+    backend, hardware = pi
+    camera = backend(str(tmp_path), still_mode=MODE)
+    camera.initialize()
+    requests = list(hardware.capture_request.side_effect)
+    requests[0].save_dng.side_effect = lambda destination: Path(destination).write_bytes(simulated_dng())
+    hardware.capture_request.side_effect = requests
+    camera.save_raw = True
+    output = tmp_path / "optical.jpg"
+    assert camera.capture_file_once(output)
+    settings = hardware.create_still_configuration.call_args.kwargs
+    assert settings["sensor"] == {"output_size": MODE[:2], "bit_depth": MODE[2]}
+    assert settings["raw"] == {}
+    evidence = json.loads((tmp_path / ".wanda-frame-optical.jpg.json").read_bytes())
+    assert evidence["pi_imaging"]["sensor_bit_depth"] == MODE[2]
+    assert evidence["raw"]["sha256"] == sha256(simulated_dng()).hexdigest()
+
+
+def test_changed_completed_mode_never_writes_or_retries_the_still(tmp_path, pi):
+    backend, hardware = pi
+    camera = backend(str(tmp_path), still_mode=MODE)
+    camera.initialize()
+    requests = list(hardware.capture_request.side_effect)
+    requests[0].config = {"sensor": {"output_size": MODE[:2], "bit_depth": 8}}
+    hardware.capture_request.side_effect = requests
+    output = tmp_path / "different-mode.jpg"
+    with pytest.raises(PiStillModeMismatch, match="completed still mode"):
+        camera.capture_file(output)
+    assert not output.exists()
+    hardware.capture_request.assert_called_once()
+    requests[0].release.assert_called_once()

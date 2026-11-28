@@ -45,6 +45,13 @@ def create_configured_observatory(path, camera):
         model = getattr(camera, "sensor_model", None)
         if not isinstance(model, str) or model.casefold() != physical["sensor"].casefold():
             raise ValueError("The opened Pi sensor does not match the selected observation")
+        still_mode = getattr(camera, "selected_still_mode", None)
+        if still_mode is not None:
+            imaging = selected.get("pi_imaging")
+            if not isinstance(imaging, dict) or (imaging.get("sensor_output_size_px"), imaging.get("sensor_bit_depth")) != (
+                list(still_mode[:2]), still_mode[2],
+            ):
+                raise ValueError("The startup observation must verify the selected Pi still mode")
         journal = CaptureJournal(settings["journal"])
         recorder = pi_still_recorder(camera, source)
 

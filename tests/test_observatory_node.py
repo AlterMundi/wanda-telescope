@@ -174,6 +174,7 @@ def test_protected_capture_preserves_the_qualified_coverage_reference(tmp_path, 
 
     class OpticalPi(FixturePi):
         sensor_model = IMAGING["sensor_model"]
+        selected_still_mode = (*IMAGING["sensor_output_size_px"], IMAGING["sensor_bit_depth"])
 
         def capture_file_once(self, filename):
             self.requests += 1
@@ -186,6 +187,10 @@ def test_protected_capture_preserves_the_qualified_coverage_reference(tmp_path, 
     with pytest.raises(ValueError, match="pin the same coverage report"):
         create_configured_observatory(path, camera)
     path.write_bytes(manifest_bytes(settings))
+    camera.selected_still_mode = (24, 12, 10)
+    with pytest.raises(ValueError, match="verify the selected Pi still mode"):
+        create_configured_observatory(path, camera)
+    camera.selected_still_mode = OpticalPi.selected_still_mode
     client = create_configured_observatory(path, camera).test_client()
     client.set_cookie("__Host-home", CAPTURE_COOKIE)
     data = {"node_id": OPTICS_NODE, "request_id": "surveyed-shutter", "observed_revision": revision}

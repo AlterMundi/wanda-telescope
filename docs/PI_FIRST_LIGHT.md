@@ -122,6 +122,23 @@ starting a capture. The saved-frame exposure and gain establish what the
 sensor actually delivered.
 [Picamera2 controls and use cases](https://datasheets.raspberrypi.com/camera/picamera2-manual.pdf)
 
+If the bench verified a particular mode, set `WANDA_PI_STILL_MODE` to its
+advertised `WIDTH:HEIGHT:BIT_DEPTH`. Use the size and depth from the selected
+camera's mode listing. This setting applies to WANDA stills and their optional
+RAW frames. The camera can use its normal preview configuration between stills.
+
+```sh
+export WANDA_PI_STILL_MODE='WIDTH:HEIGHT:BIT_DEPTH'
+```
+
+WANDA checks the advertised modes, then checks both the negotiated
+configuration and the completed request before saving the still. If the
+same dimensions and depth describe different crops or frame rates in the
+inventory, choose an unambiguous mode or resolve the distinction on the
+camera before collecting the calibration frame. With the variable unset,
+WANDA keeps the automatic still-mode behavior.
+[Picamera2 sensor-mode selection](https://datasheets.raspberrypi.com/camera/picamera2-manual.pdf)
+
 When the configured manual shutter is at least 0.5 seconds, WANDA sets a
 Picamera2 cutoff just before starting the still stream. This permits the
 first eligible long exposure. Short exposures keep the existing half-second
@@ -156,6 +173,8 @@ and copies verified JPEGs into individual bundles under `observations/`.
 Open `first-light-report.json` for the exact manifest digests, measured
 exposure and gain, and capture timestamps. A failed second shot preserves a
 verified first frame. The private report includes the opened libcamera ID.
+If a still mode was selected, it records the requested mode alongside the
+actual `pi_imaging` metadata for each completed still.
 Use a fresh directory to repeat the bench.
 
 Exit 0 means both stills and readbacks passed the session check. Exit 2

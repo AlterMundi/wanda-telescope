@@ -17,7 +17,8 @@ from picamera2.encoders import H264Encoder
 from picamera2.outputs import FileOutput
 from ..base import AbstractCamera
 from ..pi_still import (
-    STILL_PRIVATE_PREFIX, PiStillBusy, positive_gain, positive_integer, read_completed_frame, save_still_evidence, still_imaging,
+    STILL_PRIVATE_PREFIX, PiStillBusy, PiStillModeMismatch, configured_still_mode, pixel_vector,
+    positive_gain, positive_integer, read_completed_frame, save_still_evidence, still_imaging,
 )
 
 logger = logging.getLogger(__name__)
@@ -41,12 +42,15 @@ class PiCamera(AbstractCamera):
     CAPTURE_RETRY_BACKOFF = 0.5  # seconds
     STILL_AWB_SETTLE_SECONDS = 0.5
     
-    def __init__(self, capture_dir=None, *, camera_id=None):
+    def __init__(self, capture_dir=None, *, camera_id=None, still_mode=None):
         """Initialize the Pi camera."""
         super().__init__()
         if camera_id is not None and (not isinstance(camera_id, str) or not camera_id.strip()):
             raise ValueError("Select the exact nonempty libcamera camera ID")
         self.selected_camera_id = camera_id
+        if still_mode is not None and pixel_vector(still_mode, 3) is None:
+            raise ValueError("Select an exact Pi still sensor size and bit depth")
+        self.selected_still_mode = tuple(still_mode) if still_mode is not None else None
         self._still_lock = RLock()
         self.camera = None
         self.is_recording = False
@@ -163,9 +167,16 @@ class PiCamera(AbstractCamera):
                     raise RuntimeError("Picamera2 opened a different camera than the selected ID")
                 logger.info("Opened Pi camera model %s with %s tuning", model or "unknown", "scientific" if tuning else "default")
 
-                # Create still config with buffers for efficiency
-                config = self.camera.create_still_configuration(buffer_count=2)
-                self.configure(config)
+                if self.selected_still_mode is None:
+                    self.configure(self.camera.create_still_configuration(buffer_count=2))
+                else:
+                    try:
+                        self._require_advertised_still_mode()
+                        self.configure(self.create_still_configuration(buffer_count=2))
+                        self._require_still_mode(self.camera.camera_configuration(), "negotiated")
+                    except Exception:
+                        self.cleanup()
+                        raise
 
                 # Create capture directory if it doesn't exist
                 os.makedirs(self.capture_dir, exist_ok=True)
@@ -217,14 +228,35 @@ class PiCamera(AbstractCamera):
 
         return config
     
-    def create_still_configuration(self, main=None, raw=None):
+    def _require_advertised_still_mode(self):
+        width, height, depth = self.selected_still_mode
+        matches = [mode for mode in self.camera.sensor_modes if (
+            pixel_vector(mode.get("size"), 2) == [width, height] and mode.get("bit_depth") == depth
+        )]
+        if not matches:
+            raise PiStillModeMismatch("The selected still mode is not advertised by this camera")
+        first = matches[0]
+        if any(mode.get(key) != first.get(key) for mode in matches[1:] for key in ("crop_limits", "fps")):
+            raise PiStillModeMismatch("The advertised still modes have different crops or rates at the selected size and depth")
+
+    def _require_still_mode(self, configuration, phase):
+        if configured_still_mode(configuration) != self.selected_still_mode:
+            raise PiStillModeMismatch(f"The {phase} still mode differs from the selected size and bit depth")
+
+    def create_still_configuration(self, main=None, raw=None, *, buffer_count=None):
         """Create still image configuration."""
         if not main:
             # Picamera2 defaults to the selected sensor's native still dimensions.
             main = {"format": "RGB888"}
         config = {"main": main}
+        if self.selected_still_mode is not None:
+            width, height, depth = self.selected_still_mode
+            config["sensor"] = {"output_size": (width, height), "bit_depth": depth}
+            config["main"] = {"size": (width, height), **main}
         if raw is not None:
             config["raw"] = raw
+        if buffer_count is not None:
+            config["buffer_count"] = buffer_count
         return self.camera.create_still_configuration(**config)
     
     def create_video_configuration(self, main=None):
@@ -386,6 +418,8 @@ class PiCamera(AbstractCamera):
                 # Let Picamera2 negotiate the raw format and sensor size.
                 still_config = self.create_still_configuration(raw={} if save_raw else None)
                 controls = self.configure(still_config, strict_controls=True)
+                if self.selected_still_mode is not None:
+                    self._require_still_mode(self.camera.camera_configuration(), "negotiated")
                 shutter_us = positive_integer(controls.get("ExposureTime")) if controls else None
                 long_exposure = shutter_us is not None and shutter_us >= self.STILL_AWB_SETTLE_SECONDS * 1_000_000
                 earliest_start_utc_ns = time.time_ns()
@@ -410,6 +444,8 @@ class PiCamera(AbstractCamera):
                 with staging as directory:
                     raw_dng = Path(directory) / "frame.dng" if save_raw else None
                     frame, metadata, received_at, configuration = read_completed_frame(self.camera, raw_dng, flush=flush)
+                    if self.selected_still_mode is not None:
+                        self._require_still_mode(configuration, "completed")
                     imaging = still_imaging(self.sensor_model, configuration, metadata)
 
                     self.camera.stop()
@@ -451,7 +487,7 @@ class PiCamera(AbstractCamera):
                 finally:
                     self.started = False
 
-                if attempt < attempts - 1:
+                if attempt < attempts - 1 and not isinstance(exc, PiStillModeMismatch):
                     backoff = self.CAPTURE_RETRY_BACKOFF * (2 ** attempt)
                     time.sleep(backoff)
                     continue
@@ -469,6 +505,7 @@ class PiCamera(AbstractCamera):
                             "Failed to restore preview after capture error: %s",
                             restore_error,
                         )
+                break
 
         if last_exception is not None:
             logger.error(f"Failed to capture file: {last_exception}")

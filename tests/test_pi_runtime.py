@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 import camera.factory as camera_factory
+from camera.pi_still import PiStillModeMismatch, parse_still_mode
 from dev_tools import check_pi_runtime
 from tests.test_pi_still_evidence import stub_pi_camera
 
@@ -70,6 +71,46 @@ def test_application_uses_explicit_pi_selection_and_refuses_mock_fallback(monkey
     monkeypatch.setattr(camera_factory, "PiCamera", None)
     with pytest.raises(RuntimeError, match="system bindings"):
         camera_factory.CameraFactory.create_camera()
+
+
+@pytest.mark.parametrize("value", ["", "000:990:10", "1332x990:10", "0:990:10", "1332:990:10:P"])
+def test_still_mode_selection_uses_three_positive_decimal_fields(value):
+    with pytest.raises(ValueError, match="WIDTH:HEIGHT:BIT_DEPTH"):
+        parse_still_mode(value)
+
+
+def test_application_selects_pi_for_still_mode_even_without_an_explicit_device(monkeypatch):
+    fake_pi = Mock()
+    monkeypatch.setattr(camera_factory, "PiCamera", fake_pi)
+    monkeypatch.setenv("WANDA_PI_STILL_MODE", "1332:990:10")
+    for name in ("WANDA_PI_CAMERA_ID", "WANDA_CAMERA_INDEX", "MOCK_CAMERA"):
+        monkeypatch.delenv(name, raising=False)
+    assert camera_factory.CameraFactory.create_camera() is fake_pi.return_value
+    fake_pi.assert_called_once_with(still_mode=(1332, 990, 10))
+
+    monkeypatch.setenv("MOCK_CAMERA", "1")
+    with pytest.raises(ValueError, match="Select only one camera backend"):
+        camera_factory.CameraFactory.create_camera()
+
+
+@pytest.mark.parametrize("failure", ["unadvertised", "ambiguous", "negotiated"])
+def test_pi_releases_the_driver_when_the_selected_mode_is_unavailable(selectable_pi, failure):
+    camera, driver = selectable_pi
+    camera.selected_still_mode = (1332, 990, 10)
+    hardware = driver.return_value
+    advertised = {"size": (1332, 990), "bit_depth": 10, "crop_limits": (696, 528, 2664, 1980), "fps": 120.05}
+    hardware.sensor_modes = [advertised]
+    hardware.camera_configuration.return_value = {"sensor": {"output_size": (2028, 1520), "bit_depth": 12}}
+    if failure == "unadvertised":
+        hardware.sensor_modes = []
+    elif failure == "ambiguous":
+        hardware.sensor_modes.append({**advertised, "fps": 40})
+
+    with pytest.raises(PiStillModeMismatch, match="selected"):
+        camera.initialize()
+    hardware.capture_request.assert_not_called()
+    hardware.close.assert_called_once_with()
+    assert camera.camera is None
 
 
 def test_runtime_reports_shadowed_binary_and_missing_web_module(tmp_path, monkeypatch):
