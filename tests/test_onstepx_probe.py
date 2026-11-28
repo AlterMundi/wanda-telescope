@@ -13,6 +13,7 @@ REPLIES = {
     b":GR#": b"23:59:59#",
     b":GD#": b"-41*18:07#",
 }
+STATIONARY_REPLIES = {**REPLIES, b":GU#": b"nNpET320#", b":GX42#": b"-179.610000#", b":GX43#": b"+5.250000#"}
 
 
 class TestPort:
@@ -25,7 +26,10 @@ class TestPort:
 
     def write(self, command):
         self.sent.append(command)
-        self.pending = deque(bytes([byte]) for byte in self.responses[command])
+        reply = self.responses[command]
+        if isinstance(reply, deque):
+            reply = reply.popleft()
+        self.pending = deque(bytes([byte]) for byte in reply)
         return len(command)
 
     def read(self, size):
@@ -73,3 +77,35 @@ def test_probe_accepts_high_precision_already_selected_by_controller():
     replies = {**REPLIES, b":GR#": b"24:00:00.0000#", b":GD#": b"+90*00:00.000#"}
     result = read_controller(TestPort(replies), timeout=1, simulated=True)
     assert result["reported_coordinates"] == {"ra": "24:00:00.0000", "declination": "+90*00:00.000"}
+
+
+def test_stationary_probe_brackets_the_coordinates_with_fixed_instrument_queries():
+    port = TestPort(STATIONARY_REPLIES)
+    result = read_controller(port, timeout=1, simulated=True, stationary_axes=True)
+
+    assert port.sent == [
+        b":GVP#", b":GVN#", b":GVH#", b":GU#", b":GX42#", b":GX43#", b":GR#", b":GD#", b":GX42#", b":GX43#", b":GU#",
+    ]
+    assert result["mount"]["pier_side"] == "east"
+    assert result["instrument_axes"] == {"angles_deg": {"axis1": -179.61, "axis2": 5.25}, "stationary_bracket": True}
+
+
+@pytest.mark.parametrize("status", [b"NpET320#", b"npET320#", b"nNpAW320#", b"nNpET321#", b"nNpGwET320#", b"nNphET320#"])
+def test_stationary_probe_refuses_active_non_gem_or_faulted_state(status):
+    port = TestPort({**STATIONARY_REPLIES, b":GU#": status})
+    with pytest.raises(ProbeError, match="idle GEM"):
+        read_controller(port, timeout=1, stationary_axes=True)
+    assert port.sent == list(REPLIES)[:4]
+
+
+def test_stationary_probe_requires_firmware_angle_format():
+    port = TestPort({**STATIONARY_REPLIES, b":GX42#": b"-179*36:36#"})
+    with pytest.raises(ProbeError, match="instrument-axis reply"):
+        read_controller(port, timeout=1, stationary_axes=True)
+
+
+@pytest.mark.parametrize("command, final_reply", [(b":GU#", b"nNpEW320#"), (b":GX42#", b"-179.609999#")])
+def test_stationary_probe_rejects_a_changed_angle_or_status(command, final_reply):
+    port = TestPort({**STATIONARY_REPLIES, command: deque((STATIONARY_REPLIES[command], final_reply))})
+    with pytest.raises(ProbeError, match="changed during the stationary sample"):
+        read_controller(port, timeout=1, stationary_axes=True)

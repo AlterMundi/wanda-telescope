@@ -306,6 +306,49 @@ The result is expressed in mechanical home coordinates. Establish the
 coordinate and pier-side mapping on the actual controller before applying
 the candidate to an astronomical GoTo path.
 
+### Calibrate stationary instrument axes on each allowed pier side
+
+At already qualified stationary poses, measure the two signed mechanical
+angles independently from marked home. Keep the same assembly, payload,
+controller configuration and angle reference used for the travel report.
+Record the angle measurement method with the bench evidence. Use an explicit
+operator-selected serial port and configured baud rate. The optional probe
+checks that the controller reports an idle GEM, with tracking off and no
+fault. It reads `:GX42#` and `:GX43#` before and after the coordinate readback
+and checks that the angles and status agree. The operator independently
+verifies that the assembly is stationary during measurement.
+[OnStepX instrument angle reference](https://github.com/hjd1964/OnStepX/blob/dcf7e002a80c9b0fd522f506281e45f0152369b5/docs/COMMAND_REFERENCE.md#mount-position--tracking--rates)
+
+```sh
+python -m dev_tools.probe_onstepx "$DEVICE" --baud "$BAUD" --stationary-axes > "$READBACK"
+python -m mount.axis_calibration "$AXIS_SELECTION" "$TRAVEL_REPORT" > "$AXIS_REPORT"
+```
+
+The private JSON selection contains `provenance` (`measured` or `simulated`),
+`assembly_id`, `travel_report_sha256`, `pier_sides` (any allowed subset of
+`east` and `west`), `max_residual_deg` and `measurement_uncertainty_deg` (both
+objects with `ra` and `dec`), and `samples`. Each sample supplies a `readback`
+path relative to the selection or absolute, its `sha256`, a `role` (`fit`
+or `check`) and `mechanical_deg` with independent `ra` and `dec` readings. At
+each side, collect at least two distinct fit poses spanning both axes and at
+least one separate check pose inside the fitted span. Take measurements across
+the intended range and from both approach directions to check for lost motion.
+
+The reducer fits only a sign and an offset modulo 360 for each axis and side.
+It rejects ambiguous direction, inconsistent fits and failed independent
+checks. An optional `target` with `pier_side` and `instrument_deg` (`axis1`
+and `axis2`) evaluates an already available pair of instrument angles. The
+report emits a mechanical candidate only when both axes map uniquely within
+the intersection of the fitted span and travel range, with the selected
+residual and measurement reserves. Exit 2 reports an unresolved candidate.
+Exit 1 reports invalid input or calibration evidence.
+
+The report qualifies a static coordinate mapping under the observed conditions.
+Recheck it after a change to gearing, firmware, axis reference or controller
+configuration. Qualify sky-coordinate conversion and the whole commanded path
+separately, including branch selection, waypoints, flips and running limits.
+[OnStepX GoTo stages](https://github.com/hjd1964/OnStepX/blob/dcf7e002a80c9b0fd522f506281e45f0152369b5/docs/GOTO_NOTES.md)
+
 ### Reduce a narrow-field test offline
 
 Run Astrometry.net `solve-field` with local indexes on the exact JPEG in each

@@ -14,6 +14,8 @@ FIRMWARE_REFERENCE = "dcf7e002a80c9b0fd522f506281e45f0152369b5"
 STATUS = re.compile(r"([nNpIPFeHhBSGgrst(OkwuvzaR/,~;^]*)([EKAL])([oTW])([0-9]{2})([0-~])")
 RA = re.compile(r"([01][0-9]|2[0-4]):([0-5][0-9])(?:\.([0-9])|:([0-5][0-9])(?:\.([0-9]{4}))?)")
 DEC = re.compile(r"[+-]([0-9]{2})\*([0-5][0-9])(?::([0-5][0-9])(?:\.([0-9]{3}))?)?")
+INSTRUMENT_ANGLE = re.compile(r"[+-]?[0-9]{1,4}\.[0-9]{6}")
+PIER_SIDES = {"o": None, "T": "east", "W": "west"}
 
 
 class ProbeError(ValueError):
@@ -41,7 +43,26 @@ def _query(port, command, timeout):
     raise ProbeError(f"Incomplete or oversized reply for {command.decode()}")
 
 
-def read_controller(port, *, timeout, simulated=False):
+def _instrument_axes(port, timeout):
+    replies = [_query(port, command, timeout) for command in (b":GX42#", b":GX43#")]
+    if not all(INSTRUMENT_ANGLE.fullmatch(reply) for reply in replies):
+        raise ProbeError("Unrecognized decimal instrument-axis reply")
+    return dict(zip(("axis1", "axis2"), map(float, replies)))
+
+
+def stationary_gem_status(reply, *, pier_side=None):
+    parsed = STATUS.fullmatch(reply)
+    if not parsed:
+        return False
+    flags, geometry, side, _, error = parsed.groups()
+    return (
+        geometry == "E" and error == "0" and "n" in flags and "N" in flags
+        and (("p" in flags) != ("P" in flags)) and not any(flag in flags for flag in "hIGgFw")
+        and (pier_side is None or PIER_SIDES[side] == pier_side)
+    )
+
+
+def read_controller(port, *, timeout, simulated=False, stationary_axes=False):
     """Issue only the fixed inspection queries against the pinned firmware contract."""
     product = _query(port, b":GVP#", timeout)
     if product != "On-Step":
@@ -59,6 +80,9 @@ def read_controller(port, *, timeout, simulated=False):
     park = [value for marker, value in park_states.items() if marker in flags]
     if len(park) != 1:
         raise ProbeError("Packed mount status did not identify one park state")
+    if stationary_axes and not stationary_gem_status(raw_status):
+        raise ProbeError("Stationary axes require an idle GEM with tracking off and no reported fault")
+    before = _instrument_axes(port, timeout) if stationary_axes else None
 
     right_ascension = _query(port, b":GR#", timeout)
     declination = _query(port, b":GD#", timeout)
@@ -73,7 +97,13 @@ def read_controller(port, *, timeout, simulated=False):
     ):
         raise ProbeError("Reported RA or declination is outside its coordinate range")
 
-    return {
+    if stationary_axes:
+        after = _instrument_axes(port, timeout)
+        closing_status = _query(port, b":GU#", timeout)
+        if before != after or closing_status != raw_status:
+            raise ProbeError("Controller axes or state changed during the stationary sample")
+
+    result = {
         "schema": "wanda.onstepx-readback/v1",
         "provenance": "simulated" if simulated else "controller-reported",
         "protocol_reference": FIRMWARE_REFERENCE,
@@ -81,7 +111,7 @@ def read_controller(port, *, timeout, simulated=False):
         "firmware": {"product": product, "version": firmware, "pinmap": pinmap},
         "mount": {
             "geometry": {"E": "gem", "K": "fork", "A": "altazimuth", "L": "altalt"}[geometry],
-            "pier_side": {"o": None, "T": "east", "W": "west"}[side],
+            "pier_side": PIER_SIDES[side],
             "tracking": "n" not in flags,
             "goto_active": "N" not in flags,
             "at_home": "H" in flags,
@@ -95,6 +125,9 @@ def read_controller(port, *, timeout, simulated=False):
         },
         "reported_coordinates": {"ra": right_ascension, "declination": declination},
     }
+    if stationary_axes:
+        result["instrument_axes"] = {"angles_deg": before, "stationary_bracket": True}
+    return result
 
 
 def main():
@@ -102,6 +135,7 @@ def main():
     parser.add_argument("device", type=Path, help="Explicit serial character device path")
     parser.add_argument("--baud", type=int, required=True, help="Baud rate configured by the controller owner")
     parser.add_argument("--simulated", action="store_true", help="Label an emulator or test-port readback")
+    parser.add_argument("--stationary-axes", action="store_true", help="Read decimal axis angles and verify stationary readback")
     args = parser.parse_args()
     try:
         import serial
@@ -119,7 +153,7 @@ def main():
             port.rts = False
             port.open()
             port.reset_input_buffer()
-            result = read_controller(port, timeout=2, simulated=args.simulated)
+            result = read_controller(port, timeout=2, simulated=args.simulated, stationary_axes=args.stationary_axes)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     print(json.dumps(result, indent=2))
