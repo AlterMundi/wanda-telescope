@@ -97,6 +97,29 @@ Before routing cables or fabricating parts, include the actual hardware,
 full cable sweep and hard stops, refine sampling near the closest poses
 and check continuous paths. A STEP envelope is a clearance study.
 
+## Simulated motion bench
+
+The [two-axis bench model](../mount/equatorial_bench.py) takes the example
+envelope's RA/DEC travel ranges and advances on an explicit model clock.
+An operator supplies a simulated local home confirmation before motion.
+A coordinated mechanical slew moves both axes, and sidereal tracking advances
+RA alone at the nominal rate in the selected mechanical direction. Confirm the
+real hemisphere and wiring direction on the assembled mount.
+[US Naval Observatory reference](https://aa.usno.navy.mil/downloads/Circular_179.pdf)
+
+A simulated travel-limit or drive-power fault stops the model and invalidates
+its reference. Readback retains the last modeled position for diagnosis.
+Recovery needs a local acknowledgement with power available and limits clear,
+followed by a freshly confirmed home. Stop and elapsed time cannot restart
+tracking. Run `python -m pytest -q tests/test_equatorial_bench.py` to replay
+these transitions in both RA tracking directions.
+
+The model uses a rectangular mechanical travel range and ideal straight
+slews in axis coordinates. The envelope and physical bench still establish
+clearance around housings, cable routing and payload. Astronomical GoTo,
+pier-side routing and braking behavior require the selected controller and
+calibrated hardware. The modeled readback declares simulated provenance.
+
 ## Physical acceptance
 
 Treat these as proposed measurable gates for a first bench and sky trial.
