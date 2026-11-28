@@ -6,6 +6,8 @@ An open-source Raspberry Pi-based astrophotography system featuring an equatoria
 
 A WANDA (World-wide Area Network for Distributed Astronomy) node is a Raspberry Pi with a camera. The Python service runs on the node and controls the camera, optional equatorial mount, capture sessions and local image storage. The Next.js interface displays the live feed, sends commands and browses the node's captures. Networked sharing between nodes is planned. The [modernization audit](docs/MODERNIZATION.md) records the deployed architecture, the IPFS proposal and the validation plan.
 
+The [observatory roadmap](docs/OBSERVATORY.md) covers the fixed all-sky node and pointing mount. The [observation contract](docs/OBSERVATION_CONTRACT.md) includes a repeatable simulated capture for app integration.
+
 ## Optional macOS bench test
 
 For an external USB camera that macOS recognizes as a video input, follow the [macOS setup and capture guide](docs/MACOS.md).

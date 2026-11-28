@@ -1,0 +1,33 @@
+{
+  "analogue_gain": 2.0,
+  "capture_id": "wanda-fixture-01-000002",
+  "completed_at_utc": "2025-11-28T03:00:01.100Z",
+  "exposure_us": 100000,
+  "image": {
+    "byte_count": 27505,
+    "height_px": 480,
+    "mime_type": "image/jpeg",
+    "path": "media/wanda-fixture-01-000002.jpg",
+    "sha256": "35a68ced654fac9bfd21a160168ce1aab5ecd385b54ac4c5dba60022c1646e50",
+    "width_px": 640
+  },
+  "node_id": "wanda-fixture-01",
+  "orientation": {
+    "mirrored": false,
+    "pixel_origin": "top-left",
+    "pixel_x": "right",
+    "pixel_y": "down",
+    "sky_solution": null
+  },
+  "provenance": {
+    "clock": "scripted-utc",
+    "controls": "simulated-values",
+    "fixture_id": "fixed-night-v1",
+    "kind": "simulated",
+    "optics": "synthetic-all-sky-layout"
+  },
+  "schema": "wanda.observation/v1",
+  "session_id": "fixed-night-baseline",
+  "started_at_utc": "2025-11-28T03:00:01.000Z",
+  "state": "completed"
+}

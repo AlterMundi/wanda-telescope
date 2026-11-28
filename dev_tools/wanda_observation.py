@@ -1,0 +1,307 @@
+"""Loopback WANDA observation fixture and deterministic offline bundle exporter."""
+import argparse
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import tempfile
+from threading import RLock
+
+import cv2
+from flask import Flask, request, send_file
+import numpy as np
+
+import config
+from camera.implementations.mock_camera import MockCamera
+from web.api_responses import error_response, success_response
+from web.app import WandaApp
+
+PREFIX = "/api/observatory/v1"
+NODE_ID = "wanda-fixture-01"
+FIXTURE_ID = "fixed-night-v1"
+BASELINE_SESSION = "fixed-night-baseline"
+EPOCH = datetime(2025, 11, 28, 3, tzinfo=timezone.utc)
+WIDTH, HEIGHT = 640, 480
+REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def utc(when):
+    return when.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def render_fixture():
+    """Synthetic test pattern with no star-catalog or site coordinates."""
+    rng = np.random.default_rng(512)
+    y, x = np.indices((HEIGHT, WIDTH))
+    distance = np.sqrt(((x - WIDTH / 2) / 1.12) ** 2 + (y - HEIGHT / 2) ** 2)
+    glow = np.clip(1 - distance / 230, 0, 1)
+    noise = rng.integers(0, 4, (HEIGHT, WIDTH))
+    sky = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
+    for channel, strength in enumerate((14, 9, 6)):
+        sky[:, :, channel] = 3 + noise + glow * strength
+    for _ in range(370):
+        px, py = int(rng.integers(WIDTH)), int(rng.integers(HEIGHT))
+        if distance[py, px] < 228:
+            intensity = int(rng.integers(50, 240))
+            cv2.circle(sky, (px, py), 1, (intensity,) * 3, -1)
+    return sky
+
+
+def encode_jpeg(frame):
+    success, data = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    if not success:
+        raise OSError("JPEG encoding failed")
+    return data.tobytes()
+
+
+def image_ref(name, contents):
+    return {
+        "path": "media/" + name,
+        "mime_type": "image/jpeg",
+        "width_px": WIDTH,
+        "height_px": HEIGHT,
+        "sha256": hashlib.sha256(contents).hexdigest(),
+        "byte_count": len(contents),
+    }
+
+
+class FixtureCamera(MockCamera):
+    """Exercise the capture and session pipeline without opening a camera."""
+
+    def __init__(self, capture_dir):
+        super().__init__(str(capture_dir), use_webcam=False)
+        self.capture_root = capture_dir.resolve()
+        self.lock = RLock()
+        self.frame = render_fixture()
+        self.exposure_us = 100_000
+        self.gain = 2.0
+        self.latest = None
+        self.count = 0
+        self.next_start = EPOCH
+        self.image_paths = {}
+
+    def capture_array(self, name="main"):
+        return self.frame
+
+    def set_exposure_us(self, value, gain=None):
+        with self.lock:
+            self.exposure_us = value
+            if gain is not None:
+                self.gain = gain
+
+    def capture_file(self, filename, name=None):
+        target = Path(filename).resolve()
+        if not target.is_relative_to(self.capture_root):
+            raise ValueError("Fixture captures must remain inside the temporary capture directory")
+        with self.lock:
+            data = encode_jpeg(self.frame)
+            with target.open("xb") as image:
+                image.write(data)
+            sequence = self.count + 1
+            capture_id = f"{NODE_ID}-{sequence:06d}"
+            started = self.next_start
+            completed = started + timedelta(microseconds=self.exposure_us)
+            session_id = None if target.parent == self.capture_root else target.parent.name
+            observation = {
+                "schema": "wanda.observation/v1",
+                "node_id": NODE_ID,
+                "capture_id": capture_id,
+                "session_id": session_id,
+                "state": "completed",
+                "started_at_utc": utc(started),
+                "completed_at_utc": utc(completed),
+                "exposure_us": self.exposure_us,
+                "analogue_gain": self.gain,
+                "orientation": {
+                    "pixel_origin": "top-left",
+                    "pixel_x": "right",
+                    "pixel_y": "down",
+                    "mirrored": False,
+                    "sky_solution": None,
+                },
+                "image": image_ref(capture_id + ".jpg", data),
+                "provenance": {
+                    "kind": "simulated",
+                    "fixture_id": FIXTURE_ID,
+                    "clock": "scripted-utc",
+                    "controls": "simulated-values",
+                    "optics": "synthetic-all-sky-layout",
+                },
+            }
+            self.image_paths[capture_id + ".jpg"] = target
+            self.latest = observation
+            self.count = sequence
+            self.next_start = max(started + timedelta(seconds=1), completed)
+            return observation
+
+    def capture_manual(self):
+        with self.lock:
+            self.capture_status = "Capturing"
+            try:
+                observation = self.capture_file(self.get_next_capture_filename())
+            except Exception:
+                self.capture_status = "Capture failed"
+                raise
+            self.capture_status = "Capture complete"
+            return observation
+
+    def capture_still(self):
+        self.capture_manual()
+        return True
+
+
+def create_fixture(capture_dir):
+    if not config.LOCAL_MODE or os.environ.get("MOCK_MOUNT") != "1":
+        raise RuntimeError("The observation fixture requires WANDA_LOCAL=1 and MOCK_MOUNT=1")
+
+    camera = FixtureCamera(capture_dir)
+    camera.initialize()
+    camera.start()
+    wanda = WandaApp(camera=camera)
+    app = Flask(__name__, static_folder=None)
+    app.config["TRUSTED_HOSTS"] = ["127.0.0.1", "localhost"]
+
+    preview_dir = capture_dir / "preview"
+    preview_dir.mkdir()
+    frames = []
+    for index in range(3):
+        name = f"preview-{index + 1:02d}.jpg"
+        data = encode_jpeg(np.roll(camera.frame, 3 * index, axis=1))
+        path = preview_dir / name
+        path.write_bytes(data)
+        camera.image_paths[name] = path
+        frames.append({"offset_ms": 250 * index, "image": image_ref(name, data)})
+    preview = {
+        "schema": "wanda.preview/v1",
+        "node_id": NODE_ID,
+        "provenance": "simulated",
+        "duration_ms": 750,
+        "frames": frames,
+    }
+    captures = {}
+    request_lock = RLock()
+
+    @app.get(PREFIX + "/status")
+    def observation_status():
+        session_status = wanda.session_controller.get_session_status()
+        with camera.lock:
+            latest_id = camera.latest["capture_id"] if camera.latest else None
+        return success_response({
+            "schema": "wanda.node-status/v1",
+            "node_id": NODE_ID,
+            "mode": "fixture",
+            "camera_ready": camera.started,
+            "latest_capture_id": latest_id,
+            "session": {
+                "id": session_status["name"] or None,
+                "state": session_status["status"],
+                "completed_images": session_status["images_captured"],
+                "total_images": session_status["total_images"],
+            },
+        })
+
+    @app.get(PREFIX + "/latest")
+    def latest_observation():
+        with camera.lock:
+            latest = camera.latest
+        if latest is None:
+            return error_response(code="NO_COMPLETED_CAPTURE", message="No completed capture", http_status=404)
+        return success_response(latest)
+
+    @app.get(PREFIX + "/preview")
+    def short_preview():
+        return success_response(preview)
+
+    @app.get(PREFIX + "/media/<name>")
+    def observation_media(name):
+        with camera.lock:
+            path = camera.image_paths.get(name)
+        if path is None:
+            return error_response(code="UNKNOWN_MEDIA", message="Unknown observation image", http_status=404)
+        return send_file(path, mimetype="image/jpeg", conditional=True)
+
+    @app.post(PREFIX + "/capture")
+    def capture_observation():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or set(payload) != {"request_id"}:
+            return error_response(code="BAD_CAPTURE_REQUEST", message="Expected a request_id")
+        request_id = payload["request_id"]
+        if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
+            return error_response(code="BAD_CAPTURE_REQUEST", message="Invalid request_id")
+        with request_lock:
+            if request_id in captures:
+                return success_response(captures[request_id])
+            try:
+                result = camera.capture_manual()
+            except OSError:
+                app.logger.exception("Fixture capture failed")
+                return error_response(code="CAPTURE_FAILED", message="Fixture capture failed", http_status=500)
+            captures[request_id] = result
+        return success_response(result, http_status=201)
+
+    return wanda, app
+
+
+def run_baseline(wanda):
+    """Exercise the native fixed-camera session API with two simulated frames."""
+    client = wanda.app.test_client()
+    response = client.post("/api/session/start", json={
+        "name": BASELINE_SESSION, "total_images": 2,
+        "enable_tracking": False, "use_current_settings": True,
+    })
+    if response.status_code != 200:
+        raise RuntimeError(f"Baseline session did not start: {response.get_data(as_text=True)}")
+    worker = wanda.session_controller.session_thread
+    worker.join(timeout=10)
+    status = wanda.session_controller.get_session_status()
+    if worker.is_alive() or status["status"] != "completed" or status["images_captured"] != 2:
+        raise RuntimeError(f"Baseline session did not complete: {status}")
+
+
+def export_baseline(output):
+    """Record one two-frame fixed-camera session through the existing API."""
+    with tempfile.TemporaryDirectory(prefix="wanda-observation-") as root:
+        wanda, app = create_fixture(Path(root))
+        try:
+            run_baseline(wanda)
+            client = app.test_client()
+            status = client.get(PREFIX + "/status").get_json()["data"]
+            latest = client.get(PREFIX + "/latest").get_json()["data"]
+            preview = client.get(PREFIX + "/preview").get_json()["data"]
+            references = [latest["image"], *(frame["image"] for frame in preview["frames"])]
+            assets = {}
+            for ref in references:
+                response = client.get(PREFIX + "/" + ref["path"])
+                data = response.get_data()
+                response.close()
+                if response.status_code != 200 or hashlib.sha256(data).hexdigest() != ref["sha256"]:
+                    raise OSError(f"Fixture image readback failed: {ref['path']}")
+                assets[ref["path"]] = data
+            output.mkdir(parents=True, exist_ok=False)
+            (output / "media").mkdir()
+            for name, data in (("status", status), ("latest", latest), ("preview", preview)):
+                (output / f"{name}.json").write_text(json.dumps(data, indent=2) + "\n")
+            for path, data in assets.items():
+                (output / path).write_bytes(data)
+        finally:
+            wanda.cleanup()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--export", type=Path, help="Generate an offline baseline in a new directory")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO)
+    if args.export:
+        export_baseline(args.export)
+    else:
+        with tempfile.TemporaryDirectory(prefix="wanda-observation-") as root:
+            wanda, app = create_fixture(Path(root))
+            try:
+                run_baseline(wanda)
+                app.run(host="127.0.0.1", port=config.PORT, use_reloader=False)
+            finally:
+                wanda.cleanup()

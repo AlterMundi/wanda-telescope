@@ -1,0 +1,119 @@
+# WANDA observatory roadmap
+
+WANDA is a Raspberry Pi running the Python camera and session backend. First
+qualify a fixed node under the night sky, then add a pointing head and connect
+the observations to one Holodeck observatory. The [observation contract](OBSERVATION_CONTRACT.md)
+lets Holodeck work with recorded data while the optics and mount are measured.
+
+## Existing work reviewed
+
+| Source | What can be reused |
+| --- | --- |
+| [Pi camera](../camera/implementations/pi_camera.py) and [session controller](../session/controller.py) | Still capture, per-session directories, configured exposure and gain, session progress. The normal still path writes an array to disk. The separate verification helper reads libcamera exposure metadata, but the normal session does not persist same-frame camera metadata. |
+| [Pi mount](../mount/implementations/pi_mount.py) | A single GPIO step sequence and adjustable interval. A two-axis controller has to supply homing, RA/DEC positioning, limit state and tracking. |
+| [IPFS design at d629105](https://github.com/AlterMundi/wanda-telescope/blob/d6291054e0769d45c40c2f6f3017c75831d03a37/ipfs-docs/getting-started.md) | Local capture ingestion and downstream Kubo/cluster replication. Keep replication off the capture path. A durable queue may add an optional CID to the immutable observation. Retain the local file until both remote pin status and independent byte/hash readback succeed under the chosen retention policy. |
+| [WANDA hardware at 0f81dfe](https://github.com/AlterMundi/wanda-telescope-HW/tree/0f81dfe306945254a3a008f9a961726fe7b69107) | Historical concept imagery. Its history includes an explicitly removed enclosure test STL. The inspected tree and history yielded no qualified GoTo assembly. An as-built drawing and current parts list are still needed. |
+
+The Mac USB pilot demonstrated the local preview and JPEG captures. It
+provides a control for the software path. Pi camera mode, exposure readback,
+all-sky coverage and mount motion each need their own physical evidence.
+
+## Fixed-camera night baseline
+
+1. Identify the Pi model, Raspberry Pi OS release, camera, sensor mode, lens
+   and available fixed support. Record `rpicam-hello --list-cameras` for CSI
+   hardware or identify the USB device and its reported controls. Measure
+   the installed camera orientation before asking Holodeck to orient it on
+   the sky. Use a stable mount and keep motors unpowered for this baseline.
+2. After dark, run the current WANDA camera and start a two-frame session
+   with tracking off. Start with one exposure that shows identifiable sky
+   detail without saturation, then step up to the longest useful exposure
+   for that lens and site. Record at least one dark frame at a matching
+   controlled setting. Record the requested values separately when using
+   automatic or unsupported controls.
+3. Verify both files decode, the session finishes and the UTC clock has a
+   known source. Retain one completed image with its hash, pixel dimensions,
+   orientation, and measured exposure and gain from the same libcamera
+   request where available. The physical adapter should use a completed
+   request for both image and metadata, release it even on error, and
+   publish the manifest only after the file has been written and verified.
+   Unknown values stay null. Measure the sensor mode and actual
+   `FrameDurationLimits` alongside the requested shutter.
+4. For the historical 180° all-sky mode, use an upward-facing lens with the
+   horizon circle fully contained in the frame. Confirm coverage using
+   horizon control points across azimuths or a surveyed field-angle test.
+   Document the image center, valid radius, projection fit and residuals.
+   A nominal diagonal field of view does not establish hemisphere coverage.
+   The [Pi HQ camera page](https://www.raspberrypi.com/documentation/accessories/high-quality-camera.html)
+   lists sensor and lens limits, and the actual WANDA still configuration
+   currently requests an upper frame duration of 230 seconds.
+
+## Optical and mount choices
+
+Start with a **permanently installed all-sky head and an independent narrow
+pointing head**. A fixed head keeps its horizon mapping and can continue
+capturing through slews and recalibrations of the narrow head. Budget for
+another camera, housing and connectivity. Decide whether the two heads share
+a node only after checking camera interfaces and acquisition concurrency.
+A single swappable head uses fewer components for early tests, with a time
+gap and recalibration after each swap. If used, give the interface repeatable
+registration surfaces and measure the optical offset after repeated swaps.
+Preserve a common removable mounting interface for future modules. Assign
+each module its own mass, center-of-mass, clearance and pointing limits.
+
+For the pointing head choose a **two-axis German equatorial mount (GEM)** with
+physical polar alignment. RA provides sidereal rotation once aligned. DEC
+positions the second axis for a slew. Begin with the
+[OpenAstroExplorer](https://github.com/OpenAstroTech/OpenAstroExplorer/tree/a5373d654d3d14ce146800848f2b174f9c0f6e27)
+printable mount as a reuse candidate. Inspect its mechanics and electronics
+against the as-built payload, bearings, shaft, belt or worm, motors and
+drivers before selecting a printable revision.
+[OnStepX](https://github.com/hjd1964/OnStepX/tree/dcf7e002a80c9b0fd522f506281e45f0152369b5)
+supports GEM configuration and distinct home, park, slew and tracking
+operations. Verify the chosen board, drive ratio, axis direction, switches
+and pier-side policy before adapting WANDA to its commands.
+
+The [parametric model](../mount/envelope.py) checks the camera and
+counterweight envelopes against a pier and base at sampled RA/DEC poses and
+can export the closest pose as STEP. Its [example dimensions](../mount/envelope-example.json)
+are placeholders. For the next revision measure the complete moving head
+including connectors and cable service loops, weigh it and locate its center
+of mass relative to each axis. Record rail and fastener geometry, available
+motor and driver models, transmission ratio, bearings and shaft dimensions,
+counterweight travel, pole elevation and base footprint.
+
+```sh
+python -m pip install build123d==0.13.0
+python -m mount.envelope mount/envelope-example.json --step /tmp/wanda-envelope.step
+```
+
+Use a separate CAD environment. Model coordinates have +Z up and +Y toward
+the elevated celestial pole. RA/DEC angles are mechanical relative to the
+modeled home. The envelopes omit the drive housings and transmission.
+Before routing cables or fabricating parts, include the actual hardware,
+full cable sweep and hard stops, refine sampling near the closest poses
+and check continuous paths. A STEP envelope is a clearance study.
+
+## Physical acceptance
+
+Treat these as proposed measurable gates for a first bench and sky trial.
+Confirm them against the measured payload and focal length before selecting
+a fabrication revision or connecting an observation client to motion.
+
+| Function | Evidence to collect |
+| --- | --- |
+| Load and clearance | Record payload mass and the center-of-mass lever arms. Calculate gravity moments with `m × g × d`, add cable reaction and check the bearing/shaft/fastener load path. Use a restrained bench and equivalent dead weight. Measure deflection and holding margin at the worst pose, creep during a dwell and residual movement afterward. Sweep both axes at low speed and verify clearance with the real cable loops. |
+| Hardware safety | Bench-test both axis limits, local motor power cut, and loss-of-power behavior with a restrained payload. Confirm that a limit interrupts travel in the affected direction, the head stays supported and motion needs a deliberate restart. Keep local supervision and test motion within proven stops, including the cable envelope and both allowed pier sides. |
+| Homing | Run ten home cycles from differing starting poses, including after a power cycle. Measure repeatability independently, initially targeting at most 0.1°. Require an explicit home or independently verified position before any GoTo. |
+| Slew / GoTo | On a narrow camera, use at least five targets distributed across the allowed mount poses and both permitted pier sides. Record commanded coordinates, settle time, solved WCS center and largest angular error. An initial maximum error of 0.25° is subject to the actual field of view and target acquisition margin. |
+| Sidereal tracking | Verify correct hemisphere/direction and nominal RA rate of about 15.041 arcseconds per second. With tracking on and guiding off, use at least five 60-second exposures across allowed sky positions, targeting at most one pixel of drift/trailing per exposure. Log drift signs and peak-to-peak periodic error through a full drive cycle. Use the measured scale or `206.265 × pixel_pitch_um / focal_length_mm` arcsec/pixel to translate the budget. |
+| Astrometric readback | Solve narrow-field exposures with [Astrometry.net](https://docs.astrometry.net/use.html) and retain image ID, UTC, fitted center, rotation and solution residuals. Keep commanded coordinates, controller-reported position and image-derived position separate. Qualify calibrated fisheye readback independently. |
+
+The first on-sky deliverable is one real, fixed-camera observation. Mount
+motion and remote commands follow after the separate bench and night-sky
+gates. Holodeck can first integrate the simulated static bundle and loopback
+capture contract, then display a real acquisition from the same observation
+contract. Each additional node retains its own camera control and local
+storage and contributes completed records with an independent node ID.
+Qualify raw sensor output and guiding separately from the first JPEG and
+unguided tracking trials.

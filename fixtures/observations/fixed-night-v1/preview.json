@@ -1,0 +1,41 @@
+{
+  "duration_ms": 750,
+  "frames": [
+    {
+      "image": {
+        "byte_count": 27505,
+        "height_px": 480,
+        "mime_type": "image/jpeg",
+        "path": "media/preview-01.jpg",
+        "sha256": "35a68ced654fac9bfd21a160168ce1aab5ecd385b54ac4c5dba60022c1646e50",
+        "width_px": 640
+      },
+      "offset_ms": 0
+    },
+    {
+      "image": {
+        "byte_count": 27945,
+        "height_px": 480,
+        "mime_type": "image/jpeg",
+        "path": "media/preview-02.jpg",
+        "sha256": "0ee9113c2a9ef1b4d5d3e27cb041eccc21e4a6915f6e21a6f880d660f2e20282",
+        "width_px": 640
+      },
+      "offset_ms": 250
+    },
+    {
+      "image": {
+        "byte_count": 27851,
+        "height_px": 480,
+        "mime_type": "image/jpeg",
+        "path": "media/preview-03.jpg",
+        "sha256": "10815ed98eb8245dfd0af412a2356d01b9a96ec467ddbd16860acf848851f13f",
+        "width_px": 640
+      },
+      "offset_ms": 500
+    }
+  ],
+  "node_id": "wanda-fixture-01",
+  "provenance": "simulated",
+  "schema": "wanda.preview/v1"
+}
