@@ -100,8 +100,8 @@ Select a new revision explicitly when the owner wants a different capture.
 | `GET /latest.json` | Exact manifest bytes for a consumer that checks the revision directly. |
 | `GET /media/<capture_id>.jpg` | Selected JPEG, with its SHA-256 as ETag. Range reads use the same grant. |
 
-The paths sit under `/api/observatory/v1`. There are no preview or command
-routes in this reader. The embedding service supplies its current identity
+The paths sit under `/api/observatory/v1`. The default reader has no preview
+or command routes. The embedding service supplies its current identity
 and node grant through `authorize`, with operation `read`. The same grant
 protects status, both manifest forms and all media requests, including
 conditional and range reads. Responses use `Cache-Control: private, no-store`.
@@ -122,6 +122,34 @@ SHA-256 before displaying the image. Use the selected HTTPS Home entry or
 localhost for the browser test. Unavailable and denied archives are
 displayed as such. The page renders archive metadata with simulation marked
 explicitly and offers a download of the verified JPEG.
+
+### Protected capture commands
+
+An owning service can enable `POST /api/observatory/v1/capture` by passing
+both `journal=CaptureJournal(private_directory)` and
+`recorder=pi_still_recorder(owning_camera, source_information)` to
+`create_archive_app`. These adapters are in `web.observation_capture`.
+Use the already initialized camera of the selected node and give the
+service its current `capture` grant. The WANDA web archive proxy continues
+to serve reads. The owning service handles command admission separately.
+
+The command takes only `node_id`, `request_id` and `observed_revision`.
+The revision must match the selected archive at admission. SQLite records a
+pending command before the Pi's single-attempt still path starts.
+An initial completed request returns 201 with a `wanda.capture-receipt/v1`
+receipt containing the new capture ID and exact observation revision. That
+receipt refers to a local archive in the private journal directory. The
+owner can pin that archive for reading. The selected observation stays
+stable until the owner selects the new revision.
+
+Exact replay by the same authorized actor returns the saved receipt with
+200, even across a process restart. If the JPEG and its complete archive
+survived an interruption, replay verifies them and recovers the receipt.
+It never calls the camera again for an admitted request. Incomplete evidence
+returns `CAPTURE_OUTCOME_UNCERTAIN` and fences new captures until local
+reconciliation. Preserve that workspace and journal for inspection. A
+known busy refusal returns `CAPTURE_CAMERA_BUSY`, records that the Pi did
+not start a still request and leaves admission open for another command.
 
 ## Protected loopback contract
 

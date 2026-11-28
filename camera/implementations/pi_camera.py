@@ -13,7 +13,7 @@ from picamera2 import Picamera2
 from picamera2.encoders import H264Encoder
 from picamera2.outputs import FileOutput
 from ..base import AbstractCamera
-from ..pi_still import positive_gain, positive_integer, read_completed_frame, save_still_evidence
+from ..pi_still import PiStillBusy, positive_gain, positive_integer, read_completed_frame, save_still_evidence
 
 logger = logging.getLogger(__name__)
 
@@ -326,9 +326,20 @@ class PiCamera(AbstractCamera):
     def capture_file(self, filename, name=None):
         """Capture a still image to a file."""
         with self._still_lock:
-            return self._capture_still_file(filename)
+            return self._capture_still_file(filename, attempts=self.CAPTURE_MAX_ATTEMPTS)
 
-    def _capture_still_file(self, filename):
+    def capture_file_once(self, filename):
+        """Take one still for a durable remote command without internal retries."""
+        if not self._still_lock.acquire(blocking=False):
+            raise PiStillBusy("A local still is already in progress")
+        try:
+            if self.is_recording:
+                raise PiStillBusy("A local video recording is active")
+            return self._capture_still_file(filename, attempts=1)
+        finally:
+            self._still_lock.release()
+
+    def _capture_still_file(self, filename, *, attempts):
         logger.info(f"Pi camera: capture_file({filename})")
         if not self.camera:
             raise Exception("Camera not initialized")
@@ -336,7 +347,7 @@ class PiCamera(AbstractCamera):
         was_started = self.started
         last_exception = None
 
-        for attempt in range(self.CAPTURE_MAX_ATTEMPTS):
+        for attempt in range(attempts):
             try:
                 if self.started:
                     self.camera.stop()
@@ -383,7 +394,7 @@ class PiCamera(AbstractCamera):
                 logger.exception(
                     "Failed to capture file on attempt %s/%s: %s",
                     attempt + 1,
-                    self.CAPTURE_MAX_ATTEMPTS,
+                    attempts,
                     exc,
                 )
 
@@ -397,7 +408,7 @@ class PiCamera(AbstractCamera):
                 finally:
                     self.started = False
 
-                if attempt < self.CAPTURE_MAX_ATTEMPTS - 1:
+                if attempt < attempts - 1:
                     backoff = self.CAPTURE_RETRY_BACKOFF * (2 ** attempt)
                     time.sleep(backoff)
                     continue

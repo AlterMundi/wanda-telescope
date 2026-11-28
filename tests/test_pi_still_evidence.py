@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 import pytest
 
-from camera.pi_still import STILL_PRIVATE_PREFIX, save_still_evidence
+from camera.pi_still import PiStillBusy, STILL_PRIVATE_PREFIX, save_still_evidence
 from session.controller import SessionController
 
 
@@ -107,3 +107,19 @@ def test_interrupted_replacement_leaves_no_stale_sidecar(tmp_path, monkeypatch):
     assert jpeg.exists()
     assert not expected.exists()
     assert list(tmp_path.iterdir()) == [jpeg]
+
+
+def test_remote_pi_still_does_not_retry_a_failed_sensor_request(tmp_path, monkeypatch):
+    camera = stub_pi_camera(monkeypatch)(capture_dir=str(tmp_path))
+    camera.camera = Mock()
+    camera.update_camera_settings = Mock()
+    request = camera.camera.capture_request.return_value
+    request.make_array.side_effect = RuntimeError("sensor request lost")
+    with pytest.raises(RuntimeError, match="sensor request lost"):
+        camera.capture_file_once(str(tmp_path / "remote.jpg"))
+    camera.camera.capture_request.assert_called_once_with(flush=True)
+    request.release.assert_called_once()
+    camera.is_recording = True
+    with pytest.raises(PiStillBusy, match="video recording"):
+        camera.capture_file_once(str(tmp_path / "remote.jpg"))
+    camera.camera.capture_request.assert_called_once_with(flush=True)

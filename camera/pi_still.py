@@ -14,6 +14,10 @@ import cv2
 STILL_PRIVATE_PREFIX = ".wanda-frame-"
 
 
+class PiStillBusy(Exception):
+    """The local camera refused a still before starting a capture request."""
+
+
 def read_completed_frame(camera):
     request = camera.capture_request(flush=True)
     try:

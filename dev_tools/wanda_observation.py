@@ -18,7 +18,7 @@ import config
 from camera.implementations.mock_camera import MockCamera
 from dev_tools.wanda_motion import MotionConflict, SimulatedMountControl
 from mount.equatorial_bench import finite_number
-from utils.observation import OBSERVATORY_PREFIX, SHA256_HEX, manifest_bytes
+from utils.observation import CAPTURE_REQUEST_ID, OBSERVATORY_PREFIX, SHA256_HEX, manifest_bytes
 from web.api_responses import error_response, success_response
 from web.app import WandaApp
 from web.observation_access import protect_observations
@@ -29,7 +29,7 @@ FIXTURE_ID = "fixed-night-v1"
 BASELINE_SESSION = "fixed-night-baseline"
 EPOCH = datetime(2025, 11, 28, 3, tzinfo=timezone.utc)
 WIDTH, HEIGHT = 640, 480
-REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+REQUEST_ID = CAPTURE_REQUEST_ID
 MOUNT_STATUS = PREFIX + "/mount"
 MOUNT_COMMANDS = MOUNT_STATUS + "/commands"
 CONTROL_REVISION = re.compile(r"[a-f0-9]{32}:(?:0|[1-9][0-9]{0,19})")
