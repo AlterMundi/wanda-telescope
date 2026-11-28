@@ -1,7 +1,8 @@
 from hashlib import sha256
 import json
+from types import SimpleNamespace
 from time import time
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 from flask import Flask
 import numpy as np
@@ -10,6 +11,7 @@ import pytest
 from camera.pi_still import save_still_evidence
 from dev_tools.export_pi_observation import export_pi_observation
 from tests.test_fixed_fov import IMAGING, NODE as OPTICS_NODE, surveyed_optics
+from tests.test_pi_still_evidence import stub_pi_camera
 from utils.observation import OBSERVATORY_PREFIX, manifest_bytes
 from web import observation_home
 from web.observation_capture import CAPTURE_PATH, CaptureJournal
@@ -22,6 +24,10 @@ CAPTURE = "human:telegram:101"
 READER_COOKIE, CAPTURE_COOKIE, OUTSIDER_COOKIE = (character * 43 for character in "abc")
 NODE = "wanda-pi-fixture"
 SOURCE = {"kind": "physical", "sensor": "test-sensor", "lens": "test-lens", "clock_source": "fixture"}
+PROFILE = {
+    "exposure_us": 5_000_000, "analogue_gain": 1.25, "exposure_tolerance_us": 1_000,
+    "analogue_gain_tolerance": 0.02,
+}
 
 
 class FixturePi:
@@ -37,9 +43,9 @@ class FixturePi:
         return True
 
 
-def save_frame(path, value):
+def save_frame(path, value, *, exposure_us=120_000):
     save_still_evidence(
-        path, np.full((16, 8, 3), value * 15, dtype=np.uint8), {"ExposureTime": 120_000, "AnalogueGain": 1.25},
+        path, np.full((16, 8, 3), value * 15, dtype=np.uint8), {"ExposureTime": exposure_us, "AnalogueGain": 1.25},
         "2025-12-03T00:01:02Z", {"fixture_sequence": value},
     )
 
@@ -159,6 +165,102 @@ def test_read_only_binding_does_not_create_or_admit_capture(selected, home):
     client.set_cookie("__Host-home", READER_COOKIE)
     assert client.get(OBSERVATORY_PREFIX + "/latest.json").status_code == 200
     assert client.post(CAPTURE_PATH, json={}, headers={"Origin": ORIGIN}).status_code == 404
+
+
+def test_capture_profile_requires_a_compatible_startup_measurement(selected):
+    path, settings = selected
+    for profile, message in (
+        (None, "requires an exposure"),
+        ({**PROFILE, "analogue_gain_tolerance": float("inf")}, "positive controls"),
+        (PROFILE, "startup observation does not verify"),
+    ):
+        settings["capture_profile"] = profile
+        path.write_text(json.dumps(settings), encoding="utf-8")
+        with pytest.raises(ValueError, match=message):
+            create_configured_observatory(path, FixturePi())
+
+
+@pytest.mark.parametrize(("exposure_limit", "metadata", "expected"), [
+    (6_000_000, {"ExposureTime": 4_999_200, "AnalogueGain": 1.24}, "completed"),
+    (4_500_000, {}, "profile_unavailable"),
+    (6_000_000, {"ExposureTime": 5_000_000, "AnalogueGain": 1.1}, "profile_readback_failed"),
+    (6_000_000, {"AnalogueGain": 1.25}, "profile_readback_failed"),
+])
+def test_profiled_remote_capture_uses_and_verifies_its_own_controls(
+    exposure_limit, metadata, expected, tmp_path, selected, home, monkeypatch,
+):
+    path, settings = selected
+    jpeg = tmp_path / "long-still.jpg"
+    save_frame(jpeg, 4, exposure_us=PROFILE["exposure_us"])
+    bundle = tmp_path / "long-baseline"
+    export_pi_observation(jpeg, bundle, node_id=NODE, source=SOURCE)
+    revision = sha256((bundle / "latest.json").read_bytes()).hexdigest()
+    settings.update(bundle=str(bundle), revision=revision, capture_profile=PROFILE)
+    path.write_bytes(manifest_bytes(settings))
+
+    camera = stub_pi_camera(monkeypatch, clock=SimpleNamespace(
+        sleep=lambda _: pytest.fail("Long exposure should start with the first eligible frame"),
+        monotonic_ns=lambda: 123, time_ns=lambda: 1_765_000_000_000_000_000,
+    ))(capture_dir=tmp_path)
+    camera.camera = hardware = Mock()
+    hardware.camera_properties = {"Model": SOURCE["sensor"]}
+    hardware.camera_controls = {
+        "AeEnable": (False, True, True), "ExposureTime": (100, 6_000_000, 100),
+        "AnalogueGain": (1.0, 8.0, 1.0),
+    }
+    still = {"controls": {"FrameDurationLimits": (100, exposure_limit)}}
+    preview = {"controls": {"FrameDurationLimits": (100, 100_000)}}
+    hardware.create_still_configuration.return_value = still
+    hardware.create_preview_configuration.return_value = preview
+    frame = hardware.capture_request.return_value
+    frame.make_array.return_value = np.full((16, 8, 3), 57, dtype=np.uint8)
+    frame.get_metadata.return_value = metadata
+    camera.exposure_mode = "auto"
+    camera.exposure_us, camera.gain = 80_000, 2.0
+    camera.started = True
+
+    client = create_configured_observatory(path, camera).test_client()
+    client.set_cookie("__Host-home", CAPTURE_COOKIE)
+    headers = {"Origin": ORIGIN}
+    data = {"node_id": NODE, "request_id": "protected-night-still", "observed_revision": revision}
+    response = client.post(CAPTURE_PATH, json=data, headers=headers)
+    status = client.get(CAPTURE_PATH, query_string={"request_id": data["request_id"], "observed_revision": revision})
+    assert status.get_json()["data"]["state"] == expected
+    restarted = create_configured_observatory(path, camera).test_client()
+    restarted.set_cookie("__Host-home", CAPTURE_COOKIE)
+    replay = restarted.post(CAPTURE_PATH, json=data, headers=headers)
+    assert replay.get_json() == response.get_json()
+    if expected == "profile_unavailable":
+        hardware.capture_request.assert_not_called()
+    else:
+        hardware.assert_has_calls([
+            call.configure(still),
+            call.set_controls({"AeEnable": False, "ExposureTime": 5_000_000, "AnalogueGain": 1.25}),
+            call.start(),
+            call.capture_request(flush=123),
+        ])
+        hardware.capture_request.assert_called_once()
+        frame.release.assert_called_once_with()
+        evidence_path, = list((tmp_path / "journal").glob("*/.wanda-frame-capture.jpg.json"))
+        evidence = json.loads(evidence_path.read_bytes())
+        assert evidence["requested"] == {"exposure_mode": "manual", **PROFILE}
+    hardware.set_controls.assert_called_with({"AeEnable": True})
+    assert (camera.exposure_mode, camera.exposure_us, camera.gain, camera.started) == ("auto", 80_000, 2.0, True)
+
+    if expected == "completed":
+        assert response.status_code == 201 and replay.status_code == 200
+        receipt = response.get_json()["data"]
+        journal = CaptureJournal(settings["journal"])
+        journal.select_archive(NODE, receipt["observation_revision"], expected=None, provenance="physical")
+        client.set_cookie("__Host-home", READER_COOKIE)
+        manifest = client.get(OBSERVATORY_PREFIX + "/latest.json").get_json()
+        assert manifest["exposure_us"] == metadata["ExposureTime"]
+        assert manifest["analogue_gain"] == metadata["AnalogueGain"]
+    else:
+        assert response.status_code == replay.status_code == 409
+        assert response.get_json()["code"] == "CAPTURE_" + expected.upper()
+        assert CaptureJournal(settings["journal"]).pending(NODE) == []
+        assert not list((tmp_path / "journal").glob("*/observation/latest.json"))
 
 
 def test_protected_capture_preserves_the_qualified_coverage_reference(tmp_path, surveyed_optics, home):

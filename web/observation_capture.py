@@ -13,7 +13,7 @@ from uuid import uuid4
 from flask import g, request
 from PIL import Image
 
-from camera.pi_still import PiStillBusy
+from camera.pi_still import PiStillBusy, PiStillProfileMismatch
 from dev_tools.export_pi_observation import export_pi_observation
 from utils.observation import CAPTURE_REQUEST_ID, OBSERVATORY_PREFIX, SHA256_HEX
 from utils.observation_files import MAX_MANIFEST_BYTES, load_archive, read_archive_file
@@ -22,6 +22,12 @@ from web.api_responses import error_response, success_response
 
 CAPTURE_PATH = OBSERVATORY_PREFIX + "/capture"
 WORKSPACE_TOKEN = re.compile(r"[a-f0-9]{32}")
+CAPTURE_REFUSALS = {
+    "camera_busy": ("CAPTURE_CAMERA_BUSY", "The local camera is busy; this request did not capture"),
+    "closed_unverified": ("CAPTURE_CLOSED_UNVERIFIED", "A local review closed the request without a verified observation"),
+    "profile_unavailable": ("CAPTURE_PROFILE_UNAVAILABLE", "The selected camera mode could not apply the capture profile"),
+    "profile_readback_failed": ("CAPTURE_PROFILE_READBACK_FAILED", "The still did not verify the selected exposure and gain"),
+}
 logger = logging.getLogger(__name__)
 
 
@@ -162,6 +168,8 @@ class CaptureJournal:
                     recorder(workspace, node)
                 except PiStillBusy:
                     return self._remember(token, {"state": "camera_busy"}), created
+                except PiStillProfileMismatch as error:
+                    return self._remember(token, {"state": error.stage}), created
             return self._finish(token, workspace / "observation", node, request_id), created
         except FileNotFoundError:
             if created:
@@ -267,14 +275,15 @@ class CaptureJournal:
                 })
 
 
-def pi_still_recorder(camera, source):
+def pi_still_recorder(camera, source, *, still_profile=None):
     """Adapt the owning Pi camera instance to the protected command service."""
     def record(workspace, node_id):
         image = workspace / "capture.jpg"
-        if not camera.capture_file_once(str(image)):
+        options = {} if still_profile is None else {"still_profile": still_profile}
+        if not camera.capture_file_once(str(image), **options):
             raise OSError("The node did not record a still")
         bundle = workspace / "observation"
-        export_pi_observation(image, bundle, node_id=node_id, source=source)
+        export_pi_observation(image, bundle, node_id=node_id, source=source, still_profile=still_profile)
 
     return record
 
@@ -318,8 +327,8 @@ def register_capture_command(app, node_id, revision, journal, recorder):
             return error_response(code=error.code, message=str(error), http_status=409)
         except sqlite3.Error:
             return error_response(code="CAPTURE_JOURNAL_UNAVAILABLE", message="Capture admission unavailable", http_status=503)
-        if receipt["state"] == "camera_busy":
-            return error_response(code="CAPTURE_CAMERA_BUSY", message="The local camera is busy; this request did not capture", http_status=409)
-        if receipt["state"] == "closed_unverified":
-            return error_response(code="CAPTURE_CLOSED_UNVERIFIED", message="A local review closed the request without a verified observation", http_status=409)
+        refusal = CAPTURE_REFUSALS.get(receipt["state"])
+        if refusal is not None:
+            code, message = refusal
+            return error_response(code=code, message=message, http_status=409)
         return success_response(receipt, http_status=201 if created else 200)

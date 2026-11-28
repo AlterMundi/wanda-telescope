@@ -146,6 +146,28 @@ the following fields in the node's private JSON configuration.
 | `home_origin` | The exact registered HTTPS Home origin for this receiving route, with no path. |
 | `readers`, `capturers` | Arrays of exact human references selected by the node owner from the existing Home authority. The two grants are independent. Set `capturers` to `[]` for archive reads only. |
 | `journal`, `source` | With capture enabled, the private journal directory and the physical source information used for the baseline, as a JSON object. Use the opened Pi sensor's advertised model as `source.sensor`. |
+| `capture_profile` | The manual controls and tolerances selected from the measured first-light run. Use this optional policy for repeatable remote stills. |
+
+This example requests five seconds at 1.25× analogue gain. Replace the
+controls and tolerances with the qualified values for the installed sensor
+and mode. Tolerances are absolute in microseconds and linear gain.
+
+```json
+{
+  "capture_profile": {
+    "exposure_us": 5000000,
+    "analogue_gain": 1.25,
+    "exposure_tolerance_us": 1000,
+    "analogue_gain_tolerance": 0.02
+  }
+}
+```
+
+The startup archive must contain same-frame exposure and gain inside that
+profile. WANDA applies the profile for each protected still and restores
+the regular preview settings afterward. The API command continues to take
+only the node, request ID and observed revision. When the profile is omitted,
+protected stills use the camera's current settings. [Picamera2 camera controls](https://datasheets.raspberrypi.com/camera/picamera2-manual.pdf)
 
 For a fixed node on Raspberry Pi OS Trixie, build on the
 [first-light system packages](PI_FIRST_LIGHT.md#use-the-system-camera-packages).
@@ -233,6 +255,13 @@ returns `CAPTURE_OUTCOME_UNCERTAIN` and fences new captures until local
 reconciliation. Preserve that workspace and journal for inspection. A
 known busy refusal returns `CAPTURE_CAMERA_BUSY`, records that the Pi did
 not start a still request and leaves admission open for another command.
+With a selected profile, `CAPTURE_PROFILE_UNAVAILABLE` records a refusal
+before starting the exposure if the camera cannot apply the controls.
+`CAPTURE_PROFILE_READBACK_FAILED` records a still whose same-frame
+exposure or gain is missing or disagrees with the selected profile.
+That still and its evidence stay in the private journal workspace. The
+operator can inspect them before deciding whether to submit a distinct
+request. Replaying either refusal reports the same outcome.
 
 ### Observe a capture while its caller is disconnected
 
@@ -259,6 +288,8 @@ of these states.
 | `outcome_uncertain` | The journal still has a pending request and the exclusive lock is available for reconciliation. |
 | `completed` | The response's `receipt` identifies the verified capture and its exact observation revision. |
 | `camera_busy` | The earlier request ended in a known local busy refusal. |
+| `profile_unavailable` | The configured controls could not satisfy the selected capture profile before exposure. |
+| `profile_readback_failed` | A local still was saved without verifying the selected exposure and gain. |
 | `closed_unverified` | A local review closed the earlier request and kept its review details private. |
 
 Status reads use the journal in read-only mode and share no capture token

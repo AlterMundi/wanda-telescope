@@ -3,6 +3,7 @@
 from hashlib import sha256
 from pathlib import Path
 
+from camera.pi_still import PiStillProfile
 from dev_tools.export_pi_observation import load_object, select_provenance, selected_coverage, verify_coverage
 from utils.observation import OBSERVATORY_PREFIX
 from utils.observation_files import MAX_MANIFEST_BYTES, read_archive_file
@@ -52,8 +53,16 @@ def create_configured_observatory(path, camera):
                 list(still_mode[:2]), still_mode[2],
             ):
                 raise ValueError("The startup observation must verify the selected Pi still mode")
+        profile = None
+        if "capture_profile" in settings:
+            try:
+                profile = PiStillProfile(**settings["capture_profile"])
+            except TypeError as error:
+                raise ValueError("The capture profile requires an exposure, analogue gain and both tolerances") from error
+            if not profile.matches(selected.get("exposure_us"), selected.get("analogue_gain")):
+                raise ValueError("The startup observation does not verify the selected capture profile")
         journal = CaptureJournal(settings["journal"])
-        recorder = pi_still_recorder(camera, source)
+        recorder = pi_still_recorder(camera, source, still_profile=profile)
 
     return create_archive_app(bundle, node_id=node, revision=revision, authorize=authorize, journal=journal, recorder=recorder)
 

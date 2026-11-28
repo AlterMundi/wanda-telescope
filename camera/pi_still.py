@@ -1,5 +1,6 @@
 """Same-request Pi still readback and local evidence storage."""
 
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from hashlib import file_digest, sha256
 import json
@@ -21,6 +22,43 @@ class PiStillBusy(Exception):
 
 class PiStillModeMismatch(ValueError):
     """The Pi could not deliver the exact selected sensor sampling."""
+
+
+class PiStillProfileMismatch(ValueError):
+    """The configured controls or the saved frame fell outside the selected profile."""
+
+    def __init__(self, stage, message):
+        super().__init__(message)
+        self.stage = stage
+
+
+@dataclass(frozen=True)
+class PiStillProfile:
+    exposure_us: int
+    analogue_gain: float
+    exposure_tolerance_us: int
+    analogue_gain_tolerance: float
+
+    def __post_init__(self):
+        if (
+            positive_integer(self.exposure_us) is None or positive_gain(self.analogue_gain) is None
+            or type(self.exposure_tolerance_us) is not int
+            or not 0 <= self.exposure_tolerance_us < self.exposure_us
+            or type(self.analogue_gain_tolerance) not in (int, float)
+            or not 0 <= self.analogue_gain_tolerance < self.analogue_gain
+        ):
+            raise ValueError("Capture profile requires positive controls and nonnegative tolerances smaller than their targets")
+
+    def matches(self, exposure_us, analogue_gain):
+        return (
+            positive_integer(exposure_us) is not None and positive_gain(analogue_gain) is not None
+            and abs(exposure_us - self.exposure_us) <= self.exposure_tolerance_us
+            and self.analogue_gain - self.analogue_gain_tolerance <= analogue_gain
+            <= self.analogue_gain + self.analogue_gain_tolerance
+        )
+
+    def requested_controls(self):
+        return {"exposure_mode": "manual", **asdict(self)}
 
 
 def parse_still_mode(value):

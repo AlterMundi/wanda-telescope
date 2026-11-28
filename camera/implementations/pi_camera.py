@@ -17,7 +17,7 @@ from picamera2.encoders import H264Encoder
 from picamera2.outputs import FileOutput
 from ..base import AbstractCamera
 from ..pi_still import (
-    STILL_PRIVATE_PREFIX, PiStillBusy, PiStillModeMismatch, configured_still_mode, pixel_vector,
+    STILL_PRIVATE_PREFIX, PiStillBusy, PiStillModeMismatch, PiStillProfileMismatch, configured_still_mode, pixel_vector,
     positive_gain, positive_integer, read_completed_frame, save_still_evidence, still_imaging,
 )
 
@@ -265,7 +265,7 @@ class PiCamera(AbstractCamera):
             main = {"size": (1920, 1080), "format": "RGB888"}
         return self.camera.create_video_configuration(main=main)
     
-    def configure(self, config, *, strict_controls=False):
+    def configure(self, config, *, strict_controls=False, still_profile=None):
         """Configure camera settings."""
         logger.info(f"Pi camera: configure(config={config})")
         if not self.camera:
@@ -274,6 +274,8 @@ class PiCamera(AbstractCamera):
         self.camera.configure(config)
         timing = control_range((config.get("controls") or {}).get("FrameDurationLimits"))
         self._frame_ceiling_us = timing[1] if timing else None
+        if still_profile is not None:
+            return self._apply_exposure_controls(still_profile)
         return self.update_camera_settings(strict=strict_controls)
     
     def set_controls(self, controls):
@@ -389,18 +391,18 @@ class PiCamera(AbstractCamera):
         with self._still_lock:
             return self._capture_still_file(filename, attempts=self.CAPTURE_MAX_ATTEMPTS)
 
-    def capture_file_once(self, filename):
+    def capture_file_once(self, filename, *, still_profile=None):
         """Take one still for a durable remote command without internal retries."""
         if not self._still_lock.acquire(blocking=False):
             raise PiStillBusy("A local still is already in progress")
         try:
             if self.is_recording:
                 raise PiStillBusy("A local video recording is active")
-            return self._capture_still_file(filename, attempts=1)
+            return self._capture_still_file(filename, attempts=1, still_profile=still_profile)
         finally:
             self._still_lock.release()
 
-    def _capture_still_file(self, filename, *, attempts):
+    def _capture_still_file(self, filename, *, attempts, still_profile=None):
         logger.info(f"Pi camera: capture_file({filename})")
         if not self.camera:
             raise Exception("Camera not initialized")
@@ -417,7 +419,7 @@ class PiCamera(AbstractCamera):
 
                 # Let Picamera2 negotiate the raw format and sensor size.
                 still_config = self.create_still_configuration(raw={} if save_raw else None)
-                controls = self.configure(still_config, strict_controls=True)
+                controls = self.configure(still_config, strict_controls=True, still_profile=still_profile)
                 if self.selected_still_mode is not None:
                     self._require_still_mode(self.camera.camera_configuration(), "negotiated")
                 shutter_us = positive_integer(controls.get("ExposureTime")) if controls else None
@@ -436,7 +438,7 @@ class PiCamera(AbstractCamera):
                     "exposure_mode": self.exposure_mode,
                     "exposure_us": positive_integer(self.exposure_us) if self.exposure_mode == "manual" else None,
                     "analogue_gain": positive_gain(self.gain) if self.exposure_mode == "manual" else None,
-                }
+                } if still_profile is None else still_profile.requested_controls()
                 staging = (
                     TemporaryDirectory(prefix=STILL_PRIVATE_PREFIX, dir=Path(filename).parent)
                     if save_raw else nullcontext()
@@ -583,25 +585,38 @@ class PiCamera(AbstractCamera):
         """Convert ISO value to gain."""
         return iso / 100.0
     
-    def _apply_exposure_controls(self):
+    def _apply_exposure_controls(self, still_profile=None):
         capabilities = self.camera.camera_controls
         controls = {}
-        manual = self.exposure_mode == "manual"
+        manual = still_profile is not None or self.exposure_mode == "manual"
         if "AeEnable" in capabilities:
             controls["AeEnable"] = not manual
         if manual:
+            exposure = self.exposure_us if still_profile is None else still_profile.exposure_us
+            gain = self.gain if still_profile is None else still_profile.analogue_gain
             exposure_limits = control_range(capabilities.get("ExposureTime"))
             if exposure_limits is not None:
                 lower, upper = exposure_limits
                 if self._frame_ceiling_us is not None:
                     upper = min(upper, self._frame_ceiling_us)
-                controls["ExposureTime"] = int(max(lower, min(self.exposure_us, upper)))
+                if lower <= upper:
+                    controls["ExposureTime"] = int(max(lower, min(exposure, upper)))
             gain_limits = control_range(capabilities.get("AnalogueGain"))
             if gain_limits is not None:
                 lower, upper = gain_limits
-                controls["AnalogueGain"] = max(lower, min(self.gain, upper))
+                controls["AnalogueGain"] = max(lower, min(gain, upper))
+        if still_profile is not None and (
+            controls.get("AeEnable") is not False
+            or not still_profile.matches(controls.get("ExposureTime"), controls.get("AnalogueGain"))
+        ):
+            raise PiStillProfileMismatch("profile_unavailable", "The selected still mode cannot apply the capture profile")
         if controls:
-            self.camera.set_controls(controls)
+            try:
+                self.camera.set_controls(controls)
+            except (RuntimeError, ValueError) as error:
+                if still_profile is None:
+                    raise
+                raise PiStillProfileMismatch("profile_unavailable", "The camera refused the selected capture controls") from error
         return controls
     
     def get_exposure_seconds(self):
@@ -646,7 +661,8 @@ class PiCamera(AbstractCamera):
                 self.use_digital_gain = False
                 self.digital_gain = 1.0
 
-            controls = self._apply_exposure_controls()
+            with self._still_lock:
+                controls = self._apply_exposure_controls()
             logger.debug("Applied camera controls: %s", controls)
             return controls
         except Exception as e:

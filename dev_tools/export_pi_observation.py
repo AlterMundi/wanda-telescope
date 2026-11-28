@@ -9,7 +9,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from camera.pi_still import STILL_PRIVATE_PREFIX, pixel_vector, positive_gain, positive_integer
+from camera.pi_still import STILL_PRIVATE_PREFIX, PiStillProfileMismatch, pixel_vector, positive_gain, positive_integer
 from utils.observation import OBSERVATION_ID, SHA256_HEX, manifest_bytes
 from utils.observation_files import read_archive_file
 
@@ -166,7 +166,7 @@ def select_times(record):
     return started.isoformat().replace("+00:00", "Z"), received_utc
 
 
-def export_pi_observation(jpeg, output, *, node_id, session_id=None, source):
+def export_pi_observation(jpeg, output, *, node_id, session_id=None, source, still_profile=None):
     """Write one archival observation, with latest.json as the commit marker."""
     for label, key in (("node", node_id), ("session", session_id)):
         if label == "session" and key is None:
@@ -194,6 +194,11 @@ def export_pi_observation(jpeg, output, *, node_id, session_id=None, source):
     }
     if record.get("image") != {**image, "name": jpeg.name}:
         raise ValueError("JPEG bytes or dimensions do not match the Pi frame evidence")
+    if still_profile is not None and (
+        record.get("requested") != still_profile.requested_controls()
+        or not still_profile.matches(record.get("exposure_us"), record.get("analogue_gain"))
+    ):
+        raise PiStillProfileMismatch("profile_readback_failed", "The saved still did not verify the selected capture controls")
 
     started, received = select_times(record)
     evidence_digest = sha256(local_record).hexdigest()
