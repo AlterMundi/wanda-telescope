@@ -38,7 +38,8 @@ def create_archive_app(bundle, *, node_id, revision, authorize, journal=None, re
     }
 
     app = Flask(__name__, static_folder=None)
-    protect_observations(app, node_id, {CAPTURE_PATH: "capture"} if journal is not None else {}, authorize)
+    capture_scope = {CAPTURE_PATH: "capture"} if journal is not None else {}
+    protect_observations(app, node_id, capture_scope, authorize, read_operations=capture_scope)
     if journal is not None:
         register_capture_command(app, node_id, revision, journal, recorder)
 

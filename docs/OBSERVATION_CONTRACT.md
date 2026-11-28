@@ -153,6 +153,38 @@ reconciliation. Preserve that workspace and journal for inspection. A
 known busy refusal returns `CAPTURE_CAMERA_BUSY`, records that the Pi did
 not start a still request and leaves admission open for another command.
 
+### Observe a capture while its caller is disconnected
+
+The initial `POST` remains synchronous. When using long exposures, the
+owning service needs enough HTTP concurrency to accept a status read while
+the capture request is open. Keep the original request ID and revision
+across connection loss. Read the same operation on the owning service with
+`GET /api/observatory/v1/capture?request_id=ID&observed_revision=SHA256`.
+
+The status read requires the current node `capture` grant and the identity
+that submitted the original command. The query's revision identifies the
+original request even after the owner selects a different observation.
+The route returns `404 CAPTURE_NOT_FOUND` when that actor has no matching
+admission, and `409 CAPTURE_REQUEST_CONFLICT` if the actor used the ID with
+a different revision.
+
+A matching query returns `200` with a `wanda.capture-status/v1` record.
+It echoes `node_id`, `request_id` and `observed_revision`, and reports one
+of these states.
+
+| State | Meaning |
+| --- | --- |
+| `in_progress` | A live exclusive journal operation holds the node lock while the request is pending. |
+| `outcome_uncertain` | The journal still has a pending request and the exclusive lock is available for reconciliation. |
+| `completed` | The response's `receipt` identifies the verified capture and its exact observation revision. |
+| `camera_busy` | The earlier request ended in a known local busy refusal. |
+| `closed_unverified` | A local review closed the earlier request and kept its review details private. |
+
+Status reads use the journal in read-only mode and share no capture token
+or workspace path. Resolve an uncertain outcome through the same authorized
+request ID or local reconciliation below. Use the verified revision from
+the receipt when selecting which capture the existing archive serves.
+
 ### Local capture reconciliation
 
 On the owning node, inspect the journal with the same WANDA release that

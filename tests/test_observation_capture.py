@@ -1,11 +1,15 @@
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from http.client import HTTPConnection
 import json
 from pathlib import Path
 from threading import Event
+from time import monotonic, sleep
+from urllib.parse import urlencode
 
 import numpy as np
 import pytest
+from werkzeug.serving import make_server
 
 from camera.pi_still import PiStillBusy, save_still_evidence
 from web.observation_access import ObservationAccess
@@ -34,6 +38,10 @@ def protected_app(directory, record, authorize=authorization):
 def trigger(client, request_id="take-one", headers=OPERATOR, revision=REVISION):
     command = {"node_id": NODE, "request_id": request_id, "observed_revision": revision}
     return client.post(CAPTURE_PATH, json=command, headers=headers)
+
+
+def receipt_url(request_id="take-one", revision=REVISION):
+    return CAPTURE_PATH + "?" + urlencode({"request_id": request_id, "observed_revision": revision})
 
 
 class SimulatedCamera:
@@ -152,6 +160,9 @@ def test_concurrent_and_unverified_requests_do_not_issue_another_capture(tmp_pat
     assert response.status_code == 409
     assert response.get_json()["code"] == "CAPTURE_CLOSED_UNVERIFIED"
     assert note not in response.get_data(as_text=True)
+    readback = repaired.get(receipt_url(), headers=OPERATOR)
+    assert readback.get_json()["data"]["state"] == "closed_unverified"
+    assert note not in readback.get_data(as_text=True)
     assert camera.requests == 0
     assert trigger(repaired, request_id="different").status_code == 201
     assert camera.requests == 1
@@ -181,8 +192,99 @@ def test_known_busy_refusal_can_be_replayed_and_does_not_fence_other_commands(tm
     camera.busy = True
     app = protected_app(tmp_path / "private", recorder(camera))
     assert trigger(app.test_client()).get_json()["code"] == "CAPTURE_CAMERA_BUSY"
+    readback = app.test_client().get(receipt_url(), headers=OPERATOR).get_json()["data"]
+    assert readback["state"] == "camera_busy" and "receipt" not in readback
     camera.busy = False
     assert trigger(app.test_client()).get_json()["code"] == "CAPTURE_CAMERA_BUSY"
     assert camera.requests == 1
     assert trigger(app.test_client(), request_id="new-request").status_code == 201
     assert camera.requests == 2
+
+
+def test_capture_status_after_a_real_loopback_client_disconnect(tmp_path):
+    entered, release = Event(), Event()
+    camera = SimulatedCamera()
+    record = recorder(camera)
+
+    def delayed_still(workspace, node):
+        entered.set()
+        assert release.wait(timeout=5)
+        record(workspace, node)
+
+    store = tmp_path / "private"
+    server = make_server("127.0.0.1", 0, protected_app(store, delayed_still), threaded=True)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(server.serve_forever)
+        try:
+            def get_status():
+                connection = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+                try:
+                    connection.request("GET", receipt_url(), headers=OPERATOR)
+                    response = connection.getresponse()
+                    assert response.status == 200
+                    assert response.getheader("Cache-Control") == "private, no-store"
+                    return json.loads(response.read())["data"]
+                finally:
+                    connection.close()
+
+            command = {"node_id": NODE, "request_id": "take-one", "observed_revision": REVISION}
+            caller = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+            try:
+                caller.request("POST", CAPTURE_PATH, body=json.dumps(command), headers={
+                    **OPERATOR, "Content-Type": "application/json",
+                })
+                assert entered.wait(timeout=3)
+            finally:
+                caller.close()
+
+            assert get_status() == {"schema": "wanda.capture-status/v1", **command, "state": "in_progress"}
+            assert camera.requests == 0
+            release.set()
+            deadline = monotonic() + 3
+            status = get_status()
+            while status["state"] == "in_progress" and monotonic() < deadline:
+                sleep(0.01)
+                status = get_status()
+            assert status["state"] == "completed"
+            retained, = store.glob("*/observation/latest.json")
+            assert status["receipt"]["observation_revision"] == sha256(retained.read_bytes()).hexdigest()
+            assert camera.requests == 1
+        finally:
+            release.set()
+            server.shutdown()
+            running.result(timeout=3)
+            server.server_close()
+
+
+def test_capture_status_is_private_and_observes_but_does_not_recover_an_uncertain_request(tmp_path):
+    store = tmp_path / "private"
+    camera = SimulatedCamera()
+
+    def auth(request, node, operation):
+        actor = request.headers.get("X-Test-Actor")
+        scopes = {"operator": "capture", "another-operator": "capture", "reader": "read"}
+        return ObservationAccess(actor, node == NODE and scopes.get(actor) == operation)
+
+    def interrupted(workspace, node):
+        recorder(camera)(workspace, node)
+        raise OSError("Simulated interruption after publishing files")
+
+    client = protected_app(store, interrupted, auth).test_client()
+    assert trigger(client).get_json()["code"] == "CAPTURE_OUTCOME_UNCERTAIN"
+    assert client.get(receipt_url()).status_code == 401
+    assert client.get(receipt_url(), headers={"X-Test-Actor": "reader"}).status_code == 403
+    foreign = client.get(receipt_url(), headers={"X-Test-Actor": "another-operator"})
+    wonky = client.get(receipt_url(revision="0" * 64), headers=OPERATOR)
+    assert foreign.status_code == 404 and foreign.get_json()["code"] == "CAPTURE_NOT_FOUND"
+    assert wonky.status_code == 409 and wonky.get_json()["code"] == "CAPTURE_REQUEST_CONFLICT"
+    assert client.get(receipt_url() + "&request_id=again", headers=OPERATOR).status_code == 400
+    for _ in range(2):
+        status = client.get(receipt_url(), headers=OPERATOR).get_json()["data"]
+        assert status["state"] == "outcome_uncertain" and "receipt" not in status
+
+    journal = CaptureJournal(store)
+    pending, = journal.pending(NODE)
+    recovered = journal.review_local(NODE, pending["token"])
+    reopened = protected_app(store, recorder(camera), auth).test_client()
+    assert reopened.get(receipt_url(), headers=OPERATOR).get_json()["data"]["receipt"] == recovered
+    assert camera.requests == 1

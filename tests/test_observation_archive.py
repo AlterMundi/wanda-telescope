@@ -61,6 +61,7 @@ def test_archive_auth_covers_manifest_media_and_ranges_without_assuming_live_sta
     ranged = get(path, "reader", Range="bytes=0-5")
     assert ranged.status_code == 206 and ranged.data == expected[:6]
     assert get("/preview", "reader").status_code == 404
+    assert get("/capture", "reader").status_code == 404
     assert client.post(OBSERVATORY_PREFIX + "/capture", headers={"X-Test-Identity": "reader"}).status_code == 404
 
     image_path.write_bytes(b"on-disk change")

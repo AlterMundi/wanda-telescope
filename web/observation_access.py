@@ -13,7 +13,7 @@ class ObservationAccess:
     allowed: bool = False
 
 
-def protect_observations(app, node_id, write_operations, authorize):
+def protect_observations(app, node_id, write_operations, authorize, *, read_operations=None):
     """Use a server-side authorizer on every request to a dedicated API app.
 
     The caller resolves identity, expiry, resource scope and write-origin policy
@@ -21,10 +21,15 @@ def protect_observations(app, node_id, write_operations, authorize):
     """
     if not callable(authorize):
         raise TypeError("Observation access requires a server-side authorizer")
+    read_operations = read_operations or {}
 
     @app.before_request
     def check_access():
-        operation = write_operations.get(request.path, "read") if request.method == "POST" else "read"
+        operation = "read"
+        if request.method == "POST":
+            operation = write_operations.get(request.path, operation)
+        elif request.method in ("GET", "HEAD"):
+            operation = read_operations.get(request.path, operation)
         try:
             decision = authorize(request, node_id, operation)
         except Exception:

@@ -48,15 +48,15 @@ class CaptureJournal:
             """)
 
     @contextmanager
-    def _node_guard(self, node):
+    def _node_guard(self, node, *, observe=False):
         # A process owns the lock before inserting an admission and until it
         # returns or exits. A local reviewer uses the same persistent inode.
-        from fcntl import LOCK_EX, LOCK_NB, flock
+        from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, flock
 
         filename = "node-" + sha256(node.encode()).hexdigest() + ".lock"
-        with (self.directory / filename).open("a+b") as handle:
+        with (self.directory / filename).open("rb" if observe else "a+b") as handle:
             try:
-                flock(handle, LOCK_EX | LOCK_NB)
+                flock(handle, (LOCK_SH if observe else LOCK_EX) | LOCK_NB)
             except BlockingIOError:
                 yield False
                 return
@@ -141,6 +141,26 @@ class CaptureJournal:
             logger.exception("An admitted capture has no verified outcome")
         raise CaptureConflict("CAPTURE_OUTCOME_UNCERTAIN", "The admitted capture needs outcome verification")
 
+    def capture_status(self, node, actor, request_id, expected):
+        """Observe one admitted request without replaying it or reconciling an outcome."""
+        database = (self.directory / "requests.sqlite").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(database, uri=True)) as db:
+            prior = self._prior(db, node, actor, request_id, expected)
+            if prior is None:
+                return None
+            _, receipt = prior
+            if receipt is None:
+                with self._node_guard(node, observe=True) as idle:
+                    _, receipt = self._prior(db, node, actor, request_id, expected)
+                pending_state = "outcome_uncertain" if idle else "in_progress"
+        status = {
+            "schema": "wanda.capture-status/v1", "node_id": node, "request_id": request_id,
+            "observed_revision": expected, "state": pending_state if receipt is None else receipt["state"],
+        }
+        if receipt is not None and receipt["state"] == "completed":
+            status["receipt"] = receipt
+        return status
+
     def pending(self, node):
         with closing(sqlite3.connect(self.directory / "requests.sqlite")) as db:
             records = db.execute(
@@ -194,6 +214,26 @@ def pi_still_recorder(camera, source):
 
 
 def register_capture_command(app, node_id, revision, journal, recorder):
+    @app.get(CAPTURE_PATH)
+    def capture_status():
+        request_id = request.args.get("request_id", "")
+        expected = request.args.get("observed_revision", "")
+        if (
+            set(request.args) != {"request_id", "observed_revision"}
+            or any(len(request.args.getlist(key)) != 1 for key in request.args)
+            or not CAPTURE_REQUEST_ID.fullmatch(request_id) or not SHA256_HEX.fullmatch(expected)
+        ):
+            return error_response(code="BAD_CAPTURE_REQUEST", message="Expected a request ID and its observation revision")
+        try:
+            status = journal.capture_status(node_id, g.observation_actor, request_id, expected)
+        except CaptureConflict as error:
+            return error_response(code=error.code, message=str(error), http_status=409)
+        except (sqlite3.Error, OSError):
+            return error_response(code="CAPTURE_JOURNAL_UNAVAILABLE", message="Capture status unavailable", http_status=503)
+        if status is None:
+            return error_response(code="CAPTURE_NOT_FOUND", message="No admitted capture matches this request", http_status=404)
+        return success_response(status, message="Capture status retrieved")
+
     @app.post(CAPTURE_PATH)
     def capture_command():
         payload = request.get_json(silent=True)
