@@ -266,3 +266,22 @@ exposures with slightly different durations to measure the floor of the same
 camera and processing. Repeat trials near the one-pixel target and leave them
 inconclusive if the control variation could change the outcome. Preserve
 linear sensor frames where JPEG processing prevents the required precision.
+
+For the local RAW comparison, capture each frame with **Save RAW Files**
+enabled and export its JPEG observation as usual. Add `"media": "dng"` to
+the trail selection and add `pi_evidence` to `short` and `long`, with the
+path to each local `.wanda-frame-<image filename>.json` beside its DNG.
+Run the same command on a workstation with `rawpy` installed. The reducer
+checks the manifest, JPEG, capture record, measured controls and DNG as one
+selection. Exposure and gain come from the same-frame evidence JSON.
+[Pi capture and export](PI_FIRST_LIGHT.md#keep-a-same-exposure-raw-for-an-optical-trial)
+
+Use coordinates in the unrotated visible Bayer grid with top-left origin.
+The reducer uses the native green sites, subtracts their black levels and
+normalizes their ADC ranges without interpolation, white balance or gamma.
+The reported sizes, Bayer patterns and visible origins describe the sensor
+grid. Lengths and the aperture radius are in sensor pixels. Match the plate
+scale on that grid before comparing measurements with a JPEG-based budget.
+Keep the camera mode and processing fixed for the short-exposure controls.
+A stellar profile with too few usable green samples needs more sampling or
+a different measurement. [RawPy Bayer access](https://letmaik.github.io/rawpy/api/rawpy.RawPy.html)

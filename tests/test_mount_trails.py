@@ -17,26 +17,38 @@ NODE = "wanda-trail-fixture"
 SOURCE = {"kind": "simulated", "fixture_id": "trail-test"}
 
 
-def archive(root, name, image, exposure, source=SOURCE):
+def archive(root, name, image, exposure, source=SOURCE, *, dng=None):
     jpeg = root / f"{name}.jpg"
+    staged = None
+    if dng is not None:
+        staged = root / f"{name}-staged.dng"
+        staged.write_bytes(dng)
     save_still_evidence(
         jpeg, image,
         {"AnalogueGain": 1.0, "ExposureTime": exposure, "FrameWallClock": 1_735_689_600_000_000_000},
-        "2025-01-01T00:02:00Z", {},
+        "2025-01-01T00:02:00Z", {}, raw_dng=staged,
     )
     bundle = root / name
     export_pi_observation(jpeg, bundle, node_id=NODE, source=source)
-    return {"bundle": name, "manifest_sha256": sha256((bundle / "latest.json").read_bytes()).hexdigest()}
+    selection = {"bundle": name, "manifest_sha256": sha256((bundle / "latest.json").read_bytes()).hexdigest()}
+    if dng is not None:
+        selection["pi_evidence"] = f".wanda-frame-{name}.jpg.json"
+    return selection
 
 
-def synthetic_image(centers, widths, trail=0, angle=0, peak=200):
+def synthetic_samples(centers, widths, trail, angle, peak, background):
     y, x = np.mgrid[:96, :96]
-    image = np.full(x.shape, 24.0)
+    image = np.full(x.shape, background, dtype=float)
     for (cx, cy), (sigma_x, sigma_y) in zip(centers, widths):
         steps = (np.arange(65) - 32) / 65 * trail
         for step in steps:
             dx, dy = x - cx - step * math.cos(angle), y - cy - step * math.sin(angle)
             image += peak / len(steps) * np.exp(-0.5 * ((dx / sigma_x)**2 + (dy / sigma_y)**2))
+    return image
+
+
+def synthetic_image(centers, widths, trail=0, angle=0, peak=200):
+    image = synthetic_samples(centers, widths, trail, angle, peak, 24)
     return np.repeat(np.clip(np.rint(image), 0, 255).astype(np.uint8)[..., None], 3, axis=2)
 
 
@@ -119,4 +131,99 @@ def test_refuses_clipped_starlight(tmp_path):
     x, y = trial["stars"][0]["long_xy"]
     trial["long"] = archive(tmp_path, "clipped", synthetic_image([(x, y)], [(1.8, 1.8)], peak=300), 60_000_000)
     with pytest.raises(ValueError, match="near-saturated"):
+        measure_selection(tmp_path, trial)
+
+
+def encode_bayer(pixels, exposure, *, bits=12, order="RGGB"):
+    from pidng.camdefs import Picamera2Camera
+    from pidng.core import PICAM2DNG
+
+    height, width = pixels.shape
+    fmt = {"size": (width, height), "format": f"S{order}{bits}", "stride": 2 * width, "framesize": pixels.nbytes}
+    metadata = {
+        "SensorBlackLevels": (2048,) * 4, "ExposureTime": exposure,
+        "AnalogueGain": 1.0, "DigitalGain": 1.0, "SensorTimestamp": exposure,
+        "ColourGains": (1.0, 1.0), "ColourCorrectionMatrix": (1, 0, 0, 0, 1, 0, 0, 0, 1),
+    }
+    encoder = PICAM2DNG(Picamera2Camera(fmt, metadata))
+    encoder.options(compress=False)
+    return bytes(encoder.convert(pixels.view(np.uint8)))
+
+
+def raw_trial(root, length, *, bits=12, long_order="RGGB"):
+    centers = [(26.3, 25.8), (66.6, 36.3), (43.2, 65.8)]
+    shifted = [(x + 2.4, y - 1.2) for x, y in centers]
+    widths = [(1.55, 1.6), (1.5, 1.45), (1.6, 1.6)]
+    short = synthetic_samples(centers, widths, 0, 0, 3000, 160)
+    long = synthetic_samples(shifted, widths, length, math.radians(40), 3000, 160)
+    jpeg = np.full((48, 48, 3), 24, dtype=np.uint8)
+    return {
+        "node_id": NODE, "provenance": "simulated", "media": "dng", "aperture_radius_px": 7,
+        "short": archive(root, "short", jpeg, 500_000, dng=encode_bayer(np.rint(short).astype(np.uint16), 500_000, bits=bits)),
+        "long": archive(root, "long", jpeg, 60_000_000, dng=encode_bayer(
+            np.rint(long).astype(np.uint16), 60_000_000, bits=bits, order=long_order,
+        )),
+        "stars": [{"id": f"star-{i}", "short_xy": list(a), "long_xy": list(b)} for i, (a, b) in enumerate(zip(centers, shifted))],
+    }
+
+
+@pytest.mark.parametrize("bits,length", [(12, 0), (12, 1), (16, 1)])
+def test_dng_measurement_reads_native_bayer_samples_through_libraw(tmp_path, bits, length):
+    pytest.importorskip("rawpy")
+    pytest.importorskip("pidng")
+    trial = raw_trial(tmp_path, length, bits=bits)
+    selection_path = tmp_path / "trial.json"
+    selection_path.write_bytes(manifest_bytes(trial))
+    process = subprocess.run(
+        [sys.executable, "-m", "dev_tools.measure_mount_trails", str(selection_path)],
+        check=True, capture_output=True, text=True,
+    )
+    report = json.loads(process.stdout)
+    assert report["pixel_grid"] == "visible-bayer-green-sites"
+    assert report["long"]["exposure_us"] == 60_000_000
+    raw = report["long"]["raw"]
+    assert raw["size_px"] == [96, 96]
+    assert raw["bayer_pattern"] == "RGGB"
+    assert raw["sha256"] == sha256((tmp_path / ".wanda-frame-long.jpg.dng").read_bytes()).hexdigest()
+    assert raw["evidence_sha256"] == sha256((tmp_path / trial["long"]["pi_evidence"]).read_bytes()).hexdigest()
+    if length:
+        assert report["median_equivalent_trail_px"] == pytest.approx(1, abs=0.07)
+        np.testing.assert_allclose([star["axis_deg_mod_180"] for star in report["stars"]], 40, atol=2)
+    else:
+        assert report["median_equivalent_trail_px"] < 0.15
+
+
+def test_dng_refuses_changed_evidence_changed_bytes_and_different_bayer_grids(tmp_path):
+    pytest.importorskip("rawpy")
+    pytest.importorskip("pidng")
+    trial = raw_trial(tmp_path, 1, long_order="BGGR")
+    with pytest.raises(ValueError, match="same pixel grid"):
+        measure_selection(tmp_path, trial)
+    with pytest.raises(ValueError, match="does not match the selected observation"):
+        measure_selection(tmp_path, {**trial, "long": {**trial["long"], "pi_evidence": trial["short"]["pi_evidence"]}})
+    raw = tmp_path / ".wanda-frame-long.jpg.dng"
+    contents = raw.read_bytes()
+    raw.write_bytes(contents[:-1] + bytes([contents[-1] ^ 0x01]))
+    with pytest.raises(ValueError, match="DNG bytes do not match"):
+        measure_selection(tmp_path, trial)
+
+
+def test_dng_rejects_saturation_and_mismatched_exposure_readback(tmp_path):
+    pytest.importorskip("rawpy")
+    pytest.importorskip("pidng")
+    trial = raw_trial(tmp_path, 1)
+    x, y = trial["stars"][0]["long_xy"]
+    saturated = np.full((96, 96), 160, dtype=np.uint16)
+    saturated[int(y):int(y) + 2, int(x):int(x) + 2] = 4095
+    trial["long"] = archive(tmp_path, "clipped", np.full((48, 48, 3), 24, dtype=np.uint8), 60_000_000, dng=encode_bayer(saturated, 60_000_000))
+    with pytest.raises(ValueError, match="near-saturated"):
+        measure_selection(tmp_path, trial)
+
+    manifest_path = tmp_path / "clipped/latest.json"
+    observation = json.loads(manifest_path.read_bytes())
+    observation["exposure_us"] -= 100_000
+    manifest = manifest_bytes(observation)
+    manifest_path.write_bytes(manifest)
+    trial["long"]["manifest_sha256"] = sha256(manifest).hexdigest()
+    with pytest.raises(ValueError, match="times or controls do not match"):
         measure_selection(tmp_path, trial)

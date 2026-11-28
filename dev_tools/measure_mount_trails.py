@@ -1,6 +1,7 @@
 """Compare matched star images in pinned short and long WANDA exposures."""
 
 import argparse
+from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
 import math
@@ -11,11 +12,22 @@ from PIL import Image
 
 from dev_tools.export_pi_observation import load_object
 from dev_tools.measure_mount_astrometry import MAX_SELECTION_BYTES, exposure_midpoint, object_list
+from dev_tools.pi_raw_plane import load_pi_raw
 from utils.observation import OBSERVATION_ID, SHA256_HEX, manifest_bytes
 from utils.observation_files import load_archive, read_archive_file
 
 
-def selected_frame(root, item, node_id, kind):
+@dataclass
+class JpegPlane:
+    pixels: np.ndarray
+
+    def patch(self, x0, x1, y0, y1):
+        rgb = self.pixels[y0:y1, x0:x1]
+        values = rgb @ np.array([0.2126, 0.7152, 0.0722])
+        return values, np.any(rgb >= 250, axis=2), np.ones(values.shape, dtype=bool)
+
+
+def selected_frame(root, item, node_id, kind, media):
     if not isinstance(item, dict) or not isinstance(item.get("bundle"), str) or not item["bundle"]:
         raise ValueError("Select a bundle for each exposure")
     digest = item.get("manifest_sha256")
@@ -33,39 +45,44 @@ def selected_frame(root, item, node_id, kind):
         "manifest_sha256": digest,
         "image_sha256": observation["image"]["sha256"],
     }
+    if media == "dng":
+        evidence = item.get("pi_evidence")
+        if not isinstance(evidence, str) or not evidence:
+            raise ValueError("Select the private pi_evidence file for each DNG exposure")
+        plane, result["raw"] = load_pi_raw(root / evidence, observation)
+        return result, plane
     with Image.open(BytesIO(jpeg), formats=["JPEG"]) as decoded:
-        return result, np.asarray(decoded.convert("RGB"))
+        return result, JpegPlane(np.asarray(decoded.convert("RGB")))
 
 
 def pixel_center(value):
     if not isinstance(value, list) or len(value) != 2 or any(
         type(component) not in (int, float) or not math.isfinite(component) for component in value
     ):
-        raise ValueError("Select a finite [x, y] JPEG pixel center in both exposures")
+        raise ValueError("Select a finite [x, y] pixel center in both exposures")
     return tuple(value)
 
 
 def star_shape(image, center, radius):
     x, y = center
     margin = radius + 5
-    height, width, _ = image.shape
+    height, width = image.pixels.shape[:2]
     if not (margin <= x <= width - 1 - margin and margin <= y <= height - 1 - margin):
-        raise ValueError("The aperture and background annulus must fit inside the JPEG")
+        raise ValueError("The aperture and background annulus must fit inside the selected image")
 
     x0, x1 = math.floor(x - margin), math.ceil(x + margin) + 1
     y0, y1 = math.floor(y - margin), math.ceil(y + margin) + 1
     dy, dx = np.mgrid[y0:y1, x0:x1]
     dx, dy = dx - x, dy - y
     distance = np.hypot(dx, dy)
-    aperture = distance <= radius
-    annulus = (distance >= radius + 2) & (distance <= margin)
-    patch = image[y0:y1, x0:x1]
-    if np.any(patch[aperture] >= 250):
+    levels, clipped, sampled = image.patch(x0, x1, y0, y1)
+    aperture = (distance <= radius) & sampled
+    annulus = (distance >= radius + 2) & (distance <= margin) & sampled
+    if np.any(clipped[aperture]):
         raise ValueError("Selected star has near-saturated pixels")
-    luminance = patch @ np.array([0.2126, 0.7152, 0.0722])
-    background = np.median(luminance[annulus])
-    noise = max(1.0, 1.4826 * np.median(np.abs(luminance[annulus] - background)))
-    signal = luminance[aperture] - background
+    background = np.median(levels[annulus])
+    noise = max(1.0, 1.4826 * np.median(np.abs(levels[annulus] - background)))
+    signal = levels[aperture] - background
     flux = signal.sum()
     if np.max(signal) < 10 * noise or flux < 30 * noise * math.sqrt(signal.size):
         raise ValueError("Selected star has insufficient signal above the local background")
@@ -74,7 +91,7 @@ def star_shape(image, center, radius):
         raise ValueError("Selected star extends to the aperture edge or has nearby sources")
 
     # Fit the log of a 2D Gaussian in the bright core. Weight by signal to
-    # approximate equal intensity errors and downweight JPEG quantization.
+    # approximate equal intensity errors and reduce quantization effects.
     core = signal >= max(0.12 * np.max(signal), 5 * noise)
     x_core, y_core = dx[aperture][core], dy[aperture][core]
     weights = signal[core]
@@ -135,6 +152,9 @@ def measure_selection(root, selection):
         raise ValueError("Invalid observation node ID")
     if kind not in ("physical", "simulated"):
         raise ValueError("Select physical or simulated provenance")
+    media = selection.get("media", "jpeg")
+    if media not in ("jpeg", "dng"):
+        raise ValueError("Select jpeg or dng for both exposures")
     radius = selection.get("aperture_radius_px")
     if type(radius) is not int or not 4 <= radius <= 64:
         raise ValueError("Select an integer aperture_radius_px between 4 and 64")
@@ -142,16 +162,19 @@ def measure_selection(root, selection):
     if not stars:
         raise ValueError("Select at least one matched star")
 
-    short, short_image = selected_frame(root, selection.get("short"), node_id, kind)
-    long, long_image = selected_frame(root, selection.get("long"), node_id, kind)
+    short, short_image = selected_frame(root, selection.get("short"), node_id, kind, media)
+    long, long_image = selected_frame(root, selection.get("long"), node_id, kind, media)
     if short["exposure_us"] >= long["exposure_us"]:
         raise ValueError("The short exposure must be shorter than the long exposure")
-    if short_image.shape != long_image.shape:
+    if short_image.pixels.shape != long_image.pixels.shape or (media == "dng" and any(
+        short["raw"][key] != long["raw"][key] for key in ("active_origin_xy", "bayer_pattern")
+    )):
         raise ValueError("Select exposures on the same pixel grid and with the same dimensions")
     results = compare_stars(stars, short_image, long_image, radius)
     lengths = [result["equivalent_trail_px"] for result in results]
     return {
         "schema": "wanda.mount-trails/v1", "node_id": node_id, "provenance": kind,
+        "pixel_grid": "visible-bayer-green-sites" if media == "dng" else "stored-jpeg",
         "short": short, "long": long, "aperture_radius_px": radius, "stars": results,
         "median_equivalent_trail_px": float(np.median(lengths)),
         "range_equivalent_trail_px": [min(lengths), max(lengths)],
