@@ -251,6 +251,7 @@ a fabrication revision or connecting an observation client to motion.
 | Hardware safety | Bench-test both axis limits, local motor power cut, and loss-of-power behavior with a restrained payload. Confirm that a limit interrupts travel in the affected direction, the head stays supported and motion needs a deliberate restart. Keep local supervision and test motion within proven stops, including the cable envelope and both allowed pier sides. |
 | Homing | Run ten home cycles from differing starting poses, including after a power cycle. Measure repeatability independently, initially targeting at most 0.1°. Require an explicit home or independently verified position before any GoTo. |
 | Slew / GoTo | On a narrow camera, use at least five targets distributed across the allowed mount poses and both permitted pier sides. Record commanded coordinates, settle time, solved WCS center and largest angular error. An initial maximum error of 0.25° is subject to the actual field of view and target acquisition margin. |
+| Polar alignment | At a fixed site, plate solve short exposures at several measured RA positions while holding DEC. Fit the axis and report its angular separation from the pole of date, the fit residual and its sensitivity to individual frames. Repeat after adjusting the base. |
 | Sidereal tracking | Verify correct hemisphere/direction and nominal RA rate of about 15.041 arcseconds per second. With tracking on and guiding off, use at least five 60-second exposures across allowed sky positions. Target at most one pixel of additional elongation per exposure compared with a short exposure of the same field under similar conditions. Record the measurement floor before applying the target. Separately measure signed inter-frame drift with a repeated sequence of one field covering at least one full drive cycle. Use the measured scale or `206.265 × pixel_pitch_um / focal_length_mm` arcsec/pixel to translate the budget. |
 | Astrometric readback | Solve narrow-field exposures and retain image ID, UTC, fitted center, rotation and solution residuals. Keep commanded coordinates, controller-reported position and image-derived position separate. Qualify calibrated fisheye readback independently. [Astrometry.net](https://astrometry.net/doc/readme.html) |
 
@@ -476,6 +477,48 @@ through each subsequent WCS and measured relative to that image's center.
 center moved on the sky. The reported peak-to-peak excursion includes any
 underlying drift. Periodic error needs enough samples across the drive cycle
 to estimate the trend and period. [Astropy WCS transformations](https://docs.astropy.org/en/stable/api/astropy.wcs.WCS.html)
+
+### Measure polar alignment from an RA sweep
+
+After the mechanical travel and recovery trials, choose a clear arc on one
+pier side. Keep the base fixed and hold DEC, with tracking and guiding off.
+Independently record the mechanical position at each settled pose. Plate
+solve at least four short frames with the same camera, pixel geometry and
+orientation. Use a field offset from the pole so rotating RA visibly moves
+the solved image center. Spread the poses across the available bench-qualified
+arc, record exposure midpoints, and repeat with the same setup after any
+physical adjustment.
+[PHD2 static polar alignment method](https://openphdguiding.org/man/Tutorials.htm#PHD2_Static_Polar_Alignment_(SPA)_Tool)
+
+Use the same `node_id`, `provenance` and exact bundle/WCS fields described
+above. Add `mechanical_deg` (`ra`, `dec`) to each member of `frames`, and
+select `site` with `latitude_deg`, `longitude_deg` and WGS84 `height_m`. An
+optional `atmosphere` uses measured `pressure_hpa`, `temperature_c`,
+`relative_humidity` (fraction) and representative `wavelength_um`. Without it,
+the report uses geometric horizontal coordinates. Keep the site, sensor-time
+checks, optical setup and raw measurements in the private trial record.
+
+Set `criteria` with `min_sweep_deg`, `max_dec_excursion_deg`,
+`max_phase_residual_deg`, `max_circle_residual_arcsec`,
+`max_axis_spread_arcsec` and `max_polar_error_arcsec` for the planned test.
+Use the actual accuracy of the angle and plate-solve measurements to set the
+tolerances. The reducer uses Astropy's local Earth-orientation data.
+
+```sh
+python -m dev_tools.measure_polar_alignment /path/to/private/polar-trial.json > /path/to/private/polar.json
+```
+
+The reducer transforms each solved center into the site's horizontal frame
+at its own exposure midpoint. It fits a small circle whose normal estimates
+the RA axis, then compares it with the pole of date for the site's hemisphere.
+The report gives the axis and pole altitude and azimuth, their angular
+separation, the residual from the circle, and the largest shift when leaving
+out one frame. It checks agreement between the recorded RA movement and the
+sky rotation. Exit 2 reports a criterion outside tolerance and exit 1 reports
+invalid evidence. Account for refraction, flexure and plate-solve residuals
+when interpreting a physical measurement.
+[Astropy AltAz](https://docs.astropy.org/en/stable/api/astropy.coordinates.AltAz.html)
+· [Astropy CIRS](https://docs.astropy.org/en/stable/api/astropy.coordinates.CIRS.html)
 
 ### Measure elongation within an exposure
 

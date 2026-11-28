@@ -22,7 +22,7 @@ SIMULATED = {"kind": "simulated", "fixture_id": "astrometry-test"}
 EPOCH_NS = 1_735_689_600_000_000_000
 
 
-def frame(root, name, ra, second, *, source=SIMULATED, timed=True, imagew=10):
+def frame(root, name, ra, second, *, source=SIMULATED, timed=True, imagew=10, dec=0):
     jpeg = root / f"{name}.jpg"
     evidence = {"AnalogueGain": 1.5, "ExposureTime": 500_000}
     if timed:
@@ -35,7 +35,7 @@ def frame(root, name, ra, second, *, source=SIMULATED, timed=True, imagew=10):
 
     wcs = WCS(naxis=2)
     wcs.wcs.crpix = [5.5, 4.5]
-    wcs.wcs.crval = [ra, 0]
+    wcs.wcs.crval = [ra, dec]
     wcs.wcs.cd = [[-0.001, 0.0], [0.0, 0.001]]
     wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
     wcs.wcs.radesys = "ICRS"
