@@ -142,6 +142,53 @@ qualifies for 180° coverage. Repeat the field check with the actual cover
 and mounting lip in place to detect clipping, reflections and loss of
 contrast before committing to the enclosure geometry.
 
+### Record a fixed-camera coverage survey
+
+Level the camera with the optical axis pointing up. Mark the surveyed zenith
+in the original JPEG. Use known target altitudes measured from the local
+level, such as a surveyed target track or a calibrated angular fixture. For
+each ray, move the controlled target out through the first loss of visibility
+or use surveyed targets on both sides of that edge. Retain the nearest
+visible and outside altitudes. Ensure that a missing target really lies
+outside the usable view by checking its position and brightness independently.
+For a natural horizon, distinguish the surveyed 0° level from terrain and
+buildings. A strongly tilted view needs its own calibration.
+[All-sky camera calibration example](https://arxiv.org/abs/2501.08358)
+
+Export the selected calibration JPEG to a local observation bundle. Create a
+private survey JSON file with `node_id`, `provenance`, `bundle` and
+`manifest_sha256` as for the other reducers. Supply `optics_setup_id` for the
+specific sensor, lens, focus and recording mode, and set `assembly` to `bare`
+or `enclosed`. Include a `survey_method`, the surveyed `zenith_xy` and the
+`cross_ray_tolerance_px` allowed by the physical marks and alignment.
+
+The `rays` array needs one entry each for 0° (right), 90° (down), 180° (left)
+and 270° (up), measured clockwise from image +X. Add the four diagonal rays
+to sample the remainder of the horizon. Each entry has `bearing_deg`,
+`visible_altitude_deg`, `visible_xy` and `outside_altitude_deg`. Use original
+zero-based JPEG coordinates `[x, y]`. Add `horizon_xy` only when you recorded
+a visible surveyed 0° target on that ray. If the horizon is the lowest visible
+target, use it for both `visible_xy` and `horizon_xy`.
+
+```sh
+python -m dev_tools.measure_fixed_fov /path/to/private/survey.json > /path/to/private/coverage.json
+```
+
+The report gives a visible lower bound and a bracket for each angular span.
+It records horizon sightings, their radii and the smallest measured margin
+to the JPEG edge. An outside target at or above 0° puts that ray's horizon
+beyond the surveyed usable edge. A missing horizon entry with the edge
+below the horizon is unrecorded. Eight visible targets establish visibility
+at those bearings. Inspect the arcs between them for localized clipping and
+check glare separately. Compare bare and enclosed reports for the same
+`optics_setup_id` and orientation.
+
+Copy the report's `field_of_view` object into the source information for the
+night observation only when its sensor, lens, focus, mode and cover match the
+calibration. Keep the coverage report and its selection digest in the private
+bench record. The exported angular values are the surveyed visible lower
+bounds.
+
 The [July 2025 WANDA OWNI concept](https://github.com/AlterMundi/wanda-telescope-HW/blob/0f81dfe306945254a3a008f9a961726fe7b69107/images/wanda-concept.jpg)
 shows a dome, a zenith-facing optical stack over a level chassis and a
 separate metal attachment. Reuse those interfaces as a starting layout.
