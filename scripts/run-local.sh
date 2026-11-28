@@ -9,12 +9,66 @@ backend_python="$project_dir/.venv/bin/python"
 export WANDA_LOCAL=1 WANDA_PORT=5055 MOCK_MOUNT=1 NEXT_TELEMETRY_DISABLED=1
 export NEXT_PUBLIC_API_URL=/api NEXT_PUBLIC_WS_URL=http://127.0.0.1:5055
 
+use_node() {
+    if command -v npm >/dev/null && node -e '
+      const [major, minor, patch] = process.versions.node.split(".").map(Number);
+      const supported = (major === 22 && (minor > 22 || (minor === 22 && patch >= 2)))
+        || (major === 24 && minor >= 15)
+        || (major === 26 && minor >= 13);
+      process.exit(supported ? 0 : 1);' 2>/dev/null; then
+        return
+    fi
+
+    local version=v24.22.3 platform digest distribution runtime_dir node_home
+    case "$(uname -s)/$(uname -m)" in
+        Darwin/arm64) platform=darwin-arm64; digest=ff6e17d4874b76d272212b908cc020d6e815fba5a6c7eaaa06add725840307fd ;;
+        Darwin/x86_64) platform=darwin-x64; digest=977614af0504c81045e7fd85596dbca0e5f951b96681516dadafedcca8c447f7 ;;
+        Linux/aarch64|Linux/arm64) platform=linux-arm64; digest=261af2af250dfd7e9f25cf151d1b2713a0adf8f10a9ad116c4947f68627affe8 ;;
+        Linux/x86_64) platform=linux-x64; digest=061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2 ;;
+        *)
+            echo "Install a supported Node.js 22, 24, or 26 LTS with npm for this platform." >&2
+            return 1
+            ;;
+    esac
+    distribution="node-$version-$platform"
+    runtime_dir="$project_dir/.wanda-tools"
+    node_home="$runtime_dir/$distribution"
+    if [[ ! -x "$node_home/bin/node" || ! -x "$node_home/bin/npm" ]]; then
+        mkdir -p "$runtime_dir"
+        echo "Downloading Node.js $version for this WANDA checkout…"
+        if ! (
+            staging=$(mktemp -d "$runtime_dir/.node.XXXXXXXX") || exit 1
+            trap 'rm -rf -- "$staging"' EXIT
+            cd "$staging" || exit 1
+            archive="$distribution.tar.gz"
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+                --retry 2 --max-time 120 --output "$archive" "https://nodejs.org/dist/$version/$archive" || exit 1
+            printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 -c || exit 1
+            tar -xzf "$archive" || exit 1
+            python3 - "$distribution" "$node_home" <<'PY'
+import os
+import sys
+
+source, destination = sys.argv[1:]
+try:
+    os.rename(source, destination)
+except OSError:
+    # Another launch may have finished installing the same verified release.
+    if not all(os.access(os.path.join(destination, "bin", name), os.X_OK) for name in ("node", "npm")):
+        raise
+PY
+        ); then
+            echo "WANDA could not install its local Node.js runtime. Check the download error above." >&2
+            return 1
+        fi
+    fi
+    export PATH="$node_home/bin:$PATH"
+}
+
 prepare() {
     python3 -c 'import sys; sys.exit(not ((3, 12) <= sys.version_info[:2] <= (3, 14)))' ||
         { echo "WANDA needs Python 3.12, 3.13, or 3.14." >&2; return 1; }
-    node -e 'const [major, minor, patch] = process.versions.node.split(".").map(Number);
-      process.exit((major === 24 && minor >= 15) || (major === 22 && (minor > 22 || (minor === 22 && patch >= 2))) ? 0 : 1);' ||
-        { echo "WANDA needs Node.js 24.15+ or 22.22.2+ from an LTS release." >&2; return 1; }
+    use_node
     python3 -m venv "$project_dir/.venv"
     "$backend_python" -m pip install -r requirements-local.txt
     npm --prefix "$frontend" ci
@@ -50,6 +104,8 @@ esac
 if [[ ! -x "$backend_python" || ! -f "$frontend/.next/BUILD_ID" ]] ||
     ! grep -q '127.0.0.1:5055/api/' "$frontend/.next/routes-manifest.json"; then
     prepare
+else
+    use_node
 fi
 
 frontend_url=http://127.0.0.1:3000

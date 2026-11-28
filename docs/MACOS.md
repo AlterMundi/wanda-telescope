@@ -2,7 +2,7 @@
 
 Use a camera that macOS exposes as a video input, such as a USB UVC webcam or an HDMI-to-UVC capture adapter. A Raspberry Pi CSI ribbon camera still needs a Raspberry Pi. Astronomy cameras that require a vendor SDK need their own adapter unless they provide a macOS video input.
 
-Install [Python 3.13](https://www.python.org/downloads/macos/) and [Node.js 24 LTS](https://nodejs.org/en/download) and check that `python3`, `node`, and `npm` are on your Terminal path. Python 3.12–3.14 and supported Node.js 22 releases are also accepted by the launcher. macOS 14 or newer is the baseline for the checked NumPy wheels.
+Install [Python 3.13](https://www.python.org/downloads/macos/) and check that `python3` is on your Terminal path. Python 3.12–3.14 is supported. macOS 14 or newer is the baseline for the checked NumPy wheels.
 
 Open Terminal on the Mac, move to the folder where you want the project, and clone the review branch:
 
@@ -25,7 +25,9 @@ Connect the camera and launch WANDA:
 ./scripts/run-local.sh 0
 ```
 
-The first run installs dependencies into `.venv` and `wanda-telescope/node_modules` and builds the frontend. WANDA opens [http://127.0.0.1:3000](http://127.0.0.1:3000) once it has a camera and the two processes have started. Press **Ctrl+C** in the same Terminal to stop them. The launcher uses loopback ports 3000 and 5055.
+The first run installs dependencies into `.venv` and `wanda-telescope/node_modules` and builds the frontend. The launcher uses your installed Node.js if it meets the version requirement and includes npm. Otherwise it downloads a checksum-verified Node.js 24 LTS from nodejs.org into `.wanda-tools` in the checkout. This requires no administrator rights and applies only to WANDA.
+
+WANDA opens [http://127.0.0.1:3000](http://127.0.0.1:3000) once it has a camera and the two processes have started. Press **Ctrl+C** in the same Terminal to stop them. The launcher uses loopback ports 3000 and 5055.
 
 1. If macOS asks for camera access, allow it for the Terminal or Python launcher. Run the same command again if the first attempt ended while the permission prompt was open. Check **System Settings → Privacy & Security → Camera** if access was denied.
 2. Move something in front of the external lens and verify that the **Camera Feed** changes. If you see the built-in camera, stop WANDA and try `./scripts/run-local.sh 1`. AVFoundation assigns device indices for the set of connected devices. Use `system_profiler SPCameraDataType` to check whether macOS sees the device. If the device is busy, close the other camera application and restart WANDA.

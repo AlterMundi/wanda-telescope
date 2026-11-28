@@ -66,6 +66,7 @@ htmlcov/
 .coverage
 
 # Node.js / Next.js
+.wanda-tools/
 node_modules/
 .next/
 .vercel/
