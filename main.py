@@ -15,6 +15,7 @@ import os
 import sys
 import signal
 from web.app import WandaApp
+from web.observatory_node import attach_observatory, create_configured_observatory
 from camera import CameraFactory
 
 # Configure logging
@@ -134,8 +135,16 @@ def main():
         sys.exit(1)
 
     origins = config.LOCAL_ORIGINS if config.LOCAL_MODE else ["*"]
-    app = WandaApp(camera=camera, cors_origins=origins)
     try:
+        archive = None
+        observatory_config = os.environ.get("WANDA_OBSERVATORY_CONFIG")
+        if observatory_config is not None:
+            if not config.LOCAL_MODE:
+                raise ValueError("Protected observations require WANDA_LOCAL=1 for a loopback listener")
+            archive = create_configured_observatory(observatory_config, camera)
+        app = WandaApp(camera=camera, cors_origins=origins)
+        if archive is not None:
+            attach_observatory(app.app, archive)
         app.run()
     except Exception as e:
         print(f"Error running application: {e}")

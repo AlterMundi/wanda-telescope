@@ -214,6 +214,7 @@ def test_preview_ceiling_does_not_replace_the_next_still_request(tmp_path, monke
     picamera = sys.modules["picamera2"].Picamera2
     picamera.global_camera_info.return_value = [{"Model": "imx219", "Id": "test-connector"}]
     hardware = picamera.return_value
+    hardware.camera_properties = {"Model": "imx219"}
 
     still = {"main": {"size": (3280, 2464), "format": "RGB888"}, "controls": {"FrameDurationLimits": (100, 80_000_000)}}
     preview = {"main": {"size": (1440, 1080), "format": "RGB888"}, "controls": {"FrameDurationLimits": (100, 83_333)}}
@@ -229,6 +230,7 @@ def test_preview_ceiling_does_not_replace_the_next_still_request(tmp_path, monke
 
     hardware.configure.side_effect = configure
     camera.initialize()
+    assert camera.sensor_model == "imx219"
     picamera.assert_called_once_with()
     picamera.load_tuning_file.assert_not_called()
     camera.configure(camera.create_preview_configuration())

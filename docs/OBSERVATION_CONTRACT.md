@@ -109,12 +109,53 @@ protects status, both manifest forms and all media requests, including
 conditional and range reads. Responses use `Cache-Control: private, no-store`.
 Use the application's existing Home authority for a receiving deployment.
 
+### Bind the archive to a running WANDA node
+
+On the selected node, export the first verified local observation using the
+[Pi bench workflow](PI_FIRST_LIGHT.md#export-one-observation-locally). Keep
+the bundle, node configuration and journal outside the source tree. Put
+the following fields in the node's private JSON configuration.
+
+| Field | Value |
+| --- | --- |
+| `node_id`, `bundle`, `revision` | The observed node ID, local archive directory and SHA-256 of its exact `latest.json`. |
+| `home_origin` | The exact registered HTTPS Home origin for this receiving route, with no path. |
+| `readers`, `capturers` | Arrays of exact human references selected by the node owner from the existing Home authority. The two grants are independent. Set `capturers` to `[]` for archive reads only. |
+| `journal`, `source` | With capture enabled, the private journal directory and the physical source information used for the baseline, as a JSON object. Use the opened Pi sensor's advertised model as `source.sensor`. |
+
+Activate the protected routes on the normal WANDA process with its existing
+Python environment. The listener is loopback-bound and uses the same Pi
+camera as the local control interface. Restart without the optional setting to
+remove the binding. Keep the journal and the unchanged startup bundle for
+replay and rollback.
+
+```sh
+WANDA_LOCAL=1 WANDA_PORT=5055 WANDA_OBSERVATORY_CONFIG=/path/to/private/node.json python main.py
+```
+
+The receiving adapter validates the existing `__Host-home` session against
+`/access/identity` at the configured Home origin, then checks the actor's
+node grant on each request. A capture POST must also carry that exact
+`Origin`. For capture enablement, the baseline must describe the configured
+physical optics, and the current Pi driver must report the selected sensor.
+The configured lens and field of view still come from the operator's bench
+evidence. [Home identity contract](https://github.com/nicoechaniz/daimon-cluster/blob/main/docs/design/home-browser-client.md#trusted-application-identity)
+· [Picamera2 camera properties](https://datasheets.raspberrypi.com/camera/picamera2-manual.pdf)
+
+At the receiving HTTPS service, route only the selected `/api/observatory/v1`
+namespace to the node through its authorized connection. Preserve the Home
+session cookie and the write Origin server-side. The ordinary camera, mount,
+session and video routes on that loopback listener are for local operation.
+Qualify the receiving route with its operator before using a real session
+or distributing the archive to another application.
+
 ### WANDA web
 
 WANDA Telescope Control links to `/observation`. The Next.js runtime
 reads the owning service's protected archive through `WANDA_ARCHIVE_PORT`.
 Set that environment variable to the dedicated archive app's loopback
-port. The page requests `/observation-data` on its own origin so the normal
+port or to `WANDA_PORT` when using the owning node binding above. The page
+requests `/observation-data` on its own origin so the normal
 camera API and its backend address are independent of the archive.
 
 The proxy accepts only archive status, the exact manifest and the JPEG.

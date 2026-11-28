@@ -66,6 +66,14 @@ class PiCamera(AbstractCamera):
         self.exposure_mode = "manual"  # Exposure mode
         
         logger.info("Pi camera instance created")
+
+    @property
+    def sensor_model(self):
+        """Return the model advertised by the opened Picamera2 instance."""
+        if self.camera is None:
+            return None
+        model = self.camera.camera_properties.get("Model")
+        return model.strip() if isinstance(model, str) and model.strip() else None
     
     def save_original_state(self):
         """Save the current camera state as the original state to restore on exit."""

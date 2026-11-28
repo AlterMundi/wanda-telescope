@@ -1,0 +1,200 @@
+from hashlib import sha256
+import json
+from time import time
+from unittest.mock import Mock
+
+from flask import Flask
+import numpy as np
+import pytest
+
+from camera.pi_still import save_still_evidence
+from dev_tools.export_pi_observation import export_pi_observation
+from utils.observation import OBSERVATORY_PREFIX, manifest_bytes
+from web import observation_home
+from web.observation_capture import CAPTURE_PATH, CaptureJournal
+from web.observatory_node import attach_observatory, create_configured_observatory
+
+
+ORIGIN = "https://wanda-home.example"
+READ = "human:telegram:100"
+CAPTURE = "human:telegram:101"
+READER_COOKIE, CAPTURE_COOKIE, OUTSIDER_COOKIE = (character * 43 for character in "abc")
+NODE = "wanda-pi-fixture"
+SOURCE = {"kind": "physical", "sensor": "test-sensor", "lens": "test-lens", "clock_source": "fixture"}
+
+
+class FixturePi:
+    source = "pi"
+    sensor_model = "test-sensor"
+
+    def __init__(self):
+        self.requests = 0
+
+    def capture_file_once(self, filename):
+        self.requests += 1
+        save_frame(filename, self.requests)
+        return True
+
+
+def save_frame(path, value):
+    save_still_evidence(
+        path, np.full((16, 8, 3), value * 15, dtype=np.uint8), {"ExposureTime": 120_000, "AnalogueGain": 1.25},
+        "2025-12-03T00:01:02Z", {"fixture_sequence": value},
+    )
+
+
+@pytest.fixture
+def selected(tmp_path):
+    first = tmp_path / "baseline.jpg"
+    save_frame(first, 0)
+    bundle = tmp_path / "baseline"
+    export_pi_observation(first, bundle, node_id=NODE, source=SOURCE)
+    revision = sha256((bundle / "latest.json").read_bytes()).hexdigest()
+    path = tmp_path / "config.json"
+    settings = {
+        "node_id": NODE, "bundle": str(bundle), "revision": revision, "home_origin": ORIGIN,
+        "readers": [READ], "capturers": [CAPTURE], "journal": str(tmp_path / "journal"), "source": SOURCE,
+    }
+    path.write_bytes(manifest_bytes(settings))
+    return path, settings
+
+
+@pytest.fixture
+def home(monkeypatch):
+    def session(actor, **overrides):
+        return {"contract": "dm.home-session/v1", "origin": ORIGIN, "expires": int(time()) + 600,
+                "actor": {"kind": "human", "ref": actor}, **overrides}
+
+    identities = {
+        READER_COOKIE: session(READ), CAPTURE_COOKIE: session(CAPTURE), OUTSIDER_COOKIE: session("human:telegram:102"),
+    }
+    client = Mock(side_effect=lambda origin, token: identities.get(token) if origin == ORIGIN else None)
+    monkeypatch.setattr(observation_home, "lookup_identity", client)
+    return identities, client
+
+
+def test_bound_node_protects_and_selects_the_exact_saved_frame(selected, home):
+    path, settings = selected
+    identities, identity_lookup = home
+    camera = FixturePi()
+    legacy = Flask(__name__)
+    legacy.add_url_rule("/api/camera/status", "status", lambda: "local camera endpoint")
+    attach_observatory(legacy, create_configured_observatory(path, camera))
+    client = legacy.test_client()
+    latest_path = OBSERVATORY_PREFIX + "/latest.json"
+    assert client.get("/api/camera/status").get_data(as_text=True) == "local camera endpoint"
+    assert client.get(latest_path).status_code == 401
+    identity_lookup.assert_not_called()
+
+    data = {"node_id": NODE, "request_id": "still-once", "observed_revision": settings["revision"]}
+    client.set_cookie("__Host-home", READER_COOKIE)
+    assert sha256(client.get(latest_path).data).hexdigest() == settings["revision"]
+    assert client.post(CAPTURE_PATH, json=data, headers={"Origin": ORIGIN}).status_code == 403
+    client.set_cookie("__Host-home", CAPTURE_COOKIE)
+    assert client.get(latest_path).status_code == 403
+    assert client.post(CAPTURE_PATH, json=data).status_code == 403
+    assert client.post(CAPTURE_PATH, json=data, headers={"Origin": "https://other.example"}).status_code == 403
+    assert client.post(CAPTURE_PATH, json=data, headers={"Origin": ORIGIN, "Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert camera.requests == 0
+
+    response = client.post(CAPTURE_PATH, json=data, headers={"Origin": ORIGIN})
+    assert response.status_code == 201
+    receipt = response.get_json()["data"]
+    replay = client.post(CAPTURE_PATH, json=data, headers={"Origin": ORIGIN})
+    assert replay.status_code == 200 and replay.get_json()["data"] == receipt and camera.requests == 1
+
+    client.set_cookie("__Host-home", READER_COOKIE)
+    assert sha256(client.get(latest_path).data).hexdigest() == settings["revision"]
+    CaptureJournal(settings["journal"]).select_archive(NODE, receipt["observation_revision"], expected=None, provenance="physical")
+    selected = client.get(latest_path)
+    assert sha256(selected.data).hexdigest() == receipt["observation_revision"]
+    media_path = OBSERVATORY_PREFIX + "/" + selected.get_json()["image"]["path"]
+    media = client.get(media_path)
+    assert sha256(media.data).hexdigest() == selected.get_json()["image"]["sha256"]
+    assert media.headers["Cache-Control"] == "private, no-store"
+    del identities[READER_COOKIE]
+    assert client.get(media_path, headers={"If-None-Match": media.headers["ETag"]}).status_code == 401
+    client.set_cookie("__Host-home", OUTSIDER_COOKIE)
+    assert client.get(latest_path).status_code == 403
+
+
+def test_identity_expiry_wrong_origin_and_being_actor_fail_closed(selected, home):
+    path, _ = selected
+    identities, _ = home
+    client = create_configured_observatory(path, FixturePi()).test_client()
+    client.set_cookie("__Host-home", READER_COOKIE)
+    latest = OBSERVATORY_PREFIX + "/latest.json"
+    identities[READER_COOKIE]["actor"]["kind"] = "being"
+    assert client.get(latest).status_code == 403
+    identities[READER_COOKIE]["expires"] = 0
+    assert client.get(latest).status_code == 401
+    identities[READER_COOKIE]["origin"] = "https://wrong-home.example"
+    assert client.get(latest).status_code == 503
+
+
+def test_selection_requires_a_pi_and_matches_baseline_provenance(selected):
+    path, settings = selected
+    with pytest.raises(ValueError, match="initialized Raspberry Pi"):
+        create_configured_observatory(path, object())
+    camera = FixturePi()
+    camera.sensor_model = "different-sensor"
+    with pytest.raises(ValueError, match="opened Pi sensor"):
+        create_configured_observatory(path, camera)
+    settings["source"] = {**SOURCE, "lens": "unselected-lens"}
+    path.write_bytes(manifest_bytes(settings))
+    with pytest.raises(ValueError, match="selected optics and image orientation"):
+        create_configured_observatory(path, FixturePi())
+    settings["source"] = {**SOURCE, "mirrored": "yes"}
+    path.write_bytes(manifest_bytes(settings))
+    with pytest.raises(ValueError, match="selected optics and image orientation"):
+        create_configured_observatory(path, FixturePi())
+
+
+def test_read_only_binding_does_not_create_or_admit_capture(selected, home):
+    path, settings = selected
+    settings["capturers"] = []
+    path.write_bytes(manifest_bytes(settings))
+    client = create_configured_observatory(path, object()).test_client()
+    client.set_cookie("__Host-home", READER_COOKIE)
+    assert client.get(OBSERVATORY_PREFIX + "/latest.json").status_code == 200
+    assert client.post(CAPTURE_PATH, json={}, headers={"Origin": ORIGIN}).status_code == 404
+
+
+def test_normal_launcher_attaches_the_api_to_its_camera(selected, home, monkeypatch):
+    import main as launcher
+
+    path, settings = selected
+    camera = FixturePi()
+    legacy = Flask(__name__)
+    app = Mock(app=legacy)
+    monkeypatch.setattr(launcher, "initialize_camera", lambda: camera)
+    monkeypatch.setattr(launcher, "WandaApp", Mock(return_value=app))
+    monkeypatch.setattr(launcher.signal, "signal", Mock())
+    monkeypatch.setattr(launcher.config, "LOCAL_MODE", True)
+    monkeypatch.setenv("WANDA_OBSERVATORY_CONFIG", str(path))
+    launcher.main()
+
+    app.run.assert_called_once_with()
+    client = legacy.test_client()
+    client.set_cookie("__Host-home", CAPTURE_COOKIE)
+    data = {"node_id": NODE, "request_id": "from-launcher", "observed_revision": settings["revision"]}
+    assert client.post(CAPTURE_PATH, json=data, headers={"Origin": ORIGIN}).status_code == 201
+    assert camera.requests == 1
+
+
+def test_home_lookup_uses_fixed_https_identity_path_and_rejects_redirects(monkeypatch):
+    transport = Mock()
+    result = {"contract": "dm.home-session/v1"}
+    response = transport.return_value.getresponse.return_value
+    response.status = 200
+    response.read.return_value = json.dumps(result).encode()
+    monkeypatch.setattr(observation_home.http.client, "HTTPSConnection", transport)
+    assert observation_home.lookup_identity(ORIGIN, READER_COOKIE) == result
+    transport.assert_called_once_with("wanda-home.example", None, timeout=3)
+    transport.return_value.request.assert_called_once_with(
+        "GET", "/access/identity", headers={"Accept": "application/json", "Cookie": f"__Host-home={READER_COOKIE}"},
+    )
+    response.status = 302
+    with pytest.raises(OSError, match="Home identity unavailable"):
+        observation_home.lookup_identity(ORIGIN, READER_COOKIE)
+    assert transport.return_value.close.call_count == 2
