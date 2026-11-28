@@ -5,6 +5,9 @@ import logging
 import math
 import time
 import os
+from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import RLock
 import cv2
 import libcamera
@@ -13,7 +16,9 @@ from picamera2 import Picamera2
 from picamera2.encoders import H264Encoder
 from picamera2.outputs import FileOutput
 from ..base import AbstractCamera
-from ..pi_still import PiStillBusy, positive_gain, positive_integer, read_completed_frame, save_still_evidence
+from ..pi_still import (
+    STILL_PRIVATE_PREFIX, PiStillBusy, positive_gain, positive_integer, read_completed_frame, save_still_evidence,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -191,8 +196,8 @@ class PiCamera(AbstractCamera):
             # RGB888 outputs BGR bytes - see create_preview_configuration for explanation
             main = {"size": (4056, 3040), "format": "RGB888"}
         config = {"main": main}
-        if raw and self.save_raw:
-            config["raw"] = {"size": (4056, 3040)}
+        if raw is not None:
+            config["raw"] = raw
         return self.camera.create_still_configuration(**config)
     
     def create_video_configuration(self, main=None):
@@ -345,6 +350,7 @@ class PiCamera(AbstractCamera):
             raise Exception("Camera not initialized")
 
         was_started = self.started
+        save_raw = self.save_raw
         last_exception = None
 
         for attempt in range(attempts):
@@ -353,7 +359,8 @@ class PiCamera(AbstractCamera):
                     self.camera.stop()
                     self.started = False
 
-                still_config = self.create_still_configuration()
+                # Let Picamera2 negotiate the raw format and sensor size.
+                still_config = self.create_still_configuration(raw={} if save_raw else None)
                 self.configure(still_config)
                 self.camera.start()
                 self.started = True
@@ -368,23 +375,27 @@ class PiCamera(AbstractCamera):
                     "exposure_us": positive_integer(self.exposure_us) if self.exposure_mode == "manual" else None,
                     "analogue_gain": positive_gain(self.gain) if self.exposure_mode == "manual" else None,
                 }
-                frame, metadata, received_at = read_completed_frame(self.camera)
+                staging = (
+                    TemporaryDirectory(prefix=STILL_PRIVATE_PREFIX, dir=Path(filename).parent)
+                    if save_raw else nullcontext()
+                )
+                with staging as directory:
+                    raw_dng = Path(directory) / "frame.dng" if save_raw else None
+                    frame, metadata, received_at = read_completed_frame(self.camera, raw_dng)
 
-                # Stop still capture configuration
-                if self.started:
                     self.camera.stop()
                     self.started = False
 
-                # Restart preview if it was previously running
-                if was_started:
-                    preview_config = self.create_preview_configuration()
-                    self.configure(preview_config)
-                    self.camera.start()
-                    self.started = True
-                    self.update_camera_settings()
+                    if was_started:
+                        preview_config = self.create_preview_configuration()
+                        self.configure(preview_config)
+                        self.camera.start()
+                        self.started = True
+                        self.update_camera_settings()
 
-                # Still RGB888 provides the BGR byte order expected by OpenCV.
-                save_still_evidence(filename, frame, metadata, received_at, requested)
+                    # Still RGB888 provides the BGR byte order expected by OpenCV.
+                    save_still_evidence(filename, frame, metadata, received_at, requested, raw_dng=raw_dng)
+
                 self.capture_status = "Ready"
                 logger.info(f"Successfully captured to {filename}")
                 return True

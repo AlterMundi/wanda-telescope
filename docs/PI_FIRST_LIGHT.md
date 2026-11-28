@@ -95,6 +95,21 @@ does not establish measured settings.
 [Picamera2 request documentation](https://github.com/raspberrypi/picamera2/blob/main/picamera2/request.py)
 · [libcamera controls](https://docs.libcamera.org/master/internal-api/namespacelibcamera_1_1controls.html)
 
+### Keep a same-exposure RAW for an optical trial
+
+Enable **Save RAW Files** under the Pi camera's advanced options before
+starting the trial. For each still, Picamera2 writes a DNG from the same
+completed request as the JPEG and measured controls. WANDA stores it as
+`.wanda-frame-<image filename>.dng` beside the JPEG and writes the evidence
+JSON last. The JSON's `raw` object identifies the DNG and records its SHA-256
+and byte count. Compare both with the local file before reducing the sensor
+data. Record the DNG mode and dimensions independently of the JPEG's crop and
+pixel grid. [Raspberry Pi same-request example](https://github.com/raspberrypi/picamera2-examples/blob/main/examples/capture_dng_and_jpeg.py)
+
+The RAW file and evidence stay in local storage. The gallery and observation
+export continue to serve the selected JPEG. Choose RAW capture only for runs
+where linear sensor values are useful and allow disk space for each DNG.
+
 ## Export one observation locally
 
 Create a local source information JSON object with `kind: "physical"` and

@@ -1,14 +1,17 @@
 from datetime import datetime, timezone
 from hashlib import sha256
 import importlib.util
+from io import BytesIO
 import json
 from pathlib import Path
+from stat import S_IMODE
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, call
 
 import cv2
 import numpy as np
+from PIL import Image, TiffImagePlugin
 import pytest
 
 from camera.pi_still import PiStillBusy, STILL_PRIVATE_PREFIX, save_still_evidence
@@ -32,6 +35,14 @@ def stub_pi_camera(monkeypatch):
     spec.loader.exec_module(backend)
     monkeypatch.setattr(backend, "time", SimpleNamespace(sleep=lambda _: None))
     return backend.PiCamera
+
+
+def simulated_dng():
+    buffer = BytesIO()
+    tags = TiffImagePlugin.ImageFileDirectory_v2()
+    tags[50706] = bytes([1, 4, 0, 0])
+    Image.fromarray(np.full((12, 16), 820, dtype=np.uint16)).save(buffer, format="TIFF", tiffinfo=tags)
+    return buffer.getvalue()
 
 
 def test_pi_session_records_request_controls_and_keeps_jpeg_identity(tmp_path, monkeypatch):
@@ -86,7 +97,8 @@ def test_pi_session_records_request_controls_and_keeps_jpeg_identity(tmp_path, m
     assert all(unknown[key] is None for key in ("exposure_us", "analogue_gain", "frame_wall_clock_ns"))
 
 
-def test_interrupted_replacement_leaves_no_stale_sidecar(tmp_path, monkeypatch):
+@pytest.mark.parametrize("include_raw", [False, True])
+def test_interrupted_replacement_leaves_no_stale_sidecar(tmp_path, monkeypatch, include_raw):
     import os
 
     jpeg = tmp_path / "capture.jpg"
@@ -94,6 +106,9 @@ def test_interrupted_replacement_leaves_no_stale_sidecar(tmp_path, monkeypatch):
     frame = np.zeros((8, 8, 3), dtype=np.uint8)
     save_still_evidence(jpeg, frame, {"ExposureTime": 90_000}, "2025-10-01T00:00:00+00:00", {})
     assert expected.exists()
+    raw_dng = tmp_path / "staged.dng" if include_raw else None
+    if raw_dng is not None:
+        raw_dng.write_bytes(simulated_dng())
     replace = os.replace
 
     def fail_record(source, destination):
@@ -103,10 +118,74 @@ def test_interrupted_replacement_leaves_no_stale_sidecar(tmp_path, monkeypatch):
 
     monkeypatch.setattr(os, "replace", fail_record)
     with pytest.raises(OSError, match="evidence commit interrupted"):
-        save_still_evidence(jpeg, frame, {"ExposureTime": 60_000}, "2025-10-01T00:00:01+00:00", {})
+        save_still_evidence(jpeg, frame, {"ExposureTime": 60_000}, "2025-10-01T00:00:01+00:00", {}, raw_dng=raw_dng)
     assert jpeg.exists()
     assert not expected.exists()
     assert list(tmp_path.iterdir()) == [jpeg]
+
+
+def test_opted_in_raw_binds_the_dng_and_jpeg_from_one_request(tmp_path, monkeypatch):
+    camera = stub_pi_camera(monkeypatch)(capture_dir=str(tmp_path))
+    camera.camera = Mock()
+    camera.update_camera_settings = Mock()
+    camera.save_raw = True
+    request = camera.camera.capture_request.return_value
+    request.make_array.return_value = np.full((8, 10, 3), 17, dtype=np.uint8)
+    request.get_metadata.return_value = {"ExposureTime": 80_000, "AnalogueGain": 1.25}
+    raw_contents = simulated_dng()
+
+    def save_dng(filename):
+        request.release.assert_not_called()
+        Path(filename).write_bytes(raw_contents)
+
+    request.save_dng.side_effect = save_dng
+    jpeg = tmp_path / "capture.jpg"
+    assert camera.capture_file_once(str(jpeg)) is True
+    camera.camera.create_still_configuration.assert_called_once_with(main={"size": (4056, 3040), "format": "RGB888"}, raw={})
+    camera.camera.capture_request.assert_called_once_with(flush=True)
+    assert request.method_calls == [call.make_array("main"), call.get_metadata(), call.save_dng(request.save_dng.call_args.args[0]), call.release()]
+
+    record_path = tmp_path / ".wanda-frame-capture.jpg.json"
+    dng_path = tmp_path / ".wanda-frame-capture.jpg.dng"
+    record = json.loads(record_path.read_bytes())
+    assert record["exposure_us"] == 80_000 and record["analogue_gain"] == 1.25
+    assert record["image"]["sha256"] == sha256(jpeg.read_bytes()).hexdigest()
+    assert dng_path.read_bytes() == raw_contents
+    assert S_IMODE(dng_path.stat().st_mode) == 0o600
+    assert record["raw"] == {
+        "format": "dng", "name": dng_path.name,
+        "byte_count": len(raw_contents), "sha256": sha256(raw_contents).hexdigest(),
+    }
+
+    camera.save_raw = False
+    request.save_dng.reset_mock()
+    assert camera.capture_file_once(str(jpeg)) is True
+    request.save_dng.assert_not_called()
+    assert "raw" not in json.loads(record_path.read_bytes())
+    assert set(tmp_path.iterdir()) == {jpeg, record_path}
+
+
+def test_raw_encoder_failure_releases_the_request_and_cleans_staging(tmp_path, monkeypatch):
+    camera = stub_pi_camera(monkeypatch)(capture_dir=str(tmp_path))
+    camera.camera = Mock()
+    camera.update_camera_settings = Mock()
+    camera.save_raw = True
+    camera.started = True
+    request = camera.camera.capture_request.return_value
+    request.make_array.return_value = np.zeros((8, 10, 3), dtype=np.uint8)
+    request.get_metadata.return_value = {}
+
+    def fail_dng(filename):
+        Path(filename).write_bytes(b"partial data")
+        raise OSError("DNG write failed")
+
+    request.save_dng.side_effect = fail_dng
+    with pytest.raises(OSError, match="DNG write failed"):
+        camera.capture_file_once(str(tmp_path / "failed.jpg"))
+    request.release.assert_called_once()
+    camera.camera.capture_request.assert_called_once_with(flush=True)
+    assert camera.started
+    assert not list(tmp_path.iterdir())
 
 
 def test_remote_pi_still_does_not_retry_a_failed_sensor_request(tmp_path, monkeypatch):

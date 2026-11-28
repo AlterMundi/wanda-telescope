@@ -444,6 +444,7 @@ class TestCaptureListing:
         mock_camera.capture_dir = str(tmp_path)
         (tmp_path / "image.jpg").write_bytes(b"legacy gallery image")
         (tmp_path / ".wanda-frame-image.jpg.json").write_text("{}")
+        (tmp_path / ".wanda-frame-image.jpg.dng").write_bytes(b"private raw sensor data")
         (tmp_path / ".wanda-frame-staging").mkdir()
         (tmp_path / ".wanda-frame-staging" / "incomplete.jpg").write_bytes(b"staged")
         assert client.get("/api/captures").get_json()["data"]["files"] == ["image.jpg"]
@@ -451,6 +452,7 @@ class TestCaptureListing:
         assert client.get("/api/captures?folder=.wanda-frame-staging").get_json()["data"]["files"] == []
         assert client.get("/api/captures/image.jpg").status_code == 200
         assert client.get("/api/captures/.wanda-frame-image.jpg.json").status_code == 404
+        assert client.get("/api/captures/.wanda-frame-image.jpg.dng").status_code == 404
         assert client.get("/api/captures/.wanda-frame-staging/incomplete.jpg").status_code == 404
 
     """Captured images listing endpoint tests."""

@@ -309,16 +309,14 @@ class TestPiCamera:
 
     @patch('camera.implementations.pi_camera.Picamera2')
     def test_create_still_configuration_with_raw(self, mock_picamera2_class):
-        """Test create_still_configuration with raw parameter and save_raw enabled."""
+        """Pass an explicit raw configuration through to Picamera2."""
         mock_camera_instance = mock_picamera2_class.return_value
         mock_config = {'main': {'size': (4056, 3040), 'format': 'RGB888'}, 'raw': {'size': (4056, 3040)}}
         mock_camera_instance.create_still_configuration.return_value = mock_config
 
         camera = PiCamera()
         camera.camera = mock_camera_instance
-        camera.save_raw = True
-
-        result = camera.create_still_configuration(raw={'format': 'RAW'})
+        result = camera.create_still_configuration(raw={'size': (4056, 3040)})
 
         # Now includes explicit RGB888 format for OpenCV compatibility
         expected_config = {'main': {'size': (4056, 3040), 'format': 'RGB888'}, 'raw': {'size': (4056, 3040)}}
@@ -326,20 +324,18 @@ class TestPiCamera:
         assert result == mock_config
 
     @patch('camera.implementations.pi_camera.Picamera2')
-    def test_create_still_configuration_without_raw_when_save_raw_false(self, mock_picamera2_class):
-        """Test create_still_configuration ignores raw parameter when save_raw is False."""
+    def test_create_still_configuration_with_negotiated_raw(self, mock_picamera2_class):
+        """An empty raw configuration lets Picamera2 choose the raw stream."""
         mock_camera_instance = mock_picamera2_class.return_value
         mock_config = {'main': {'size': (4056, 3040), 'format': 'RGB888'}}
         mock_camera_instance.create_still_configuration.return_value = mock_config
 
         camera = PiCamera()
         camera.camera = mock_camera_instance
-        camera.save_raw = False  # Explicitly set to False
-
-        result = camera.create_still_configuration(raw={'format': 'RAW'})
+        result = camera.create_still_configuration(raw={})
 
         # Now includes explicit RGB888 format for OpenCV compatibility
-        expected_config = {'main': {'size': (4056, 3040), 'format': 'RGB888'}}
+        expected_config = {'main': {'size': (4056, 3040), 'format': 'RGB888'}, 'raw': {}}
         mock_camera_instance.create_still_configuration.assert_called_once_with(**expected_config)
         assert result == mock_config
 

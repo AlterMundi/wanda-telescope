@@ -1,7 +1,7 @@
 """Same-request Pi still readback and local evidence storage."""
 
 from datetime import datetime, timezone
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 import math
 import os
@@ -18,11 +18,15 @@ class PiStillBusy(Exception):
     """The local camera refused a still before starting a capture request."""
 
 
-def read_completed_frame(camera):
+def read_completed_frame(camera, raw_output=None):
     request = camera.capture_request(flush=True)
     try:
         received = datetime.now(timezone.utc).isoformat(timespec="microseconds")
-        return request.make_array("main"), request.get_metadata(), received
+        frame = request.make_array("main")
+        metadata = request.get_metadata()
+        if raw_output is not None:
+            request.save_dng(str(raw_output))
+        return frame, metadata, received
     finally:
         request.release()
 
@@ -35,8 +39,8 @@ def positive_gain(value):
     return value if type(value) in (int, float) and 0 < value < math.inf else None
 
 
-def save_still_evidence(filename, frame, metadata, received_at, requested):
-    """Publish the evidence record last and bind it to the stored image bytes."""
+def save_still_evidence(filename, frame, metadata, received_at, requested, *, raw_dng=None):
+    """Publish the evidence record last, bound to the JPEG and optional staged DNG."""
     destination = Path(filename)
     encoded, buffer = cv2.imencode(destination.suffix, frame)
     if not encoded:
@@ -59,6 +63,20 @@ def save_still_evidence(filename, frame, metadata, received_at, requested):
         },
     }
     evidence_path = destination.with_name(f"{STILL_PRIVATE_PREFIX}{destination.name}.json")
+    raw_path = evidence_path.with_suffix(".dng")
+    if raw_dng is not None:
+        with raw_dng.open("rb") as staged_raw:
+            raw_size = os.fstat(staged_raw.fileno()).st_size
+            if staged_raw.read(4) not in (b"II*\x00", b"MM\x00*") or raw_size <= 8:
+                raise OSError("Picamera2 did not save a DNG with a valid TIFF header")
+            staged_raw.seek(0)
+            record["raw"] = {
+                "name": raw_path.name, "format": "dng",
+                "sha256": file_digest(staged_raw, "sha256").hexdigest(),
+                "byte_count": raw_size,
+            }
+        raw_dng.chmod(0o600)
+
     with TemporaryDirectory(prefix=STILL_PRIVATE_PREFIX, dir=destination.parent) as directory:
         staged_image = Path(directory) / destination.name
         staged_image.write_bytes(image)
@@ -66,5 +84,14 @@ def save_still_evidence(filename, frame, metadata, received_at, requested):
         staged_record.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n")
         staged_record.chmod(0o600)
         evidence_path.unlink(missing_ok=True)
-        os.replace(staged_image, destination)
-        os.replace(staged_record, evidence_path)
+        if raw_dng is None:
+            raw_path.unlink(missing_ok=True)
+        else:
+            os.replace(raw_dng, raw_path)
+        try:
+            os.replace(staged_image, destination)
+            os.replace(staged_record, evidence_path)
+        except OSError:
+            if raw_dng is not None:
+                raw_path.unlink(missing_ok=True)
+            raise
