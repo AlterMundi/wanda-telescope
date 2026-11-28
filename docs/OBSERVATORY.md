@@ -475,8 +475,29 @@ in UTC. `reference_sky_offset_xy_px` is the first frame's center projected
 through each subsequent WCS and measured relative to that image's center.
 `boresight_offset_east_north_arcsec` describes where the telescope's solved
 center moved on the sky. The reported peak-to-peak excursion includes any
-underlying drift. Periodic error needs enough samples across the drive cycle
-to estimate the trend and period. [Astropy WCS transformations](https://docs.astropy.org/en/stable/api/astropy.wcs.WCS.html)
+underlying drift. [Astropy WCS transformations](https://docs.astropy.org/en/stable/api/astropy.wcs.WCS.html)
+
+#### Separate tracking drift from the fundamental drive error
+
+For an unguided run with a known worm or transmission period, add
+`drive_period` to that `tracking` entry. Set `period_s` and `period_source`
+using an independent reference such as time between passages of a drive
+index. Record whether firmware periodic-error correction was enabled.
+Capture a continuous sequence of the same field for at least two full periods,
+with the same optics and camera mode. Keep both the exposure length and any
+gap between midpoints at or below one quarter of the selected period. Allow
+enough samples to estimate the model before the final cycle and test it there.
+[PHD2 periodic error](https://openphdguiding.org/man-dev/Supplemental_Info.htm)
+
+The reducer jointly fits the east and north linear drift and one sinusoid
+at the supplied period. It averages the sinusoid over each measured exposure
+window. `drive_model.fit` reports signed drift in arcsec/min, the peak-to-peak
+fundamental in arcsec, and residual RMS for both the full fit and the final
+period held out of training. The fundamental describes only the component at
+the selected frequency. Compare the residuals, raw excursions and measured
+image trails before drawing conclusions about higher-frequency errors or
+attributing the motion to the drive. Insufficient coverage leaves the fit null
+and preserves the raw results.
 
 ### Measure polar alignment from an RA sweep
 

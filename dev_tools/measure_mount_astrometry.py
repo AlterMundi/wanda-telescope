@@ -119,17 +119,90 @@ def exposure_midpoint(observation):
     return midpoint
 
 
-def measure_tracking(run_id, frames):
+def frame_optics(frame):
+    record = frame.observation
+    provenance = record["provenance"]
+    orientation = record.get("orientation")
+    if orientation is None:
+        orientation = {}
+    if not isinstance(orientation, dict):
+        raise ValueError("Invalid image orientation evidence")
+    return (
+        frame.result["image_size_px"], record.get("pi_imaging"),
+        *(orientation.get(key) for key in ("pixel_origin", "pixel_x", "pixel_y", "mirrored")),
+        *(provenance.get(key) for key in ("sensor", "lens", "optics_setup_id")),
+    )
+
+
+def measure_drive_error(samples, selection):
+    """Fit drift and one harmonic at an independently specified drive period."""
+    import numpy as np
+
+    if not isinstance(selection, dict):
+        raise ValueError("Select a drive period and its independent source")
+    period = selection.get("period_s")
+    source = selection.get("period_source")
+    if (type(period) not in (int, float) or not math.isfinite(period) or period < 0.000001
+            or not isinstance(source, str) or not source.strip()):
+        raise ValueError("Select a finite drive period in seconds and describe its independent source")
+
+    t = np.asarray([sample["elapsed_s"] for sample in samples])
+    exposures = np.asarray([sample["exposure_us"] / 1_000_000 for sample in samples])
+    offsets = np.asarray([sample["boresight_offset_east_north_arcsec"] for sample in samples])
+    duration = float(t[-1])
+    max_gap = float(np.max(np.diff(t)))
+    longest = float(np.max(exposures))
+    holdout = t >= duration - period
+    findings = [message for failed, message in (
+        (duration / period < 2, "The time span covers fewer than two selected periods"),
+        (max_gap > period / 4, "A gap between observations exceeds one quarter of the selected period"),
+        (longest > period / 4, "An exposure exceeds one quarter of the selected period"),
+        (int((~holdout).sum()) < 5 or int(holdout.sum()) < 4, "Too few samples to fit before and test the final period"),
+    ) if failed]
+    report = {
+        "period_s": period, "period_source": source.strip(), "elapsed_periods": duration / period,
+        "max_midpoint_gap_s": max_gap, "longest_exposure_s": longest, "findings": findings, "fit": None,
+    }
+    if findings:
+        return report
+
+    phase = 2 * np.pi * (np.remainder(t, period) / period)
+    # Each solved center measures a finite exposure. Average the sinusoid
+    # over that exposure instead of treating it as an instantaneous sample.
+    average = np.sinc(exposures / period)
+    basis = np.column_stack((np.ones(len(t)), (t - t.mean()) / duration, average * np.sin(phase), average * np.cos(phase)))
+    coeff, _, rank, _ = np.linalg.lstsq(basis, offsets, rcond=None)
+    trained, _, training_rank, _ = np.linalg.lstsq(basis[~holdout], offsets[~holdout], rcond=None)
+    if rank != 4 or training_rank != 4:
+        findings.append("The sampled phases do not constrain drift and the first harmonic")
+        return report
+
+    residual = offsets - basis @ coeff
+    validation = offsets[holdout] - basis[holdout] @ trained
+    report["fit"] = {
+        "drift_east_north_arcsec_per_min": (coeff[1] * (60 / duration)).tolist(),
+        "fundamental_peak_to_peak_east_north_arcsec": (2 * np.hypot(coeff[2], coeff[3])).tolist(),
+        "residual_rms_east_north_arcsec": np.sqrt(np.mean(residual**2, axis=0)).tolist(),
+        "held_out_final_period_rms_east_north_arcsec": np.sqrt(np.mean(validation**2, axis=0)).tolist(),
+        "held_out_samples": int(holdout.sum()),
+    }
+    return report
+
+
+def measure_tracking(run_id, frames, *, drive_period=None):
     if not isinstance(run_id, str) or not OBSERVATION_ID.fullmatch(run_id):
         raise ValueError("Invalid tracking run ID")
     if len(frames) < 2 or len({frame.result["capture_id"] for frame in frames}) != len(frames):
         raise ValueError("Tracking requires at least two distinct captures")
 
     reference = frames[0]
+    optics = frame_optics(reference)
     start = exposure_midpoint(reference.observation)
     previous = None
     samples = []
     for frame in frames:
+        if frame_optics(frame) != optics:
+            raise ValueError("Tracking requires an unchanged optical setup, image mode and orientation")
         midpoint = exposure_midpoint(frame.observation)
         if previous is not None and midpoint <= previous:
             raise ValueError("Tracking capture midpoints must be strictly increasing")
@@ -151,13 +224,16 @@ def measure_tracking(run_id, frames):
         })
 
     east, north = zip(*(sample["boresight_offset_east_north_arcsec"] for sample in samples))
-    return {
+    result = {
         "id": run_id,
         "elapsed_s": samples[-1]["elapsed_s"],
         "max_reference_displacement_px": max(sample["reference_sky_displacement_px"] for sample in samples),
         "peak_to_peak_east_north_arcsec": [max(east) - min(east), max(north) - min(north)],
         "samples": samples,
     }
+    if drive_period is not None:
+        result["drive_model"] = measure_drive_error(samples, drive_period)
+    return result
 
 
 def measure_selection(root, selection):
@@ -173,7 +249,7 @@ def measure_selection(root, selection):
     tracking = [
         measure_tracking(run.get("id"), [
             solve_frame(root, item, node_id, kind) for item in object_list(run.get("frames"), "Tracking frames")
-        ])
+        ], drive_period=run.get("drive_period"))
         for run in object_list(selection.get("tracking", []), "Tracking runs")
     ]
     if not pointing and not tracking:

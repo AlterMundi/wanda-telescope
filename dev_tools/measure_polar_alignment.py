@@ -8,7 +8,7 @@ from pathlib import Path
 from PIL import Image
 
 from dev_tools.export_pi_observation import load_object
-from dev_tools.measure_mount_astrometry import MAX_SELECTION_BYTES, exposure_midpoint, object_list, solve_frame
+from dev_tools.measure_mount_astrometry import MAX_SELECTION_BYTES, exposure_midpoint, frame_optics, object_list, solve_frame
 from mount.equatorial_bench import finite_number
 from utils.observation import OBSERVATION_ID, manifest_bytes
 from utils.observation_files import read_archive_file
@@ -61,15 +61,6 @@ def angle_arcsec(a, b):
 def altaz_degrees(vector):
     north, east, up = map(float, vector)
     return math.degrees(math.atan2(up, math.hypot(north, east))), math.degrees(math.atan2(east, north)) % 360
-
-
-def frame_optics(frame):
-    record = frame.observation
-    provenance = record["provenance"]
-    return (
-        frame.result["image_size_px"], record.get("pi_imaging"), record.get("orientation"),
-        *(provenance.get(key) for key in ("sensor", "lens", "optics_setup_id")),
-    )
 
 
 def measure_alignment(root, selection):
