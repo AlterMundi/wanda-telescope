@@ -12,7 +12,7 @@ from utils.observation import OBSERVATION_ID, OBSERVATION_REVISION_HEADER as REV
 from utils.observation_files import load_archive
 from web.api_responses import error_response, success_response
 from web.observation_access import protect_observations
-from web.observation_capture import CAPTURE_PATH, CaptureJournal, register_capture_command
+from web.observation_capture import CAPTURE_AVAILABILITY_PATH, CAPTURE_PATH, CaptureJournal, register_capture_command
 
 
 logger = logging.getLogger(__name__)
@@ -63,7 +63,8 @@ def create_archive_app(bundle, *, node_id, revision, authorize, journal=None, re
 
     app = Flask(__name__, static_folder=None)
     capture_scope = {CAPTURE_PATH: "capture"} if journal is not None else {}
-    protect_observations(app, node_id, capture_scope, authorize, read_operations=capture_scope)
+    read_scopes = {**capture_scope, CAPTURE_AVAILABILITY_PATH: "capture"} if journal is not None else {}
+    protect_observations(app, node_id, capture_scope, authorize, read_operations=read_scopes)
     if journal is not None:
         register_capture_command(app, node_id, revision, journal, recorder)
 

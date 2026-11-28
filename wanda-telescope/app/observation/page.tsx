@@ -4,6 +4,7 @@ import Link from "next/link"
 import { useEffect, useState } from "react"
 
 import { Button } from "@/components/ui/button"
+import { ObservationCapture } from "@/components/observation-capture"
 import { loadArchivedObservation } from "@/lib/archived-observation"
 
 type Archive = Awaited<ReturnType<typeof loadArchivedObservation>>
@@ -81,27 +82,30 @@ function ObservationDetails({ archive, imageUrl }: { archive: Archive; imageUrl:
           </a>
         </figcaption>
       </figure>
-      <section aria-label="Observation metadata" className="rounded-xl border border-border bg-card p-5">
-        <dl className="grid gap-4 sm:grid-cols-2 lg:grid-cols-1">
-          {measurements.map(([label, value]) => (
-            <div key={label}>
-              <dt className="text-sm text-muted-foreground">{label}</dt>
-              <dd className="text-base [overflow-wrap:anywhere]">{value}</dd>
-            </div>
-          ))}
-        </dl>
-        <details className="mt-5 border-t border-border pt-4">
-          <summary className="cursor-pointer text-base">Capture identifiers</summary>
-          <dl className="mt-3 space-y-3">
-            <div><dt className="text-sm text-muted-foreground">Capture ID</dt>
-              <dd className="break-all text-sm">{archive.capture}</dd></div>
-            <div><dt className="text-sm text-muted-foreground">Manifest revision</dt>
-              <dd className="break-all text-sm">{archive.revision}</dd></div>
-            <div><dt className="text-sm text-muted-foreground">JPEG SHA-256</dt>
-              <dd className="break-all text-sm">{archive.imageDigest}</dd></div>
+      <div className="grid min-w-0 gap-5">
+        <ObservationCapture key={archive.node} node={archive.node} revision={archive.revision} />
+        <section aria-label="Observation metadata" className="rounded-xl border border-border bg-card p-5">
+          <dl className="grid gap-4 sm:grid-cols-2 lg:grid-cols-1">
+            {measurements.map(([label, value]) => (
+              <div key={label}>
+                <dt className="text-sm text-muted-foreground">{label}</dt>
+                <dd className="text-base [overflow-wrap:anywhere]">{value}</dd>
+              </div>
+            ))}
           </dl>
-        </details>
-      </section>
+          <details className="mt-5 border-t border-border pt-4">
+            <summary className="cursor-pointer text-base">Capture identifiers</summary>
+            <dl className="mt-3 space-y-3">
+              <div><dt className="text-sm text-muted-foreground">Capture ID</dt>
+                <dd className="break-all text-sm">{archive.capture}</dd></div>
+              <div><dt className="text-sm text-muted-foreground">Manifest revision</dt>
+                <dd className="break-all text-sm">{archive.revision}</dd></div>
+              <div><dt className="text-sm text-muted-foreground">JPEG SHA-256</dt>
+                <dd className="break-all text-sm">{archive.imageDigest}</dd></div>
+            </dl>
+          </details>
+        </section>
+      </div>
     </div>
   )
 }

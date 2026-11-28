@@ -14,7 +14,7 @@ from tests.test_fixed_fov import IMAGING, NODE as OPTICS_NODE, surveyed_optics
 from tests.test_pi_still_evidence import stub_pi_camera
 from utils.observation import OBSERVATORY_PREFIX, manifest_bytes
 from web import observation_home
-from web.observation_capture import CAPTURE_PATH, CaptureJournal
+from web.observation_capture import CAPTURE_AVAILABILITY_PATH, CAPTURE_PATH, CaptureJournal
 from web.observatory_node import attach_observatory, create_configured_observatory
 
 
@@ -96,9 +96,14 @@ def test_bound_node_protects_and_selects_the_exact_saved_frame(selected, home):
     data = {"node_id": NODE, "request_id": "still-once", "observed_revision": settings["revision"]}
     client.set_cookie("__Host-home", READER_COOKIE)
     assert sha256(client.get(latest_path).data).hexdigest() == settings["revision"]
+    assert client.get(CAPTURE_AVAILABILITY_PATH).status_code == 403
     assert client.post(CAPTURE_PATH, json=data, headers={"Origin": ORIGIN}).status_code == 403
     client.set_cookie("__Host-home", CAPTURE_COOKIE)
     assert client.get(latest_path).status_code == 403
+    capability = client.get(CAPTURE_AVAILABILITY_PATH)
+    assert capability.status_code == 200
+    assert capability.get_json()["data"] == {"schema": "wanda.capture-availability/v1", "node_id": NODE}
+    assert capability.headers["Cache-Control"] == "private, no-store"
     assert client.post(CAPTURE_PATH, json=data).status_code == 403
     assert client.post(CAPTURE_PATH, json=data, headers={"Origin": "https://other.example"}).status_code == 403
     assert client.post(CAPTURE_PATH, json=data, headers={"Origin": ORIGIN, "Sec-Fetch-Site": "cross-site"}).status_code == 403
@@ -164,6 +169,7 @@ def test_read_only_binding_does_not_create_or_admit_capture(selected, home):
     client = create_configured_observatory(path, object()).test_client()
     client.set_cookie("__Host-home", READER_COOKIE)
     assert client.get(OBSERVATORY_PREFIX + "/latest.json").status_code == 200
+    assert client.get(CAPTURE_AVAILABILITY_PATH).status_code == 404
     assert client.post(CAPTURE_PATH, json={}, headers={"Origin": ORIGIN}).status_code == 404
 
 

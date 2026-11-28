@@ -227,6 +227,24 @@ localhost for the browser test. Unavailable and denied archives are
 displayed as such. The page renders archive metadata with simulation marked
 explicitly and offers a download of the verified JPEG.
 
+For an operator's receiving instance, set `WANDA_CAPTURE_ORIGIN` to the exact
+HTTPS Home origin also selected in the node's `home_origin`. The default
+WANDA web entry serves archive reads. With the setting present, the page
+checks the node's current capture grant through
+`GET /api/observatory/v1/capture/availability` before showing **Capture still**.
+The proxy uses the same selected loopback port. The browser control requires
+both the archive read grant and the separate capture grant.
+
+The browser retains the exact request ID and observed revision for the
+current Home session in the tab. After a timeout, disconnect or reload,
+**Check status** queries that request without triggering another exposure.
+If the journal reports no matching admission, **Retry same request** keeps
+the original ID and revision. The receipt identifies the saved capture.
+The node owner's existing archive selection determines what WANDA web and
+Holodeck display. For recovery outside that tab or after a Home session
+change, retain the request ID and observed revision and use the original
+authorized actor's status route below.
+
 ### Verify delivery to WANDA web and Holodeck
 
 Select the pinned node and the manifest SHA-256 from the owning archive.
@@ -275,8 +293,9 @@ both `journal=CaptureJournal(private_directory)` and
 `recorder=pi_still_recorder(owning_camera, source_information)` to
 `create_archive_app`. These adapters are in `web.observation_capture`.
 Use the already initialized camera of the selected node and give the
-service its current `capture` grant. The WANDA web archive proxy continues
-to serve reads. The owning service handles command admission separately.
+operator the current `capture` grant. The owning service handles command
+admission. WANDA web can forward capture and status through the
+opt-in route described above.
 
 The command takes only `node_id`, `request_id` and `observed_revision`.
 The revision must match the selected archive at admission. SQLite records a

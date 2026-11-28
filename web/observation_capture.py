@@ -21,6 +21,7 @@ from web.api_responses import error_response, success_response
 
 
 CAPTURE_PATH = OBSERVATORY_PREFIX + "/capture"
+CAPTURE_AVAILABILITY_PATH = CAPTURE_PATH + "/availability"
 WORKSPACE_TOKEN = re.compile(r"[a-f0-9]{32}")
 CAPTURE_REFUSALS = {
     "camera_busy": ("CAPTURE_CAMERA_BUSY", "The local camera is busy; this request did not capture"),
@@ -289,6 +290,10 @@ def pi_still_recorder(camera, source, *, still_profile=None):
 
 
 def register_capture_command(app, node_id, revision, journal, recorder):
+    @app.get(CAPTURE_AVAILABILITY_PATH)
+    def capture_availability():
+        return success_response({"schema": "wanda.capture-availability/v1", "node_id": node_id})
+
     @app.get(CAPTURE_PATH)
     def capture_status():
         request_id = request.args.get("request_id", "")
