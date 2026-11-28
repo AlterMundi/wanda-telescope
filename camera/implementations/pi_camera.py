@@ -22,6 +22,18 @@ from ..pi_still import (
 
 logger = logging.getLogger(__name__)
 
+
+def control_range(limits):
+    """Read Picamera2's (min, max, default) or older control ranges."""
+    if isinstance(limits, (tuple, list)) and len(limits) >= 2:
+        lower, upper = limits[:2]
+    else:
+        lower, upper = getattr(limits, "min", None), getattr(limits, "max", None)
+    if positive_gain(lower) is not None and positive_gain(upper) is not None and lower <= upper:
+        return lower, upper
+    return None
+
+
 class PiCamera(AbstractCamera):
     """Raspberry Pi camera implementation using picamera2."""
     source = "pi"
@@ -36,16 +48,9 @@ class PiCamera(AbstractCamera):
         self.is_recording = False
         self.video_encoder = None
         self.video_output = None
+        self._frame_ceiling_us = None
+        self._original_hardware_state = None
         self.status = "Pi camera initialized"
-        
-        # Load scientific tuning here for IMX477 on Pi 5
-        self.tuning_file = "/usr/share/libcamera/ipa/rpi/pisp/imx477_scientific.json"
-        try:
-            self.tuning = Picamera2.load_tuning_file(self.tuning_file)
-            logger.info(f"Loaded scientific tuning from {self.tuning_file}")
-        except Exception as e:
-            logger.warning(f"Failed to load tuning file: {e}. Falling back to default.")
-            self.tuning = None
 
         # Camera settings attributes (needed by web app)
         self.exposure_us = 100000  # Default exposure time in microseconds
@@ -81,6 +86,8 @@ class PiCamera(AbstractCamera):
     
     def restore_original_state(self):
         """Restore the camera to its original state."""
+        if self._original_hardware_state and 'exposure_mode' in self._original_hardware_state:
+            self.exposure_mode = self._original_hardware_state['exposure_mode']
         super().restore_original_state()
         
         # Restore hardware-specific state for Pi camera
@@ -93,10 +100,6 @@ class PiCamera(AbstractCamera):
                 logger.info("Restored original Pi camera hardware state")
             except Exception as e:
                 logger.warning(f"Could not restore original hardware state: {e}")
-            finally:
-                # Always try to restore exposure mode, even if controls failed
-                if 'exposure_mode' in self._original_hardware_state:
-                    self.exposure_mode = self._original_hardware_state['exposure_mode']
     
     def initialize(self):
         """Initialize the Pi camera hardware with optimized configuration."""
@@ -118,27 +121,19 @@ class PiCamera(AbstractCamera):
                     raise Exception(error_msg)
 
                 logger.info(f"Detected {len(camera_info)} camera(s)")
-                
-                # Apply scientific tuning file if available
-                if self.tuning is not None:
-                    self.camera = Picamera2(tuning=self.tuning)
-                    logger.info("Applied scientific tuning to camera")
-                else:
-                    self.camera = Picamera2()
-                    logger.info("Using default camera tuning")
+                model = str(camera_info[0].get("Model", "")).casefold()
+                tuning = None
+                if model == "imx477":
+                    try:
+                        tuning = Picamera2.load_tuning_file("imx477_scientific.json")
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        logger.warning("Using default IMX477 tuning after the scientific profile failed to load: %s", exc)
+                self.camera = Picamera2(tuning=tuning) if tuning is not None else Picamera2()
+                logger.info("Opened Pi camera model %s with %s tuning", model or "unknown", "scientific" if tuning else "default")
 
                 # Create still config with buffers for efficiency
                 config = self.camera.create_still_configuration(buffer_count=2)
-                self.camera.configure(config)
-
-                # Disable auto modes and set frame limits initially
-                self.camera.set_controls({
-                    "AeEnable": False,
-                    "FrameDurationLimits": (100, 230_000_000)  # Up to 230s for IMX477
-                })
-
-                # Apply default camera settings to hardware immediately
-                self.update_camera_settings()
+                self.configure(config)
 
                 # Create capture directory if it doesn't exist
                 os.makedirs(self.capture_dir, exist_ok=True)
@@ -193,8 +188,8 @@ class PiCamera(AbstractCamera):
     def create_still_configuration(self, main=None, raw=None):
         """Create still image configuration."""
         if not main:
-            # RGB888 outputs BGR bytes - see create_preview_configuration for explanation
-            main = {"size": (4056, 3040), "format": "RGB888"}
+            # Picamera2 defaults to the selected sensor's native still dimensions.
+            main = {"format": "RGB888"}
         config = {"main": main}
         if raw is not None:
             config["raw"] = raw
@@ -206,19 +201,16 @@ class PiCamera(AbstractCamera):
             main = {"size": (1920, 1080), "format": "RGB888"}
         return self.camera.create_video_configuration(main=main)
     
-    def configure(self, config):
+    def configure(self, config, *, strict_controls=False):
         """Configure camera settings."""
         logger.info(f"Pi camera: configure(config={config})")
         if not self.camera:
             raise Exception("Camera not initialized")
         
         self.camera.configure(config)
-        
-        # Re-apply camera settings after configuration to ensure they are not reset
-        try:
-            self.update_camera_settings()
-        except Exception as e:
-            logger.warning(f"Could not re-apply camera settings after configuration: {e}")
+        timing = control_range((config.get("controls") or {}).get("FrameDurationLimits"))
+        self._frame_ceiling_us = timing[1] if timing else None
+        self.update_camera_settings(strict=strict_controls)
     
     def set_controls(self, controls):
         """Set camera controls."""
@@ -361,15 +353,13 @@ class PiCamera(AbstractCamera):
 
                 # Let Picamera2 negotiate the raw format and sensor size.
                 still_config = self.create_still_configuration(raw={} if save_raw else None)
-                self.configure(still_config)
+                self.configure(still_config, strict_controls=True)
                 self.camera.start()
                 self.started = True
 
                 # Allow AWB to converge before capture (critical for correct colors)
                 time.sleep(0.5)
 
-                # Reapply camera settings after reconfiguration
-                self.update_camera_settings()
                 requested = {
                     "exposure_mode": self.exposure_mode,
                     "exposure_us": positive_integer(self.exposure_us) if self.exposure_mode == "manual" else None,
@@ -514,29 +504,26 @@ class PiCamera(AbstractCamera):
         """Convert ISO value to gain."""
         return iso / 100.0
     
-    def _validate_and_clamp_gain(self, gain):
-        """Validate and clamp gain value against sensor limits.
-        
-        Args:
-            gain: The gain value to validate
-            
-        Returns:
-            float: The clamped gain value within sensor limits
-        """
-        try:
-            gain_limits = self.camera.camera_controls['AnalogueGain']
-            if isinstance(gain_limits, tuple) and len(gain_limits) >= 2:
-                gain_min, gain_max = gain_limits[0], gain_limits[1]
-            elif hasattr(gain_limits, 'min') and hasattr(gain_limits, 'max'):
-                gain_min, gain_max = gain_limits.min, gain_limits.max
-            else:
-                # Fallback to reasonable defaults
-                gain_min, gain_max = 1.0, 16.0
-            
-            return max(gain_min, min(gain, gain_max))
-        except (KeyError, AttributeError):
-            # If we can't get gain limits, return the provided gain
-            return gain
+    def _apply_exposure_controls(self):
+        capabilities = self.camera.camera_controls
+        controls = {}
+        manual = self.exposure_mode == "manual"
+        if "AeEnable" in capabilities:
+            controls["AeEnable"] = not manual
+        if manual:
+            exposure_limits = control_range(capabilities.get("ExposureTime"))
+            if exposure_limits is not None:
+                lower, upper = exposure_limits
+                if self._frame_ceiling_us is not None:
+                    upper = min(upper, self._frame_ceiling_us)
+                controls["ExposureTime"] = int(max(lower, min(self.exposure_us, upper)))
+            gain_limits = control_range(capabilities.get("AnalogueGain"))
+            if gain_limits is not None:
+                lower, upper = gain_limits
+                controls["AnalogueGain"] = max(lower, min(self.gain, upper))
+        if controls:
+            self.camera.set_controls(controls)
+        return controls
     
     def get_exposure_seconds(self):
         """Get the current exposure time in seconds."""
@@ -551,69 +538,23 @@ class PiCamera(AbstractCamera):
         if not self.camera:
             raise Exception("Camera not initialized")
 
-        # Query sensor limits - handle both tuple and object formats
-        exp_limits = self.camera.camera_controls['ExposureTime']
-        if isinstance(exp_limits, tuple) and len(exp_limits) == 2:
-            exp_min, exp_max = exp_limits
-        elif hasattr(exp_limits, 'min') and hasattr(exp_limits, 'max'):
-            exp_min, exp_max = exp_limits.min, exp_limits.max
-        else:
-            # Fallback to reasonable defaults
-            exp_min, exp_max = 31, 230_000_000
+        with self._still_lock:
+            self.exposure_us = us
+            if gain is not None:
+                self.gain = gain
 
-        us = max(exp_min, min(us, exp_max))
+            try:
+                selected = self._apply_exposure_controls()
+                logger.debug("Applied exposure controls: %s", selected)
+            except Exception as e:
+                logger.warning(f"Could not set exposure/gain: {e}")
 
-        self.exposure_us = us
-
-        # Use provided gain or current gain
-        if gain is None:
-            gain = self.gain
-        else:
-            self.gain = gain
-
-        # Validate and clamp gain against sensor limits
-        gain = self._validate_and_clamp_gain(gain)
-        self.gain = gain  # Update stored value
-
-        try:
-            self.camera.set_controls({
-                "ExposureTime": us,
-                "AnalogueGain": gain
-            })
-            logger.info(f"Set exposure to {us/1e6:.1f}s and gain to {gain}")
-        except Exception as e:
-            logger.warning(f"Could not set exposure/gain: {e}")
-    
-    def update_camera_settings(self):
+    def update_camera_settings(self, *, strict=False):
         """Update camera settings based on current values with sensor limits."""
         if not self.camera:
             raise Exception("Camera not initialized")
 
         try:
-            controls = {}
-
-            # Validate and clamp exposure time using sensor limits
-            try:
-                exp_limits = self.camera.camera_controls['ExposureTime']
-                if isinstance(exp_limits, tuple) and len(exp_limits) == 2:
-                    exp_min, exp_max = exp_limits
-                elif hasattr(exp_limits, 'min') and hasattr(exp_limits, 'max'):
-                    exp_min, exp_max = exp_limits.min, exp_limits.max
-                else:
-                    exp_min, exp_max = 31, 230_000_000
-
-                exposure_us = max(exp_min, min(self.exposure_us, exp_max))
-                self.exposure_us = exposure_us  # Update the stored value
-                controls["ExposureTime"] = exposure_us
-            except (KeyError, AttributeError):
-                # Fallback to basic exposure setting
-                controls["ExposureTime"] = self.exposure_us
-
-            # Validate and clamp gain using sensor limits
-            gain = self._validate_and_clamp_gain(self.gain)
-            self.gain = gain  # Update the stored value
-            controls["AnalogueGain"] = gain
-
             # Validate and clamp night vision intensity
             night_vision_intensity = max(1.0, min(self.night_vision_intensity, 80.0))  # Clamp between 1.0 and 80.0
             self.night_vision_intensity = night_vision_intensity  # Update the stored value
@@ -626,10 +567,11 @@ class PiCamera(AbstractCamera):
                 self.use_digital_gain = False
                 self.digital_gain = 1.0
 
-            # Apply controls
-            self.camera.set_controls(controls)
-            logger.debug(f"Applied camera controls: {controls}")
+            controls = self._apply_exposure_controls()
+            logger.debug("Applied camera controls: %s", controls)
         except Exception as e:
+            if strict:
+                raise
             logger.warning(f"Could not update camera settings: {e}")
     
     def get_frame(self):

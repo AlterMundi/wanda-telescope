@@ -141,7 +141,7 @@ def test_opted_in_raw_binds_the_dng_and_jpeg_from_one_request(tmp_path, monkeypa
     request.save_dng.side_effect = save_dng
     jpeg = tmp_path / "capture.jpg"
     assert camera.capture_file_once(str(jpeg)) is True
-    camera.camera.create_still_configuration.assert_called_once_with(main={"size": (4056, 3040), "format": "RGB888"}, raw={})
+    camera.camera.create_still_configuration.assert_called_once_with(main={"format": "RGB888"}, raw={})
     camera.camera.capture_request.assert_called_once_with(flush=True)
     assert request.method_calls == [call.make_array("main"), call.get_metadata(), call.save_dng(request.save_dng.call_args.args[0]), call.release()]
 
@@ -202,3 +202,83 @@ def test_remote_pi_still_does_not_retry_a_failed_sensor_request(tmp_path, monkey
     with pytest.raises(PiStillBusy, match="video recording"):
         camera.capture_file_once(str(tmp_path / "remote.jpg"))
     camera.camera.capture_request.assert_called_once_with(flush=True)
+
+
+def test_preview_ceiling_does_not_replace_the_next_still_request(tmp_path, monkeypatch):
+    camera = stub_pi_camera(monkeypatch)(capture_dir=str(tmp_path))
+    picamera = sys.modules["picamera2"].Picamera2
+    picamera.global_camera_info.return_value = [{"Model": "imx219", "Id": "test-connector"}]
+    hardware = picamera.return_value
+
+    still = {"main": {"size": (3280, 2464), "format": "RGB888"}, "controls": {"FrameDurationLimits": (100, 80_000_000)}}
+    preview = {"main": {"size": (1440, 1080), "format": "RGB888"}, "controls": {"FrameDurationLimits": (100, 83_333)}}
+    hardware.create_still_configuration.return_value = still
+    hardware.create_preview_configuration.return_value = preview
+
+    def configure(config):
+        hardware.camera_controls = {
+            "AeEnable": (False, True, True),
+            "ExposureTime": (50, 1_000_000 if config is preview else 50_000_000, 10_000),
+            "AnalogueGain": (1.0, 2.0 if config is preview else 4.0, 1.0),
+        }
+
+    hardware.configure.side_effect = configure
+    camera.initialize()
+    picamera.assert_called_once_with()
+    picamera.load_tuning_file.assert_not_called()
+    camera.configure(camera.create_preview_configuration())
+    camera.started = True
+
+    camera.set_exposure_us(60_000_000, gain=8.0)
+    preview_controls = {"AeEnable": False, "ExposureTime": 83_333, "AnalogueGain": 2.0}
+    hardware.set_controls.assert_called_with(preview_controls)
+    assert camera.get_exposure_us() == 60_000_000
+
+    request = Mock()
+    request.make_array.return_value = np.zeros((8, 10, 3), dtype=np.uint8)
+    request.get_metadata.return_value = {"ExposureTime": 49_998_000, "AnalogueGain": 4.0}
+    hardware.capture_request.return_value = request
+    hardware.reset_mock()
+    jpeg = tmp_path / "still.jpg"
+    assert camera.capture_file_once(jpeg)
+    hardware.create_still_configuration.assert_called_once_with(main={"format": "RGB888"})
+    hardware.assert_has_calls([
+        call.configure(still),
+        call.set_controls({"AeEnable": False, "ExposureTime": 50_000_000, "AnalogueGain": 4.0}),
+        call.start(),
+    ])
+    hardware.set_controls.assert_called_with(preview_controls)
+    assert camera.get_exposure_us() == 60_000_000
+    assert camera.gain == 8.0
+    evidence = json.loads((tmp_path / ".wanda-frame-still.jpg.json").read_bytes())
+    assert evidence["requested"] == {"exposure_mode": "manual", "exposure_us": 60_000_000, "analogue_gain": 8.0}
+    assert evidence["exposure_us"] == 49_998_000 and evidence["analogue_gain"] == 4.0
+
+
+@pytest.mark.parametrize("scientific_profile", [{"version": 2}, None])
+def test_only_a_recognized_imx477_requests_the_scientific_tuning(tmp_path, monkeypatch, scientific_profile):
+    camera = stub_pi_camera(monkeypatch)(capture_dir=str(tmp_path))
+    picamera = sys.modules["picamera2"].Picamera2
+    picamera.global_camera_info.return_value = [{"Model": "IMX477", "Id": "test-connector"}]
+    picamera.return_value.camera_controls = {}
+    picamera.return_value.create_still_configuration.return_value = {}
+    if scientific_profile is None:
+        picamera.load_tuning_file.side_effect = RuntimeError("Tuning file not found")
+    else:
+        picamera.load_tuning_file.return_value = scientific_profile
+    camera.initialize()
+    picamera.load_tuning_file.assert_called_once_with("imx477_scientific.json")
+    picamera.assert_called_once_with(**({"tuning": scientific_profile} if scientific_profile else {}))
+
+
+def test_still_refuses_capture_if_the_driver_rejects_its_controls(tmp_path, monkeypatch):
+    camera = stub_pi_camera(monkeypatch)(capture_dir=str(tmp_path))
+    camera.camera = Mock()
+    camera.camera.create_still_configuration.return_value = {}
+    camera.camera.camera_controls = {"ExposureTime": (100, 60_000_000, 10_000)}
+    camera.camera.set_controls.side_effect = RuntimeError("Shutter control refused")
+    with pytest.raises(RuntimeError, match="Shutter control refused"):
+        camera.capture_file_once(tmp_path / "failed.jpg")
+    camera.camera.start.assert_not_called()
+    camera.camera.capture_request.assert_not_called()
+    assert not list(tmp_path.iterdir())

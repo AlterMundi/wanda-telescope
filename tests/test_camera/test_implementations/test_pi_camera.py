@@ -303,7 +303,7 @@ class TestPiCamera:
         result = camera.create_still_configuration()
 
         # Now includes explicit RGB888 format for OpenCV compatibility
-        expected_config = {'main': {'size': (4056, 3040), 'format': 'RGB888'}}
+        expected_config = {'main': {'format': 'RGB888'}}
         mock_camera_instance.create_still_configuration.assert_called_once_with(**expected_config)
         assert result == mock_config
 
@@ -319,7 +319,7 @@ class TestPiCamera:
         result = camera.create_still_configuration(raw={'size': (4056, 3040)})
 
         # Now includes explicit RGB888 format for OpenCV compatibility
-        expected_config = {'main': {'size': (4056, 3040), 'format': 'RGB888'}, 'raw': {'size': (4056, 3040)}}
+        expected_config = {'main': {'format': 'RGB888'}, 'raw': {'size': (4056, 3040)}}
         mock_camera_instance.create_still_configuration.assert_called_once_with(**expected_config)
         assert result == mock_config
 
@@ -335,7 +335,7 @@ class TestPiCamera:
         result = camera.create_still_configuration(raw={})
 
         # Now includes explicit RGB888 format for OpenCV compatibility
-        expected_config = {'main': {'size': (4056, 3040), 'format': 'RGB888'}, 'raw': {}}
+        expected_config = {'main': {'format': 'RGB888'}, 'raw': {}}
         mock_camera_instance.create_still_configuration.assert_called_once_with(**expected_config)
         assert result == mock_config
 
@@ -844,7 +844,7 @@ class TestPiCamera:
 
         # Test clamping minimum
         camera.set_exposure_us(50)  # Below minimum
-        assert camera.exposure_us == 100  # Should be clamped
+        assert camera.exposure_us == 50  # Preserve the requested value
         camera.camera.set_controls.assert_called_with({"ExposureTime": 100, "AnalogueGain": 1.0})
 
         # Reset mock for next test
@@ -852,7 +852,8 @@ class TestPiCamera:
 
         # Test clamping maximum
         camera.set_exposure_us(400000000)  # Above maximum
-        assert camera.exposure_us == 300000000  # Should be clamped
+        assert camera.exposure_us == 400000000
+        camera.camera.set_controls.assert_called_with({"ExposureTime": 300000000, "AnalogueGain": 1.0})
 
     def test_set_exposure_us_no_camera(self):
         """Test set_exposure_us when camera is not initialized."""

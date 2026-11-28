@@ -74,6 +74,15 @@ metadata pair document the sensor settings recorded for that frame. Run the WAND
 two-frame session separately with tracking off and compare its own output
 before declaring WANDA first light.
 
+WANDA uses Picamera2's native still size and limits for the configured mode.
+The IMX477 scientific tuning is tried only when Picamera2 identifies that
+sensor. Other sensors use their system tuning. The preview's frame-duration
+ceiling can shorten preview exposures while the requested still shutter and
+gain stay selected. WANDA applies the current still-mode limits before
+starting a capture. The saved-frame exposure and gain establish what the
+sensor actually delivered.
+[Picamera2 controls and use cases](https://datasheets.raspberrypi.com/camera/picamera2-manual.pdf)
+
 ## Read the WANDA session evidence
 
 For stills saved by a Pi session or the normal WANDA capture action, WANDA
