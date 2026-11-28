@@ -41,6 +41,7 @@ wanda.log
 wanda_captures/
 captures/
 session_metadata.json
+.wanda-frame-*
 
 # Test captures
 tests/captures/

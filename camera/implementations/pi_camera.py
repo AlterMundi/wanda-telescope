@@ -5,6 +5,7 @@ import logging
 import math
 import time
 import os
+from threading import RLock
 import cv2
 import libcamera
 import numpy as np
@@ -12,6 +13,7 @@ from picamera2 import Picamera2
 from picamera2.encoders import H264Encoder
 from picamera2.outputs import FileOutput
 from ..base import AbstractCamera
+from ..pi_still import positive_gain, positive_integer, read_completed_frame, save_still_evidence
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +26,7 @@ class PiCamera(AbstractCamera):
     def __init__(self, capture_dir=None):
         """Initialize the Pi camera."""
         super().__init__()
+        self._still_lock = RLock()
         self.camera = None
         self.is_recording = False
         self.video_encoder = None
@@ -322,6 +325,10 @@ class PiCamera(AbstractCamera):
     
     def capture_file(self, filename, name=None):
         """Capture a still image to a file."""
+        with self._still_lock:
+            return self._capture_still_file(filename)
+
+    def _capture_still_file(self, filename):
         logger.info(f"Pi camera: capture_file({filename})")
         if not self.camera:
             raise Exception("Camera not initialized")
@@ -345,14 +352,12 @@ class PiCamera(AbstractCamera):
 
                 # Reapply camera settings after reconfiguration
                 self.update_camera_settings()
-
-                # Capture the image using capture_array() to respect exposure settings
-                array = self.camera.capture_array()
-
-                # Array is already in BGR format from still config (RGB888 outputs BGR)
-                # No color conversion needed - cv2.imwrite expects BGR
-
-                cv2.imwrite(filename, array)
+                requested = {
+                    "exposure_mode": self.exposure_mode,
+                    "exposure_us": positive_integer(self.exposure_us) if self.exposure_mode == "manual" else None,
+                    "analogue_gain": positive_gain(self.gain) if self.exposure_mode == "manual" else None,
+                }
+                frame, metadata, received_at = read_completed_frame(self.camera)
 
                 # Stop still capture configuration
                 if self.started:
@@ -367,6 +372,8 @@ class PiCamera(AbstractCamera):
                     self.started = True
                     self.update_camera_settings()
 
+                # Still RGB888 provides the BGR byte order expected by OpenCV.
+                save_still_evidence(filename, frame, metadata, received_at, requested)
                 self.capture_status = "Ready"
                 logger.info(f"Successfully captured to {filename}")
                 return True
@@ -628,11 +635,9 @@ class PiCamera(AbstractCamera):
         try:
             self.capture_status = "Capturing..."
             
-            # Create filename with sequential numbering
-            filename = self.get_next_capture_filename()
-            
-            # Capture the image
-            self.capture_file(filename)
+            with self._still_lock:
+                filename = self.get_next_capture_filename()
+                self.capture_file(filename)
             
             self.capture_status = f"Image saved as {filename}"
             return True
@@ -665,9 +670,7 @@ class PiCamera(AbstractCamera):
         """Capture and verify exposure settings are applied correctly."""
         try:
             # Capture with flush to ensure fresh data
-            request = self.camera.capture_request(flush=True)
-            image = request.make_array("main")
-            metadata = request.get_metadata()
+            image, metadata, _ = read_completed_frame(self.camera)
 
             # Verify exposure settings
             actual_us = metadata['ExposureTime']
@@ -679,9 +682,6 @@ class PiCamera(AbstractCamera):
 
             # Save the image
             cv2.imwrite(filename, image)
-
-            # Clean up
-            request.release()
 
             logger.info(f"Successfully captured with verification to {filename}")
             return True

@@ -440,6 +440,19 @@ class TestSessionEndpoints:
 
 
 class TestCaptureListing:
+    def test_local_pi_readback_and_staging_are_excluded_from_capture_routes(self, client, mock_camera, tmp_path):
+        mock_camera.capture_dir = str(tmp_path)
+        (tmp_path / "image.jpg").write_bytes(b"legacy gallery image")
+        (tmp_path / ".wanda-frame-image.jpg.json").write_text("{}")
+        (tmp_path / ".wanda-frame-staging").mkdir()
+        (tmp_path / ".wanda-frame-staging" / "incomplete.jpg").write_bytes(b"staged")
+        assert client.get("/api/captures").get_json()["data"]["files"] == ["image.jpg"]
+        assert client.get("/api/captures/folders").get_json()["data"]["folders"] == []
+        assert client.get("/api/captures?folder=.wanda-frame-staging").get_json()["data"]["files"] == []
+        assert client.get("/api/captures/image.jpg").status_code == 200
+        assert client.get("/api/captures/.wanda-frame-image.jpg.json").status_code == 404
+        assert client.get("/api/captures/.wanda-frame-staging/incomplete.jpg").status_code == 404
+
     """Captured images listing endpoint tests."""
 
     def test_captures_list_success(self, client, app_instance):

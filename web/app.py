@@ -16,6 +16,7 @@ from flask_socketio import Namespace, SocketIO, emit
 
 import config
 from camera import CameraFactory  # noqa: F401 (retained for backward compatibility)
+from camera.pi_still import STILL_PRIVATE_PREFIX
 from mount.controller import MountController
 from session import SessionController
 
@@ -585,6 +586,8 @@ class WandaApp:
         if folder:
             # Sanitize folder name to prevent directory traversal
             folder = os.path.basename(folder)
+            if folder.startswith(STILL_PRIVATE_PREFIX):
+                return success_response({"files": []}, message="Capture list retrieved")
             capture_dir = os.path.join(capture_dir, folder)
         
         try:
@@ -594,6 +597,8 @@ class WandaApp:
                 # List only files, not directories, sorted by modification time (newest first)
                 files_with_time = []
                 for f in os.listdir(capture_dir):
+                    if f.startswith(STILL_PRIVATE_PREFIX):
+                        continue
                     file_path = os.path.join(capture_dir, f)
                     if os.path.isfile(file_path):
                         mtime = os.path.getmtime(file_path)
@@ -629,7 +634,7 @@ class WandaApp:
                 # List only directories, not files
                 folders = [
                     f for f in os.listdir(capture_dir)
-                    if os.path.isdir(os.path.join(capture_dir, f))
+                    if not f.startswith(STILL_PRIVATE_PREFIX) and os.path.isdir(os.path.join(capture_dir, f))
                 ]
                 folders = sorted(folders)
         except Exception as exc:
@@ -645,6 +650,9 @@ class WandaApp:
     def _serve_capture(self, filename):
         """Serve a single capture file."""
         from flask import send_from_directory
+
+        if any(part.startswith(STILL_PRIVATE_PREFIX) for part in filename.split("/")):
+            return error_response(code="FILE_NOT_FOUND", message="Capture file not found", http_status=404)
         capture_dir = getattr(self.camera, "capture_dir", "captures")
         
         # Convert relative path to absolute path

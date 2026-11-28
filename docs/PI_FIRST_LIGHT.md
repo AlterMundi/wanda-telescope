@@ -74,6 +74,27 @@ metadata pair document the sensor settings recorded for that frame. Run the WAND
 two-frame session separately with tracking off and compare its own output
 before declaring WANDA first light.
 
+## Read the WANDA session evidence
+
+For stills saved by a Pi session or the normal WANDA capture action, WANDA
+records `.wanda-frame-<image filename>.json` next to the image. The JPEG
+and the measured exposure, analogue gain and frame
+duration come from the same completed Picamera2 request. The record binds
+those controls to the JPEG by SHA-256, byte count and dimensions. Check the
+digest before using the values and keep the sidecars on the node until the
+observation has a selected private sharing route. Missing controls are null.
+The configured manual settings are recorded separately under `requested`.
+
+`frame_received_at_utc` is when the node received the completed request.
+`sensor_timestamp_ns` is the camera's boot-relative sensor timestamp and
+`frame_wall_clock_ns` records libcamera's wall-clock value when supplied.
+Preserve the node's clock source and sync status with the observing notes.
+The gallery serves images. The sidecars and staging paths are reserved for
+local evidence. A JPEG without its matching sidecar is still viewable and
+does not establish measured settings.
+[Picamera2 request documentation](https://github.com/raspberrypi/picamera2/blob/main/picamera2/request.py)
+· [libcamera controls](https://docs.libcamera.org/master/internal-api/namespacelibcamera_1_1controls.html)
+
 ## Qualify a lens and choose the enclosure
 
 Start with the widest compatible lens available. Record its markings, mount

@@ -49,6 +49,11 @@ server {
         proxy_cache off;
     }
 
+    # Pi frame evidence and staged captures stay on the node.
+    location ~ ^/captures/(?:[^/]+/)*\.wanda-frame- {
+        return 404;
+    }
+
     # Captured images
     location /captures {
         alias /home/admin/wanda-telescope/captures;

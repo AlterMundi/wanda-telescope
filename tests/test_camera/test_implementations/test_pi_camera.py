@@ -607,9 +607,9 @@ class TestPiCamera:
         assert camera.recording == False
         assert camera.status == "Recording stopped"
 
-    @patch('camera.implementations.pi_camera.cv2')
+    @patch('camera.implementations.pi_camera.save_still_evidence')
     @patch('camera.implementations.pi_camera.Picamera2')
-    def test_capture_file(self, mock_picamera2_class, mock_cv2):
+    def test_capture_file(self, mock_picamera2_class, mock_save):
         """Test capture_file."""
         import numpy as np
 
@@ -623,7 +623,9 @@ class TestPiCamera:
 
         # Mock numpy array for captured image (already in BGR format from config)
         mock_array = np.random.randint(0, 255, (480, 640, 3), dtype=np.uint8)
-        mock_camera_instance.capture_array.return_value = mock_array
+        request = mock_camera_instance.capture_request.return_value
+        request.make_array.return_value = mock_array
+        request.get_metadata.return_value = {'ExposureTime': 80000, 'AnalogueGain': 1.25}
 
         camera = PiCamera()
         camera.camera = mock_camera_instance
@@ -638,11 +640,11 @@ class TestPiCamera:
             mock_camera_instance.create_still_configuration.assert_called_once()
             mock_camera_instance.configure.assert_any_call(mock_still_config)
             mock_camera_instance.start.assert_called()
-            mock_camera_instance.capture_array.assert_called_once()
-
-            # Verify OpenCV operations - no color conversion needed since still config uses RGB888
-            mock_cv2.cvtColor.assert_not_called()
-            mock_cv2.imwrite.assert_called_once_with("test.jpg", mock_array)
+            mock_camera_instance.capture_request.assert_called_once_with(flush=True)
+            request.release.assert_called_once()
+            mock_save.assert_called_once()
+            assert mock_save.call_args.args[0] == "test.jpg"
+            assert mock_save.call_args.args[1] is mock_array
 
             # Verify preview restart
             mock_camera_instance.create_preview_configuration.assert_called_once_with(main={'size': (1440, 1080), 'format': 'RGB888'})
@@ -685,14 +687,14 @@ class TestPiCamera:
             assert result == (True, b'mock_image_data')
 
     @patch('camera.implementations.pi_camera.Picamera2')
-    @patch('camera.implementations.pi_camera.cv2')
-    def test_capture_file_exception_handling(self, mock_cv2, mock_picamera2_class):
+    @patch('camera.implementations.pi_camera.save_still_evidence')
+    def test_capture_file_exception_handling(self, mock_save, mock_picamera2_class):
         """Test capture_file exception handling (lines 302-304)."""
         import numpy as np
 
         mock_camera_instance = mock_picamera2_class.return_value
         mock_array = np.random.randint(0, 255, (480, 640, 3), dtype=np.uint8)
-        mock_camera_instance.capture_array.return_value = mock_array
+        mock_camera_instance.capture_request.return_value.make_array.return_value = mock_array
 
         # Mock configurations
         mock_still_config = {'main': {'size': (4056, 3040)}}
@@ -704,9 +706,7 @@ class TestPiCamera:
         camera.camera = mock_camera_instance
         camera.started = True
 
-        # Make cv2.imwrite raise an exception
-        mock_cv2.cvtColor.return_value = mock_array
-        mock_cv2.imwrite.side_effect = Exception("File write failed")
+        mock_save.side_effect = OSError("File write failed")
 
         with patch('camera.implementations.pi_camera.logger') as mock_logger:
             with pytest.raises(Exception, match="File write failed"):
@@ -715,9 +715,9 @@ class TestPiCamera:
             # Verify error was logged
             mock_logger.error.assert_called_with("Failed to capture file: File write failed")
 
-    @patch('camera.implementations.pi_camera.cv2')
+    @patch('camera.implementations.pi_camera.save_still_evidence')
     @patch('camera.implementations.pi_camera.Picamera2')
-    def test_capture_file_with_name_parameter(self, mock_picamera2_class, mock_cv2):
+    def test_capture_file_with_name_parameter(self, mock_picamera2_class, mock_save):
         """Test capture_file with name parameter (line 263)."""
         import numpy as np
 
@@ -731,10 +731,8 @@ class TestPiCamera:
 
         # Mock numpy array for captured image
         mock_array = np.random.randint(0, 255, (480, 640, 3), dtype=np.uint8)
-        mock_camera_instance.capture_array.return_value = mock_array
-
-        # Make cv2.cvtColor return the array (simulating the conversion)
-        mock_cv2.cvtColor.return_value = mock_array
+        request = mock_camera_instance.capture_request.return_value
+        request.make_array.return_value = mock_array
 
         camera = PiCamera()
         camera.camera = mock_camera_instance
@@ -744,8 +742,8 @@ class TestPiCamera:
         with patch.object(camera, 'update_camera_settings'):
             result = camera.capture_file("test.jpg", name="custom_name")
 
-            # Verify the method calls - capture_array is called without parameters (uses default "main")
-            mock_camera_instance.capture_array.assert_called_once_with()
+            request.make_array.assert_called_once_with("main")
+            mock_save.assert_called_once()
 
             # Verify return value
             assert result == True
