@@ -20,8 +20,11 @@ all-sky coverage and mount motion each need their own physical evidence.
 
 ## Fixed-camera night baseline
 
+Use the [Pi first-light bench](PI_FIRST_LIGHT.md) to identify the CSI sensor,
+measure exposure and qualify the lens before selecting a fixed enclosure.
+
 1. Identify the Pi model, Raspberry Pi OS release, camera, sensor mode, lens
-   and available fixed support. Record `rpicam-hello --list-cameras` for CSI
+   and available fixed support. Record `rpicam-still --list-cameras` for CSI
    hardware or identify the USB device and its reported controls. Measure
    the installed camera orientation before asking Holodeck to orient it on
    the sky. Use a stable mount and keep motors unpowered for this baseline.

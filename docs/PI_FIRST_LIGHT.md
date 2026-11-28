@@ -1,0 +1,78 @@
+# Raspberry Pi first-light bench
+
+Use the selected Pi and the actual CSI camera as the first fixed optical node.
+The bench establishes the detected sensor, usable exposure range and image
+coverage before selecting a permanent all-sky enclosure. Keep the mount motors
+unpowered for this test.
+
+## Identify the camera
+
+With the Pi powered off, check that the CSI cable matches the Pi connector and
+camera orientation before connecting it. Leave the current OS and boot
+configuration in place for the initial check. On the Pi run:
+
+```sh
+rpicam-still --list-cameras
+```
+
+Record the Pi model, OS release, module/SKU or board revision if visible, detected
+sensor and available modes. If the listing is empty or the command fails, keep
+the exact output and check the ribbon, connector and documentation for the
+actual module before selecting overlays or drivers. The historical
+[UC-955 setup](ARDUCAM_UC955_SETUP.md) describes a particular Pivariety camera.
+Select that setup only after identifying matching hardware.
+[Raspberry Pi camera software reference](https://www.raspberrypi.com/documentation/accessories/camera-software.html#list-cameras)
+
+## Confirm exposure with saved-frame metadata
+
+Set up a stable temporary support with the optics in clear view. At night,
+start with a short native still and repeat at longer exposures while retaining
+the same camera, sensor mode, gain and lens. Run one camera application at a
+time. The example uses camera index 0. Confirm the index against the listing.
+Use `--mode` if you need to fix a supported sensor mode.
+
+```sh
+(
+    bench_dir=$(mktemp -d "${PWD}/wanda-first-light.XXXXXXXX") || exit 1
+    for shutter_us in 100000 1000000 5000000 15000000 30000000
+    do
+        rpicam-still --camera 0 --nopreview --immediate \
+            --shutter "$shutter_us" --gain 1 --awbgains 1,1 \
+            --metadata-format json --metadata "$bench_dir/$shutter_us.json" \
+            --output "$bench_dir/$shutter_us.jpg" || exit 1
+    done
+)
+```
+
+Compare requested shutter values with `ExposureTime` in the corresponding
+JSON. Record `AnalogueGain`, image dimensions and mode crop as reported.
+Treat a missing readback as unknown and repeat a clamped shutter to confirm
+the limit in that configuration. The sequence is a starting ladder. If longer
+times are needed, extend it only after the shorter frames decode and the
+metadata follows the requested values. Capture a matching dark frame at the
+chosen settings. A native JPEG and metadata pair prove the camera stack for
+that setting. Run the WANDA two-frame session separately with tracking off
+and compare its own output before declaring WANDA first light.
+[Raspberry Pi long-exposure guide](https://www.raspberrypi.com/documentation/accessories/camera-software.html#capture-long-exposures)
+
+## Qualify a lens and choose the enclosure
+
+Start with the widest compatible lens available. Record its markings, mount
+type and back focus and verify infinity focus. Use the intended recording
+mode when measuring field of view. With the optical axis vertical, measure
+the 90° off-axis boundary around the frame using a level horizon or surveyed
+targets at 0° elevation across eight azimuths. Check that the full horizon
+circle is inside the active image and record its center, valid radius and
+residual distortion. A lens can be useful for the fixed night baseline before it
+qualifies for 180° coverage. Repeat the field check with the actual cover
+and mounting lip in place to detect clipping, reflections and loss of
+contrast before committing to the enclosure geometry.
+
+The [July 2025 WANDA OWNI concept](https://github.com/AlterMundi/wanda-telescope-HW/blob/0f81dfe306945254a3a008f9a961726fe7b69107/images/wanda-concept.jpg)
+shows a dome, a zenith-facing optical stack over a level chassis and a
+separate metal attachment. Reuse those interfaces as a starting layout.
+Measure the sensor board holes, lens height and diameter, cable exit and
+bend clearance, usable dome field and base attachment on the actual kit.
+The pinned hardware tree supplies a concept image. The
+[parametric pointing envelope](../mount/envelope.py) remains the separate
+clearance model for the future moving head.
