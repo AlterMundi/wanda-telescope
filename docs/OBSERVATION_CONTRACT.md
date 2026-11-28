@@ -107,6 +107,22 @@ protects status, both manifest forms and all media requests, including
 conditional and range reads. Responses use `Cache-Control: private, no-store`.
 Use the application's existing Home authority for a receiving deployment.
 
+### WANDA web
+
+WANDA Telescope Control links to `/observation`. The Next.js runtime
+reads the owning service's protected archive through `WANDA_ARCHIVE_PORT`.
+Set that environment variable to the dedicated archive app's loopback
+port. The page requests `/observation-data` on its own origin so the normal
+camera API and its backend address are independent of the archive.
+
+The proxy accepts only archive status, the exact manifest and the JPEG.
+It forwards the existing Home session cookie to the fixed loopback
+archive. The browser checks the selected manifest revision and the JPEG's
+SHA-256 before displaying the image. Use the selected HTTPS Home entry or
+localhost for the browser test. Unavailable and denied archives are
+displayed as such. The page renders archive metadata with simulation marked
+explicitly and offers a download of the verified JPEG.
+
 ## Protected loopback contract
 
 An embedding service can initialize the fixture with

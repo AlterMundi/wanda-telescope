@@ -1,5 +1,7 @@
 "use client"
 
+import Link from "next/link"
+
 import { CameraControls } from "@/components/camera-controls"
 import { CapturePanel } from "@/components/capture-panel"
 import { ImagePreview } from "@/components/image-preview"
@@ -12,7 +14,7 @@ export default function HomePage() {
   return (
     <div className="flex min-h-screen flex-col bg-background text-foreground">
       <header className="border-b border-border bg-card/80 backdrop-blur">
-        <div className="mx-auto flex max-w-6xl items-center justify-between px-6 py-4">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-6 py-4">
           <div className="flex items-center gap-3">
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img src="/favicon.ico" alt="WANDA" width={32} height={32} className="rounded" />
@@ -20,6 +22,7 @@ export default function HomePage() {
               <h1 className="text-lg font-semibold">WANDA Telescope Control</h1>
             </div>
           </div>
+          <Link href="/observation" className="text-base text-primary hover:underline">Archived observation</Link>
         </div>
       </header>
 

@@ -1,0 +1,82 @@
+const endpoint = "/observation-data"
+const sha256 = /^[a-f0-9]{64}$/
+const observationId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/
+
+function dataObject(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("WANDA returned an invalid observation.")
+  }
+  return value as Record<string, unknown>
+}
+
+function measured(value: unknown) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null
+}
+
+async function readArchive(path: string, signal: AbortSignal) {
+  const response = await fetch(`${endpoint}/${path}`, { cache: "no-store", signal })
+  if (response.status === 401) throw new Error("Sign in through the authorized Home link to view this observation.")
+  if (response.status === 403) throw new Error("Your account does not have permission to view this observation.")
+  if (response.status === 404) throw new Error("No archived observation is available on this WANDA instance.")
+  if (!response.ok) throw new Error("The archive is temporarily unavailable.")
+  return response
+}
+
+async function digest(bytes: ArrayBuffer) {
+  const hash = await crypto.subtle.digest("SHA-256", bytes)
+  return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("")
+}
+
+export async function loadArchivedObservation(signal: AbortSignal) {
+  if (!window.isSecureContext || !crypto.subtle) {
+    throw new Error("Open WANDA through its secure address to verify an observation.")
+  }
+
+  const status = dataObject(dataObject(await (await readArchive("status", signal)).json()).data)
+  if (
+    status.schema !== "wanda.node-status/v1" || status.availability !== "archived" ||
+    status.camera_ready !== false || typeof status.observation_revision !== "string" ||
+    !sha256.test(status.observation_revision)
+  ) throw new Error("WANDA returned an invalid archive status.")
+  const revision = status.observation_revision
+  const manifest = await (await readArchive("latest.json", signal)).arrayBuffer()
+  if (await digest(manifest) !== revision) {
+    throw new Error("The selected observation changed. Refresh to load the current archive.")
+  }
+
+  const observation = dataObject(JSON.parse(new TextDecoder().decode(manifest)))
+  const image = dataObject(observation.image)
+  const provenance = dataObject(observation.provenance)
+  const { capture_id: capture, node_id: node, completed_at_utc: capturedAt } = observation
+  const { width_px: width, height_px: height, byte_count: bytes, sha256: imageDigest } = image
+  if (
+    observation.schema !== "wanda.observation/v1" || observation.state !== "completed" ||
+    typeof capture !== "string" || !observationId.test(capture) || capture !== status.latest_capture_id ||
+    typeof node !== "string" || !observationId.test(node) || node !== status.node_id ||
+    typeof capturedAt !== "string" || !Number.isFinite(Date.parse(capturedAt)) ||
+    !capturedAt.endsWith("Z") ||
+    (provenance.kind !== "physical" && provenance.kind !== "simulated") ||
+    status.mode !== (provenance.kind === "simulated" ? "fixture" : "recorded") ||
+    image.mime_type !== "image/jpeg" || image.path !== `media/${capture}.jpg` ||
+    typeof imageDigest !== "string" || !sha256.test(imageDigest) ||
+    typeof width !== "number" || !Number.isSafeInteger(width) || width <= 0 ||
+    typeof height !== "number" || !Number.isSafeInteger(height) || height <= 0
+  ) throw new Error("WANDA returned an invalid archive manifest.")
+
+  const jpeg = await (await readArchive(image.path, signal)).arrayBuffer()
+  if (jpeg.byteLength !== bytes || await digest(jpeg) !== imageDigest) {
+    throw new Error("The archived JPEG did not match its verified manifest.")
+  }
+  const field = observation.field_of_view == null ? null : dataObject(observation.field_of_view)
+  const horizontal = measured(field?.horizontal_deg)
+  const vertical = measured(field?.vertical_deg)
+  return {
+    capture, node, capturedAt, width, height, revision, imageDigest,
+    jpeg: new Blob([jpeg], { type: "image/jpeg" }),
+    simulated: provenance.kind === "simulated",
+    lens: typeof provenance.lens === "string" ? provenance.lens : null,
+    exposure: measured(observation.exposure_us),
+    gain: measured(observation.analogue_gain),
+    fieldOfView: horizontal !== null && vertical !== null ? `${horizontal}° × ${vertical}°` : null,
+  }
+}
