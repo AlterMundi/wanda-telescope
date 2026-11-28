@@ -213,6 +213,9 @@ reports incomplete evidence or an exposure outside the larger of 1 ms or
 1% of the requested value. Exit 1 means invalid input or a failure writing
 the report. Review the actual sky image, timing provenance and measured
 coverage before choosing a bundle as the startup observation.
+To repeat the selected exposure remotely on the same camera and image mode,
+use the [first-light binding](OBSERVATION_CONTRACT.md#bind-the-archive-to-a-running-wanda-node)
+in the private node configuration.
 
 ### Record a matched dark control
 

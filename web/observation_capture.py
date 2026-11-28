@@ -13,7 +13,7 @@ from uuid import uuid4
 from flask import g, request
 from PIL import Image
 
-from camera.pi_still import PiStillBusy, PiStillProfileMismatch
+from camera.pi_still import PiStillBusy, PiStillOpticsMismatch, PiStillProfileMismatch
 from dev_tools.export_pi_observation import export_pi_observation
 from utils.observation import CAPTURE_REQUEST_ID, OBSERVATORY_PREFIX, SHA256_HEX
 from utils.observation_files import MAX_MANIFEST_BYTES, load_archive, read_archive_file
@@ -28,6 +28,7 @@ CAPTURE_REFUSALS = {
     "closed_unverified": ("CAPTURE_CLOSED_UNVERIFIED", "A local review closed the request without a verified observation"),
     "profile_unavailable": ("CAPTURE_PROFILE_UNAVAILABLE", "The selected camera mode could not apply the capture profile"),
     "profile_readback_failed": ("CAPTURE_PROFILE_READBACK_FAILED", "The still did not verify the selected exposure and gain"),
+    "optics_readback_failed": ("CAPTURE_OPTICS_READBACK_FAILED", "The saved still did not match the selected imaging profile"),
 }
 logger = logging.getLogger(__name__)
 
@@ -171,6 +172,8 @@ class CaptureJournal:
                     return self._remember(token, {"state": "camera_busy"}), created
                 except PiStillProfileMismatch as error:
                     return self._remember(token, {"state": error.stage}), created
+                except PiStillOpticsMismatch:
+                    return self._remember(token, {"state": "optics_readback_failed"}), created
             return self._finish(token, workspace / "observation", node, request_id), created
         except FileNotFoundError:
             if created:
@@ -276,7 +279,7 @@ class CaptureJournal:
                 })
 
 
-def pi_still_recorder(camera, source, *, still_profile=None):
+def pi_still_recorder(camera, source, *, still_profile=None, expected_optics=None):
     """Adapt the owning Pi camera instance to the protected command service."""
     def record(workspace, node_id):
         image = workspace / "capture.jpg"
@@ -284,7 +287,9 @@ def pi_still_recorder(camera, source, *, still_profile=None):
         if not camera.capture_file_once(str(image), **options):
             raise OSError("The node did not record a still")
         bundle = workspace / "observation"
-        export_pi_observation(image, bundle, node_id=node_id, source=source, still_profile=still_profile)
+        export_pi_observation(
+            image, bundle, node_id=node_id, source=source, still_profile=still_profile, expected_optics=expected_optics,
+        )
 
     return record
 

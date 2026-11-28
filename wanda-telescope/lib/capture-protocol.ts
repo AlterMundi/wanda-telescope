@@ -38,6 +38,7 @@ const terminalMessages = {
   camera_busy: "The camera was busy. This request did not take a still.",
   profile_unavailable: "The selected camera mode could not apply the capture settings.",
   profile_readback_failed: "The saved still fell outside the selected capture settings.",
+  optics_readback_failed: "The saved still did not match the selected image mode or crop.",
   closed_unverified: "The node operator closed this request without a verified capture.",
 } as const
 

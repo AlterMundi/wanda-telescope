@@ -9,7 +9,9 @@ from pathlib import Path
 
 from PIL import Image
 
-from camera.pi_still import STILL_PRIVATE_PREFIX, PiStillProfileMismatch, pixel_vector, positive_gain, positive_integer
+from camera.pi_still import (
+    STILL_PRIVATE_PREFIX, PiStillOpticsMismatch, PiStillProfileMismatch, pixel_vector, positive_gain, positive_integer,
+)
 from utils.observation import OBSERVATION_ID, SHA256_HEX, manifest_bytes
 from utils.observation_files import read_archive_file
 
@@ -186,7 +188,7 @@ def read_verified_pi_still(jpeg):
     return local_record, record, image, image_bytes
 
 
-def export_pi_observation(jpeg, output, *, node_id, session_id=None, source, still_profile=None):
+def export_pi_observation(jpeg, output, *, node_id, session_id=None, source, still_profile=None, expected_optics=None):
     """Write one archival observation, with latest.json as the commit marker."""
     for label, key in (("node", node_id), ("session", session_id)):
         if label == "session" and key is None:
@@ -232,11 +234,16 @@ def export_pi_observation(jpeg, output, *, node_id, session_id=None, source, sti
     }
     imaging = record.get("pi_imaging")
     if imaging is not None:
+        observation["pi_imaging"] = imaging
+    if expected_optics is not None:
+        if optics_profile(observation) != expected_optics:
+            raise PiStillOpticsMismatch("The saved still differs from the selected sensor mode, crop, transform or image dimensions")
+    elif imaging is not None:
         validate_imaging(imaging)
+    if imaging is not None:
         model = imaging["sensor_model"]
         if not simulated and model is not None and model.casefold() != provenance["sensor"].casefold():
             raise ValueError("The selected sensor does not match the still evidence")
-        observation["pi_imaging"] = imaging
     if coverage is not None:
         verify_coverage(observation, coverage)
         provenance["coverage_report_sha256"] = source["coverage_report"]["sha256"]

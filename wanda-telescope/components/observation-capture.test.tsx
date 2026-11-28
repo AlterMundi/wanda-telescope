@@ -69,3 +69,22 @@ test("an explicit retry after a missing journal entry preserves the original pay
   expect(await screen.findByText("Capture saved")).toBeVisible()
   expect(JSON.parse(upstream.mock.calls[2][1].body)).toEqual(input)
 })
+
+test.each(["submit", "read"])("a mismatched imaging profile is terminal on %s", async (operation) => {
+  const user = userEvent.setup()
+  upstream.mockResolvedValueOnce(available())
+  if (operation === "submit") {
+    upstream.mockResolvedValueOnce(Response.json({ code: "CAPTURE_OPTICS_READBACK_FAILED" }, { status: 409 }))
+  } else {
+    sessionStorage.setItem(`wanda-capture:${node}:${scope}`, JSON.stringify(input))
+    upstream.mockResolvedValueOnce(Response.json({
+      success: true,
+      data: { ...input, schema: "wanda.capture-status/v1", state: "optics_readback_failed" },
+    }))
+  }
+  render(<ObservationCapture node={node} revision={revision} />)
+  await user.click(await screen.findByRole("button", { name: operation === "submit" ? "Capture still" : "Check status" }))
+  expect(await screen.findByText("The saved still did not match the selected image mode or crop.")).toBeVisible()
+  expect(screen.queryByRole("button", { name: "Retry same request" })).toBeNull()
+  expect(upstream.mock.calls.filter(call => call[1].method === "POST")).toHaveLength(operation === "submit" ? 1 : 0)
+})

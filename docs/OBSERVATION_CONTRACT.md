@@ -147,6 +147,7 @@ the following fields in the node's private JSON configuration.
 | `readers`, `capturers` | Arrays of exact human references selected by the node owner from the existing Home authority. The two grants are independent. Set `capturers` to `[]` for archive reads only. |
 | `journal`, `source` | With capture enabled, the private journal directory and the physical source information used for the baseline, as a JSON object. Use the opened Pi sensor's advertised model as `source.sensor`. |
 | `capture_profile` | The manual controls and tolerances selected from the measured first-light run. Use this optional policy for repeatable remote stills. |
+| `first_light` | Optional binding of the startup observation and protected capture to an exact physical first-light frame. |
 
 This example requests five seconds at 1.25× analogue gain. Replace the
 controls and tolerances with the qualified values for the installed sensor
@@ -166,8 +167,28 @@ and mode. Tolerances are absolute in microseconds and linear gain.
 The startup archive must contain same-frame exposure and gain inside that
 profile. WANDA applies the profile for each protected still and restores
 the regular preview settings afterward. The API command continues to take
-only the node, request ID and observed revision. When the profile is omitted,
-protected stills use the camera's current settings. [Picamera2 camera controls](https://datasheets.raspberrypi.com/camera/picamera2-manual.pdf)
+only the node, request ID and observed revision. Without a capture profile
+or first-light binding, protected stills use the camera's current settings.
+[Picamera2 camera controls](https://datasheets.raspberrypi.com/camera/picamera2-manual.pdf)
+
+To bind the capture to a verified first-light frame, set `first_light.run`
+to the absolute path of the private run directory. Set
+`first_light.report_sha256` to the SHA-256 of `first-light-report.json`
+and `first_light.capture_id` to the selected frame. Use that frame's
+verified observation as the startup bundle and revision. It needs a
+measured field of view and complete same-frame imaging metadata. The node
+rechecks the original still and its evidence, the opened libcamera ID and
+the startup still mode before admitting remote capture. The selected
+frame's measured exposure and gain become the remote targets. Set
+`capture_profile` with those same targets and the bench-verified
+tolerances, or omit it for an exact match.
+
+When the startup frame has complete imaging metadata, each saved remote
+still must match its sensor sampling, sensor crop, transform and JPEG
+dimensions before it can receive a completed receipt. A mismatch leaves
+the still and its metadata in the local journal workspace for diagnosis.
+The operator-supplied optics setup identifies the lens and field
+calibration. Hold that physical setup fixed across the selected captures.
 
 For a fixed node on Raspberry Pi OS Trixie, build on the
 [first-light system packages](PI_FIRST_LIGHT.md#use-the-system-camera-packages).
@@ -392,6 +413,7 @@ of these states.
 | `camera_busy` | The earlier request ended in a known local busy refusal. |
 | `profile_unavailable` | The configured controls could not satisfy the selected capture profile before exposure. |
 | `profile_readback_failed` | A local still was saved without verifying the selected exposure and gain. |
+| `optics_readback_failed` | A local still was saved with a different or incomplete imaging profile. |
 | `closed_unverified` | A local review closed the earlier request and kept its review details private. |
 
 Status reads use the journal in read-only mode and share no capture token

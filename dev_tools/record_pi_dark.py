@@ -20,9 +20,12 @@ MAX_REPORT_BYTES = 64 * 1024
 FRAME_BUNDLE = re.compile(r"observations/(image_[0-9]{4})")
 
 
-def select_light(run, capture_id):
+def select_light(run, capture_id, *, report_sha256=None):
     run = Path(run).resolve(strict=True)
     raw = read_archive_file(run / LIGHT_REPORT, MAX_REPORT_BYTES)
+    digest = sha256(raw).hexdigest()
+    if report_sha256 is not None and digest != report_sha256:
+        raise ValueError("The first-light report does not match the selected SHA-256")
     report = load_object(raw, "WANDA first-light report")
     session, node = report["session_id"], report["node_id"]
     camera_id, sensor = report["opened_camera_id"], report["opened_sensor_model"]
@@ -59,7 +62,7 @@ def select_light(run, capture_id):
     if profile is None or profile["pi_imaging"]["sensor_model"].casefold() != sensor.casefold():
         raise ValueError("The selected light needs complete same-frame sensor mode, crop and transform")
     return {
-        "first_light_report_sha256": sha256(raw).hexdigest(), "session_verified": report["session_verified"],
+        "first_light_report_sha256": digest, "session_verified": report["session_verified"],
         "node_id": node, "capture_id": capture_id, "manifest_sha256": revision,
         "image_sha256": light["image"]["sha256"], "completed_at_utc": light["completed_at_utc"],
         "camera_id": camera_id, "sensor": sensor, "optics": profile,

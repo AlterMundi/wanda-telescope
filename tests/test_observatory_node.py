@@ -12,9 +12,12 @@ import pytest
 from camera.pi_still import save_still_evidence
 from dev_tools.export_pi_observation import export_pi_observation
 from dev_tools.probe_onstepx import publish_snapshot, read_controller
+from dev_tools.run_pi_first_light import REPORT_NAME
 from tests.test_fixed_fov import IMAGING, NODE as OPTICS_NODE, surveyed_optics
 from tests.test_onstepx_probe import STATIONARY_REPLIES, TestPort
 from tests.test_pi_still_evidence import stub_pi_camera
+from tests.test_record_pi_dark import dark_request
+from tests.test_run_pi_first_light import MODE, NODE as LIGHT_NODE, SOURCE as LIGHT_SOURCE, pi, run
 from utils.observation import OBSERVATORY_PREFIX, manifest_bytes
 from web import mount_readback, observation_home
 from web.mount_readback import MOUNT_READBACK_PATH
@@ -387,6 +390,99 @@ def test_protected_capture_preserves_the_qualified_coverage_reference(tmp_path, 
     assert frame["capture_id"] == receipt["capture_id"]
     assert frame["provenance"]["coverage_report_sha256"] == source["coverage_report"]["sha256"]
     assert frame["field_of_view"] == coverage["field_of_view"]
+
+
+@pytest.fixture
+def qualified_light(tmp_path, pi):
+    backend, hardware = pi
+    night, report = run(tmp_path, pi, camera_factory=lambda directory: backend(str(directory), still_mode=MODE))
+    light = report["frames"][1]
+    assert report["session_verified"]
+    camera = backend(str(tmp_path), still_mode=MODE)
+    camera.initialize()
+    config = tmp_path / "first-light-config.json"
+    settings = {
+        "node_id": LIGHT_NODE, "bundle": str(night / light["bundle"]), "revision": light["manifest_sha256"],
+        "home_origin": ORIGIN, "readers": [READ], "capturers": [CAPTURE], "source": LIGHT_SOURCE,
+        "journal": str(tmp_path / "qualified-journal"),
+        "first_light": {
+            "run": str(night), "capture_id": light["capture_id"], "report_sha256": sha256((night / REPORT_NAME).read_bytes()).hexdigest(),
+        },
+    }
+    config.write_bytes(manifest_bytes(settings))
+    return config, settings, camera, hardware, light
+
+
+@pytest.mark.parametrize("mismatch", (None, "crop", "missing_crop", "dimensions"))
+def test_remote_still_matches_the_exact_first_light_frame(qualified_light, home, mismatch):
+    path, settings, camera, hardware, light = qualified_light
+    changes = {"crop": (4, 0, 92, 48), "missing_crop": None}
+    frame = dark_request(hardware, **({"ScalerCrop": changes[mismatch]} if mismatch in changes else {}))
+    frame.make_array.return_value = np.full((12, 22 if mismatch == "dimensions" else 24, 3), 61, dtype=np.uint8)
+    client = create_configured_observatory(path, camera).test_client()
+    client.set_cookie("__Host-home", CAPTURE_COOKIE)
+    body = {"node_id": LIGHT_NODE, "request_id": "repeat-first-light", "observed_revision": settings["revision"]}
+    headers = {"Origin": ORIGIN}
+    response = client.post(CAPTURE_PATH, json=body, headers=headers)
+
+    restarted = create_configured_observatory(path, camera).test_client()
+    restarted.set_cookie("__Host-home", CAPTURE_COOKIE)
+    replay = restarted.post(CAPTURE_PATH, json=body, headers=headers)
+    status = restarted.get(CAPTURE_PATH, query_string={
+        "request_id": body["request_id"], "observed_revision": body["observed_revision"],
+    }).get_json()["data"]
+    assert response.get_json() == replay.get_json()
+    assert hardware.capture_request.call_count == 3
+    frame.release.assert_called_once_with()
+    journal_path = path.parent / "qualified-journal"
+    journal = CaptureJournal(journal_path)
+    assert journal.pending(LIGHT_NODE) == []
+    private_record, = journal_path.glob("*/.wanda-frame-capture.jpg.json")
+    evidence = json.loads(private_record.read_bytes())
+    assert evidence["requested"]["exposure_us"] == light["exposure_us"]
+    assert evidence["requested"]["analogue_gain"] == light["analogue_gain"]
+    if mismatch is None:
+        assert (response.status_code, replay.status_code, status["state"]) == (201, 200, "completed")
+        receipt = response.get_json()["data"]
+        journal.select_archive(LIGHT_NODE, receipt["observation_revision"], expected=None, provenance="physical")
+        client.set_cookie("__Host-home", READER_COOKIE)
+        observation = client.get(OBSERVATORY_PREFIX + "/latest.json").get_json()
+        assert observation["pi_imaging"] == light["pi_imaging"]
+        assert observation["field_of_view"] == LIGHT_SOURCE["field_of_view"]
+    else:
+        assert (response.status_code, replay.status_code, status["state"]) == (409, 409, "optics_readback_failed")
+        assert response.get_json()["code"] == "CAPTURE_OPTICS_READBACK_FAILED"
+        assert private_record.with_name("capture.jpg").is_file()
+        assert not list(journal_path.glob("*/observation/latest.json"))
+        assert journal.selected_archive(LIGHT_NODE) is None
+
+
+@pytest.mark.parametrize(("case", "message"), [
+    ("digest", "report does not match the selected SHA-256"),
+    ("different_frame", "match the startup observation"),
+    ("camera_id", "opened Pi camera ID"),
+    ("implicit_mode", "exact still mode"),
+    ("shifted_setpoint", "measured first-light exposure and gain"),
+])
+def test_incompatible_first_light_binding_does_not_open_a_remote_capture_journal(qualified_light, case, message):
+    path, settings, camera, hardware, light = qualified_light
+    if case == "digest":
+        settings["first_light"]["report_sha256"] = "1" * 64
+    elif case == "different_frame":
+        report = json.loads((path.parent / "run" / REPORT_NAME).read_bytes())
+        settings["first_light"]["capture_id"] = report["frames"][0]["capture_id"]
+    elif case == "camera_id":
+        hardware.camera.id = "/fixture/identical-sensor-other-port"
+    elif case == "implicit_mode":
+        camera.selected_still_mode = None
+    else:
+        settings["capture_profile"] = {"exposure_us": light["exposure_us"] + 100, "analogue_gain": light["analogue_gain"],
+                                       "exposure_tolerance_us": 1_000, "analogue_gain_tolerance": 0.02}
+    path.write_bytes(manifest_bytes(settings))
+    with pytest.raises(ValueError, match=message):
+        create_configured_observatory(path, camera)
+    assert hardware.capture_request.call_count == 2
+    assert not (path.parent / "qualified-journal").exists()
 
 
 def test_normal_launcher_attaches_the_api_to_its_camera(selected, home, monkeypatch):

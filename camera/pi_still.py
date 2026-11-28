@@ -24,6 +24,10 @@ class PiStillModeMismatch(ValueError):
     """The Pi could not deliver the exact selected sensor sampling."""
 
 
+class PiStillOpticsMismatch(ValueError):
+    """The saved still differs from the startup observation's optical profile."""
+
+
 class PiStillProfileMismatch(ValueError):
     """The configured controls or the saved frame fell outside the selected profile."""
 
