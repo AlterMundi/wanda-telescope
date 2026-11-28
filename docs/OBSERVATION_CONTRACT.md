@@ -15,7 +15,8 @@ the complete directory at a revision pinned by Git.
 Resolve every `image.path` relative to the bundle directory or HTTP API base.
 All images are JPEG. `byte_count` and `sha256` describe the exact bytes at
 that path. Image dimensions are decoded pixels. `started_at_utc` and
-`completed_at_utc` are UTC ISO 8601 timestamps. `exposure_us` is an exposure
+`completed_at_utc` use UTC ISO 8601. In an archived Pi still the start is
+null when the sensor wall-clock is absent. `exposure_us` is an exposure
 duration in microseconds and `analogue_gain` is a linear multiplier.
 `session_id` is nullable for a standalone capture.
 
@@ -61,6 +62,27 @@ belong to the later physical adapter.
 Regenerate into a new directory with `--export <directory>`. The committed
 manifest and assets are the byte-level reference because encoder builds can
 produce different JPEGs from the same pixels.
+
+## Archived Pi observation
+
+The [Pi first-light bench](PI_FIRST_LIGHT.md) can export a chosen JPEG and
+its local capture record to a new private directory. It writes `status.json`,
+`latest.json` and the exact JPEG. The completed manifest is committed last.
+The capture ID is the SHA-256 of the capture record prefixed by `pi-`.
+Re-exporting the same record under the same node preserves identity.
+
+Archived status reports `camera_ready: false`. The record establishes a
+completed still, with no preview and no current session progress. In this
+archive, completion time is node receipt UTC. A recorded libcamera wall
+clock can supply exposure start. The source information also identifies
+sensor, lens and clock source as reported by the operator. Optional measured
+field of view gives the horizontal and vertical extents and method.
+`orientation.sky_solution` remains null until there is a sky calibration.
+
+Simulated exports carry explicit fixture provenance and the existing
+`fixture` status mode. Physical exports use `recorded` mode and require a
+reader that admits the physical node and its private media. The current
+Holodeck fixture reader qualifies the simulated contract.
 
 ## Protected loopback contract
 

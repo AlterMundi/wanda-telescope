@@ -95,6 +95,25 @@ does not establish measured settings.
 [Picamera2 request documentation](https://github.com/raspberrypi/picamera2/blob/main/picamera2/request.py)
 · [libcamera controls](https://docs.libcamera.org/master/internal-api/namespacelibcamera_1_1controls.html)
 
+## Export one observation locally
+
+Create a local source information JSON object with `kind: "physical"` and
+the identified `sensor`, `lens` and `clock_source` only after verifying that
+unit. Optionally include `field_of_view` with numeric `horizontal_deg` and
+`vertical_deg` and a `method` string describing the measurement. Set
+`mirrored` if the stored image is mirrored. For simulated trials use
+`{"kind":"simulated","fixture_id":"pi-export-trial"}`.
+
+```sh
+python -m dev_tools.export_pi_observation /path/to/image_0001.jpg /path/to/new-local-bundle \
+    --node-id wanda-fixed-01 --session-id first-light --source-info /path/to/local-source.json
+```
+
+The command checks the JPEG against its adjacent evidence record and stores
+the unchanged image bytes with the [observation manifest](OBSERVATION_CONTRACT.md#archived-pi-observation).
+Keep the bundle outside source control and use the selected private route
+for any actual handoff.
+
 ## Qualify a lens and choose the enclosure
 
 Start with the widest compatible lens available. Record its markings, mount

@@ -18,6 +18,7 @@ import config
 from camera.implementations.mock_camera import MockCamera
 from dev_tools.wanda_motion import MotionConflict, SimulatedMountControl
 from mount.equatorial_bench import finite_number
+from utils.observation import manifest_bytes
 from web.api_responses import error_response, success_response
 from web.app import WandaApp
 from web.observation_access import protect_observations
@@ -73,10 +74,6 @@ def image_ref(name, contents):
         "sha256": hashlib.sha256(contents).hexdigest(),
         "byte_count": len(contents),
     }
-
-
-def manifest_bytes(data):
-    return (json.dumps(data, sort_keys=True, indent=2) + "\n").encode()
 
 
 def observation_revision(observation):
