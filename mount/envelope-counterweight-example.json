@@ -1,0 +1,19 @@
+{
+  "geometry_provenance": "simulated",
+  "pole_elevation_deg": 31.5,
+  "pivot_height_mm": 390,
+  "base_mm": [220, 220, 20],
+  "pier_mm": [38, 170],
+  "head_envelope_mm": [78, 92, 115],
+  "head_offset_mm": 120,
+  "counterweight_mm": [24, 35, 105],
+  "counterweight_adjustment": {
+    "center_range_mm": [82, 130],
+    "shaft_radius_mm": 6,
+    "shaft_span_mm": [40, 160]
+  },
+  "ra_range_deg": [-100, 100],
+  "dec_range_deg": [-90, 90],
+  "sample_step_deg": 10,
+  "minimum_clearance_mm": 10
+}

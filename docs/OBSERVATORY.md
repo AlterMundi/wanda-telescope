@@ -165,6 +165,33 @@ The baseline calculation covers the camera and counterweight against the
 base and pier. Extend it with measured housings, cables and nearby obstacles
 for the selected assembly. A STEP envelope is a clearance study.
 
+### Include the counterweight shaft and full adjustment
+
+Measure the counterweight's outside radius and total axial length. Record
+the installed center in `counterweight_mm` and the usable center range in
+`counterweight_adjustment.center_range_mm`. All arm distances are positive
+along −X from the intersection of the RA and DEC axes. Set
+`shaft_radius_mm` and `shaft_span_mm` inside `counterweight_adjustment`
+for the straight shaft section. Include protruding stops, fasteners and
+other nearby obstacles as separately named envelopes when present.
+
+```sh
+python -m mount.envelope mount/envelope-counterweight-example.json \
+  --step /tmp/wanda-counterweight-envelope.step
+```
+
+The simulated [adjustment example](../mount/envelope-counterweight-example.json)
+models the full volume occupied by the outside of the counterweight as
+its center slides across the selected range. The complete weight length
+must fit on the shaft at either end of the adjustment. The sweep checks
+the shaft and swept weight against the base, pier and pointing head.
+Add explicit clearance pairs for cables, nearby mounts or any other
+obstacles. The shaft and weight share an intended contact region.
+The STEP includes both envelope solids at the closest sampled axis pose.
+Their dimensions describe occupied space. Fastener access, retention,
+and the load and holding margin at the chosen balance point still need
+physical measurements. [build123d STEP exchange](https://build123d.readthedocs.io/en/latest/how_to/import_export.html#exchange-a-model-with-another-cad-system)
+
 ### Check cables and drive housings through the sweep
 
 Use `additional_envelopes` to describe reserved rectangular volumes and
@@ -232,6 +259,9 @@ counterweight arm for balancing the home-frame X moment. Check that any
 new arm lies inside the real counterweight travel and rerun the clearance
 model with that arm. Off-axis mass can leave a residual torque, and a
 balanced mount still carries the weight of both moving assemblies.
+If a clearance report covers adjustable counterweight positions, use the
+measured installed center for the load calculation and repeat the holding
+check after changing it.
 
 For a holding trial, enter the same `assembly_id` in the load and stop
 trials. Use a passing travel report for the exact envelope and the same

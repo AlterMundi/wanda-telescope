@@ -1,5 +1,6 @@
 from importlib.util import find_spec
 import json
+from math import pi
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import SkipTest, TestCase
@@ -14,6 +15,7 @@ from mount.envelope import check_envelope
 
 PARAMETERS = Path(__file__).resolve().parents[1] / "mount" / "envelope-example.json"
 CABLE_TRIAL = PARAMETERS.with_name("envelope-clearance-example.json")
+COUNTERWEIGHT_TRIAL = PARAMETERS.with_name("envelope-counterweight-example.json")
 
 
 def pair_result(result, first, second):
@@ -86,3 +88,48 @@ class MountEnvelopeTests(TestCase):
         parameters = {**json.loads(CABLE_TRIAL.read_text()), "additional_pairs": [["head-cable", "pier"]]}
         with self.assertRaisesRegex(ValueError, "needs an explicit clearance pair"):
             check_envelope(parameters)
+
+    def test_exports_a_checked_shaft_and_the_full_counterweight_adjustment_to_step(self):
+        parameters = json.loads(COUNTERWEIGHT_TRIAL.read_bytes())
+        with TemporaryDirectory() as directory:
+            step = Path(directory) / "adjustment.step"
+            report = check_envelope(parameters, step)
+            assembly = import_step(step)
+            solids = assembly.solids()
+            self.assertEqual(len(solids), 5)
+            self.assertTrue(all(solid.is_valid and solid.volume > 0 for solid in solids))
+            volumes = sorted(solid.volume for solid in solids)
+            self.assertAlmostEqual(volumes[0], pi * 6**2 * 120, places=4)
+            self.assertAlmostEqual(volumes[1], pi * 24**2 * 83, places=4)
+        self.assertTrue(report["continuous_clearance_pass"])
+        self.assertEqual(report["counterweight_adjustment"]["occupied_arm_span_mm"], [64.5, 147.5])
+        self.assertEqual(report["counterweight_adjustment"]["nominal_center_mm"], 105)
+        self.assertGreater(pair_result(report, "head", "counterweight-shaft")["continuous_lower_bound_mm"], 10)
+
+    def test_cleared_nominal_weight_hides_interference_at_the_outer_adjustment(self):
+        parameters = json.loads(COUNTERWEIGHT_TRIAL.read_bytes())
+        parameters.update(ra_range_deg=[-1, 1], dec_range_deg=[-1, 1], sample_step_deg=0.5)
+        parameters["additional_envelopes"] = [
+            {"id": "fixture-wall", "attachment": "world", "size_mm": [6, 6, 6], "center_mm": [-141, 23, 390]},
+        ]
+        parameters["additional_pairs"] = [["counterweight", "fixture-wall"]]
+        nominal = {key: value for key, value in parameters.items() if key != "counterweight_adjustment"}
+        self.assertTrue(check_envelope(nominal)["continuous_clearance_pass"])
+
+        parameters["additional_pairs"].append(["counterweight-shaft", "fixture-wall"])
+        adjusted = check_envelope(parameters)
+        self.assertFalse(adjusted["continuous_clearance_pass"])
+        self.assertEqual(pair_result(adjusted, "counterweight", "fixture-wall")["sample_clearance_mm"], 0)
+        self.assertGreater(pair_result(adjusted, "counterweight-shaft", "fixture-wall")["continuous_lower_bound_mm"], 10)
+
+        parameters["additional_envelopes"][0]["center_mm"] = [-157, 0, 390]
+        shaft_only = check_envelope(parameters)
+        self.assertEqual(pair_result(shaft_only, "counterweight-shaft", "fixture-wall")["sample_clearance_mm"], 0)
+        self.assertGreater(pair_result(shaft_only, "counterweight", "fixture-wall")["sample_clearance_mm"], 0)
+
+    def test_rejects_adjustment_that_cannot_contain_the_installed_weight(self):
+        parameters = json.loads(COUNTERWEIGHT_TRIAL.read_bytes())
+        with self.assertRaisesRegex(ValueError, "nominal counterweight center"):
+            check_envelope({**parameters, "counterweight_mm": [24, 35, 75]})
+        with self.assertRaisesRegex(ValueError, "full counterweight must stay within the shaft"):
+            check_envelope({**parameters, "counterweight_mm": [24, 65, 105]})

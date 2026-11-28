@@ -13,6 +13,10 @@ from build123d import Align, Axis, Box, Compound, Cylinder, Shape, export_step, 
 REPORT_RESOLUTION_MM = 0.001
 PART_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 BASE_PAIRS = (("head", "base"), ("head", "pier"), ("counterweight", "base"), ("counterweight", "pier"))
+ADJUSTMENT_PAIRS = (
+    ("counterweight-shaft", "base"), ("counterweight-shaft", "pier"),
+    ("head", "counterweight"), ("head", "counterweight-shaft"),
+)
 
 
 @dataclass(frozen=True)
@@ -51,7 +55,42 @@ def box_envelope(size, center, attachment):
     return EnvelopePart(solid, attachment, math.hypot(x, dec_radius or y), dec_radius)
 
 
-def add_envelopes(parts, parameters):
+def counterweight_envelope(radius, arm_span):
+    inner, outer = arm_span
+    center = -(inner + outer) / 2
+    solid = Cylinder(radius, outer - inner).rotate(Axis.Y, 90).translate((center, 0, 0))
+    return EnvelopePart(solid, "ra", math.hypot(max(abs(inner), abs(outer)), radius))
+
+
+def counterweight_parts(parameters):
+    radius, length, nominal = parameters["counterweight_mm"]
+    half_length = length / 2
+    adjustment = parameters.get("counterweight_adjustment")
+    if adjustment is None:
+        return {"counterweight": counterweight_envelope(radius, (nominal - half_length, nominal + half_length))}, None
+    if not isinstance(adjustment, dict) or set(adjustment) != {"center_range_mm", "shaft_radius_mm", "shaft_span_mm"}:
+        raise ValueError("Select the counterweight center range, shaft radius and shaft span")
+    center_range, shaft_span = adjustment["center_range_mm"], adjustment["shaft_span_mm"]
+    for span in (center_range, shaft_span):
+        if (not isinstance(span, list) or len(span) != 2
+                or not all(type(value) in (int, float) and math.isfinite(value) for value in span)
+                or not 0 < span[0] < span[1]):
+            raise ValueError("Counterweight and shaft ranges must increase away from the axis intersection")
+    shaft_radius = adjustment["shaft_radius_mm"]
+    if type(shaft_radius) not in (int, float) or not math.isfinite(shaft_radius) or not 0 < shaft_radius < radius:
+        raise ValueError("The shaft radius must be positive and smaller than the counterweight radius")
+    if not center_range[0] <= nominal <= center_range[1]:
+        raise ValueError("The nominal counterweight center must stay within the selected adjustment range")
+    occupied = [center_range[0] - half_length, center_range[1] + half_length]
+    if not shaft_span[0] <= occupied[0] < occupied[1] <= shaft_span[1]:
+        raise ValueError("The full counterweight must stay within the shaft at both adjustment endpoints")
+    return {
+        "counterweight": counterweight_envelope(radius, occupied),
+        "counterweight-shaft": counterweight_envelope(shaft_radius, shaft_span),
+    }, {**adjustment, "nominal_center_mm": nominal, "occupied_arm_span_mm": occupied}
+
+
+def add_envelopes(parts, parameters, base_pairs):
     extra = parameters.get("additional_envelopes", [])
     extra_pairs = parameters.get("additional_pairs", [])
     if not isinstance(extra, list) or not isinstance(extra_pairs, list):
@@ -68,7 +107,7 @@ def add_envelopes(parts, parameters):
         parts[name] = box_envelope(item["size_mm"], item["center_mm"], attachment)
         added.add(name)
 
-    pairs = list(BASE_PAIRS)
+    pairs = list(base_pairs)
     seen = {frozenset(pair) for pair in pairs}
     checked = set()
     for pair in extra_pairs:
@@ -150,14 +189,14 @@ def check_envelope(parameters, step_path=None):
     base = Box(base_width, base_depth, base_height, align=(Align.CENTER, Align.CENTER, Align.MIN))
     pier = Cylinder(pier_radius, pier_top - base_height, align=(Align.CENTER, Align.CENTER, Align.MIN))
     pier = pier.translate((0, 0, base_height))
-    weight = Cylinder(weight_radius, weight_length).rotate(Axis.Y, 90).translate((-weight_offset, 0, 0))
+    weight_parts, adjustment = counterweight_parts(parameters)
     parts = {
         "base": EnvelopePart(base, "world"),
         "pier": EnvelopePart(pier, "world"),
         "head": box_envelope(head_size, (head_offset, 0, 0), "dec"),
-        "counterweight": EnvelopePart(weight, "ra", math.hypot(weight_offset + weight_length / 2, weight_radius)),
+        **weight_parts,
     }
-    pairs = add_envelopes(parts, parameters)
+    pairs = add_envelopes(parts, parameters, BASE_PAIRS + (ADJUSTMENT_PAIRS if adjustment is not None else ()))
 
     def orient(shape, ra):
         return shape.rotate(Axis.Z, ra).rotate(Axis.X, tilt - 90).translate((0, 0, pivot_z))
@@ -170,7 +209,12 @@ def check_envelope(parameters, step_path=None):
     reported_bound = round_lower_bound(tightest_bound)
 
     if step_path:
-        labels = {"base": "Base", "pier": "Pier", "head": "Head envelope", "counterweight": "Counterweight envelope"}
+        labels = {
+            "base": "Base", "pier": "Pier", "head": "Head envelope", "counterweight": "Counterweight envelope",
+            "counterweight-shaft": "Counterweight shaft envelope",
+        }
+        if adjustment is not None:
+            labels["counterweight"] = "Counterweight adjustment envelope"
         shapes = []
         for name, part in parts.items():
             shape = part.solid if part.attachment == "world" else orient(part.home_in_carrier(dec), ra)
@@ -193,6 +237,7 @@ def check_envelope(parameters, step_path=None):
         "continuous_clearance_limiting_part": limiting_pair[0],
         "continuous_clearance_limiting_pair": list(limiting_pair),
         "continuous_clearance_pass": reported_bound >= minimum,
+        **({"counterweight_adjustment": adjustment} if adjustment is not None else {}),
         "pair_results": [
             {"pair": list(pair), "sample_clearance_mm": round(distance, 3),
              "pose_deg": {"ra": pose[0], "dec": pose[1]},
