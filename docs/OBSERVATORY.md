@@ -137,11 +137,42 @@ cases with `python -m unittest tests.test_mount_envelope` in the CAD environment
 In JSON, `clearance_pass` reports the sampled result and
 `continuous_clearance_pass` reports the full-range result.
 
-The calculation covers the camera and counterweight envelopes against the
-base and pier. The model omits the drive housings, transmission and cable
-sweep. Include the measured hardware, full cable sweep and hard stops
-before using the ranges for a physical trial. A STEP envelope is a
-clearance study.
+The baseline calculation covers the camera and counterweight against the
+base and pier. Extend it with measured housings, cables and nearby obstacles
+for the selected assembly. A STEP envelope is a clearance study.
+
+### Check cables and drive housings through the sweep
+
+Use `additional_envelopes` to describe reserved rectangular volumes and
+`additional_pairs` to name the components that need separation. The
+[clearance example](../mount/envelope-clearance-example.json) deliberately
+places a cable on an interfering path. Its dimensions are simulated. Use
+`geometry_provenance` to record whether the input uses measurements.
+
+Each envelope takes a unique `id`, an `attachment`, `center_mm` and
+`size_mm`. For `world`, measure XYZ with the origin at the bottom center of
+the base. For `ra` or `dec`, measure at mechanical home in the untilted
+carrier frame, with the origin at the axis intersection and the head on +X.
+An RA-attached part follows RA alone. A DEC-attached part follows both axes.
+
+Each additional envelope needs at least one explicit pair. Record the pairs
+that matter around connectors, drives and the structure. An attachment or
+other intended contact can be kept out of the pair list while checking its
+neighbors. For a flexible cable, use a volume that contains the measured
+loop throughout the travel in its chosen frame. Check the actual cable bend
+and connector strain separately.
+
+```sh
+python -m mount.envelope mount/envelope-clearance-example.json --step /tmp/wanda-closest-pose.step
+```
+
+The report separates sampled clearance and the continuous lower bound for
+each pair. For an RA-attached housing against a DEC-attached cable, their
+shared RA rotation leaves the gap unchanged. The bound uses the relative
+DEC travel only. Contact and overlapping solids have zero clearance, even
+when one volume fully contains the other. Reopen the STEP at the closest
+sampled pose to inspect all selected volumes. The report includes the input
+hash for the bench record.
 
 ### Screen mount loads and counterweight placement
 

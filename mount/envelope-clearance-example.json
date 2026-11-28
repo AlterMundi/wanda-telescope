@@ -1,0 +1,42 @@
+{
+  "geometry_provenance": "simulated",
+  "pole_elevation_deg": 31.5,
+  "pivot_height_mm": 390,
+  "base_mm": [220, 220, 20],
+  "pier_mm": [38, 170],
+  "head_envelope_mm": [78, 92, 115],
+  "head_offset_mm": 120,
+  "counterweight_mm": [24, 35, 105],
+  "ra_range_deg": [-10, 10],
+  "dec_range_deg": [0, 180],
+  "sample_step_deg": 15,
+  "minimum_clearance_mm": 10,
+  "additional_envelopes": [
+    {
+      "id": "head-cable",
+      "attachment": "dec",
+      "center_mm": [120, 95, 0],
+      "size_mm": [12, 10, 10]
+    },
+    {
+      "id": "dec-drive-housing",
+      "attachment": "ra",
+      "center_mm": [120, 0, 95],
+      "size_mm": [18, 14, 14]
+    },
+    {
+      "id": "fixed-cable-guide",
+      "attachment": "world",
+      "center_mm": [260, 0, 340],
+      "size_mm": [35, 32, 46]
+    }
+  ],
+  "additional_pairs": [
+    ["head-cable", "dec-drive-housing"],
+    ["head-cable", "fixed-cable-guide"],
+    ["head", "dec-drive-housing"],
+    ["head", "fixed-cable-guide"],
+    ["counterweight", "fixed-cable-guide"],
+    ["dec-drive-housing", "pier"]
+  ]
+}

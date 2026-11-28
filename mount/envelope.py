@@ -1,13 +1,29 @@
 """Bound clearance over a German equatorial mount envelope and optionally export STEP."""
 import argparse
+from dataclasses import dataclass
+from hashlib import sha256
 import json
 import math
 from pathlib import Path
+import re
 
-from build123d import Align, Axis, Box, Compound, Cylinder, export_step, import_step
+from build123d import Align, Axis, Box, Compound, Cylinder, Shape, export_step, import_step
 
 
 REPORT_RESOLUTION_MM = 0.001
+PART_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+BASE_PAIRS = (("head", "base"), ("head", "pier"), ("counterweight", "base"), ("counterweight", "pier"))
+
+
+@dataclass(frozen=True)
+class EnvelopePart:
+    solid: Shape
+    attachment: str
+    ra_radius: float = 0
+    dec_radius: float = 0
+
+    def home_in_carrier(self, dec):
+        return self.solid.rotate(Axis.X, dec) if self.attachment == "dec" else self.solid
 
 
 def sample_angles(bounds, max_step):
@@ -22,23 +38,97 @@ def half_grid_step_radians(angles):
     return math.radians(max(end - start for start, end in zip(angles, angles[1:])) / 2)
 
 
-def part_motion_bounds(head_size, head_offset, weight, ra_angles, dec_angles):
-    # Use the arc length as an upper bound on the travel of any material point
-    # from the closest grid pose. For the head, sum the DEC and RA contributions.
-    ra_delta = half_grid_step_radians(ra_angles)
-    dec_delta = half_grid_step_radians(dec_angles)
-    half_x, half_y, half_z = (dimension / 2 for dimension in head_size)
-    head_dec_radius = math.hypot(half_y, half_z)
-    head_ra_radius = math.hypot(head_offset + half_x, head_dec_radius)
-    weight_radius, weight_length, weight_offset = weight
-    weight_ra_radius = math.hypot(weight_offset + weight_length / 2, weight_radius)
-    return {
-        "head": ra_delta * head_ra_radius + dec_delta * head_dec_radius,
-        "counterweight": ra_delta * weight_ra_radius,
-    }
+def box_envelope(size, center, attachment):
+    if not all(isinstance(vector, (list, tuple)) and len(vector) == 3 for vector in (size, center)) or not all(
+        type(value) in (int, float) and math.isfinite(value) for value in (*size, *center)
+    ) or not all(value > 0 for value in size):
+        raise ValueError("Envelope boxes need positive XYZ sizes and a finite XYZ center")
+    solid = Box(*size).translate(tuple(center))
+    if attachment == "world":
+        return EnvelopePart(solid, attachment)
+    x, y, z = (abs(position) + width / 2 for position, width in zip(center, size))
+    dec_radius = math.hypot(y, z) if attachment == "dec" else 0
+    return EnvelopePart(solid, attachment, math.hypot(x, dec_radius or y), dec_radius)
+
+
+def add_envelopes(parts, parameters):
+    extra = parameters.get("additional_envelopes", [])
+    extra_pairs = parameters.get("additional_pairs", [])
+    if not isinstance(extra, list) or not isinstance(extra_pairs, list):
+        raise ValueError("Specify additional_envelopes and additional_pairs as arrays")
+    added = set()
+    for item in extra:
+        if not isinstance(item, dict):
+            raise ValueError("Each additional envelope must be an object")
+        name, attachment = item.get("id"), item.get("attachment")
+        if not isinstance(name, str) or not PART_ID.fullmatch(name) or name in parts:
+            raise ValueError("Select unique component IDs for additional envelopes")
+        if attachment not in ("world", "ra", "dec"):
+            raise ValueError("Each envelope must attach to world, ra or dec")
+        parts[name] = box_envelope(item["size_mm"], item["center_mm"], attachment)
+        added.add(name)
+
+    pairs = list(BASE_PAIRS)
+    seen = {frozenset(pair) for pair in pairs}
+    checked = set()
+    for pair in extra_pairs:
+        if (not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(name, str) and name in parts for name in pair)
+                or pair[0] == pair[1] or frozenset(pair) in seen):
+            raise ValueError("Additional clearance pairs must be distinct pairs of known components")
+        pairs.append(tuple(pair))
+        seen.add(frozenset(pair))
+        checked.update(pair)
+    if added - checked:
+        raise ValueError("Each additional envelope needs an explicit clearance pair")
+    return pairs
+
+
+def solid_clearance(first, second):
+    distance = first.distance_to(second)
+    if distance == 0:
+        return 0.0
+    a, b = first.bounding_box(), second.bounding_box()
+    if all(max(a0, b0) < min(a1, b1) for a0, a1, b0, b1 in zip(a.min, a.max, b.min, b.max)):
+        # A solid fully inside another has a positive kernel boundary distance.
+        overlap = first.intersect(second)
+        if overlap and any(shape.volume > 0 for shape in overlap):
+            return 0.0
+    return distance
+
+
+def sweep_pair(names, parts, orient, ra_angles, dec_angles):
+    first, second = (parts[name] for name in names)
+    if first.attachment == second.attachment:
+        distance = solid_clearance(first.solid, second.solid)
+        return distance, (ra_angles[0], dec_angles[0]), 0.0
+
+    if first.attachment != "world" and second.attachment != "world":
+        # Remove the common RA and pole tilt. Only DEC changes the separation.
+        distance, dec = min(
+            (solid_clearance(first.home_in_carrier(dec), second.home_in_carrier(dec)), dec) for dec in dec_angles
+        )
+        travel = half_grid_step_radians(dec_angles) * (first.dec_radius + second.dec_radius)
+        return distance, (ra_angles[0], dec), travel
+
+    fixed, moving = (first, second) if first.attachment == "world" else (second, first)
+    dec_samples = dec_angles if moving.attachment == "dec" else dec_angles[:1]
+    distance, ra, dec = min(
+        (solid_clearance(fixed.solid, orient(moving.home_in_carrier(dec), ra)), ra, dec)
+        for ra in ra_angles for dec in dec_samples
+    )
+    travel = half_grid_step_radians(ra_angles) * moving.ra_radius + half_grid_step_radians(dec_angles) * moving.dec_radius
+    return distance, (ra, dec), travel
+
+
+def round_lower_bound(value):
+    # Reserve an increment before rounding downward.
+    return round(math.floor(max(0.0, value - REPORT_RESOLUTION_MM) / REPORT_RESOLUTION_MM) * REPORT_RESOLUTION_MM, 3)
 
 
 def check_envelope(parameters, step_path=None):
+    provenance = parameters.get("geometry_provenance", "unspecified")
+    if provenance not in ("simulated", "measured", "unspecified"):
+        raise ValueError("Select simulated or measured envelope geometry when known")
     tilt = parameters["pole_elevation_deg"]
     if not 0 < tilt < 90:
         raise ValueError("Pole elevation must be between 0 and 90 degrees")
@@ -60,66 +150,71 @@ def check_envelope(parameters, step_path=None):
     base = Box(base_width, base_depth, base_height, align=(Align.CENTER, Align.CENTER, Align.MIN))
     pier = Cylinder(pier_radius, pier_top - base_height, align=(Align.CENTER, Align.CENTER, Align.MIN))
     pier = pier.translate((0, 0, base_height))
-    head = Box(*head_size).translate((head_offset, 0, 0))
     weight = Cylinder(weight_radius, weight_length).rotate(Axis.Y, 90).translate((-weight_offset, 0, 0))
+    parts = {
+        "base": EnvelopePart(base, "world"),
+        "pier": EnvelopePart(pier, "world"),
+        "head": box_envelope(head_size, (head_offset, 0, 0), "dec"),
+        "counterweight": EnvelopePart(weight, "ra", math.hypot(weight_offset + weight_length / 2, weight_radius)),
+    }
+    pairs = add_envelopes(parts, parameters)
 
     def orient(shape, ra):
         return shape.rotate(Axis.Z, ra).rotate(Axis.X, tilt - 90).translate((0, 0, pivot_z))
 
     ra_angles = sample_angles(parameters["ra_range_deg"], parameters["sample_step_deg"])
     dec_angles = sample_angles(parameters["dec_range_deg"], parameters["sample_step_deg"])
-    fixed_shapes = (("base", base), ("pier", pier))
-    closest_by_part = {name: (math.inf, name, "", 0.0, 0.0) for name in ("head", "counterweight")}
-    for ra in ra_angles:
-        placed_weight = orient(weight, ra)
-        for fixed_name, fixed in fixed_shapes:
-            candidate = (placed_weight.distance_to(fixed), "counterweight", fixed_name, ra, dec_angles[0])
-            closest_by_part["counterweight"] = min(closest_by_part["counterweight"], candidate)
-        for dec in dec_angles:
-            placed_head = orient(head.rotate(Axis.X, dec), ra)
-            for fixed_name, fixed in fixed_shapes:
-                candidate = (placed_head.distance_to(fixed), "head", fixed_name, ra, dec)
-                closest_by_part["head"] = min(closest_by_part["head"], candidate)
-
-    clearance, moving_name, fixed_name, ra, dec = min(closest_by_part.values())
-    displacement = part_motion_bounds(head_size, head_offset, parameters["counterweight_mm"], ra_angles, dec_angles)
-    # Distance to a stationary solid decreases by at most the body's travel.
-    # Reserve one reported increment and round the bound down for reporting.
-    tightest_bound, limiting_part = min(
-        (sample[0] - displacement[name], name) for name, sample in closest_by_part.items()
-    )
-    lower_bound = max(0.0, tightest_bound - REPORT_RESOLUTION_MM)
-    reported_bound = math.floor(lower_bound / REPORT_RESOLUTION_MM) * REPORT_RESOLUTION_MM
+    results = {pair: sweep_pair(pair, parts, orient, ra_angles, dec_angles) for pair in pairs}
+    clearance, closest_pair, (ra, dec) = min((distance, pair, pose) for pair, (distance, pose, _) in results.items())
+    tightest_bound, limiting_pair = min((distance - travel, pair) for pair, (distance, _, travel) in results.items())
+    reported_bound = round_lower_bound(tightest_bound)
 
     if step_path:
-        shapes = [base, pier, orient(head.rotate(Axis.X, dec), ra), orient(weight, ra)]
-        for shape, label in zip(shapes, ("Base", "Pier", "Head envelope", "Counterweight envelope")):
-            shape.label = label
+        labels = {"base": "Base", "pier": "Pier", "head": "Head envelope", "counterweight": "Counterweight envelope"}
+        shapes = []
+        for name, part in parts.items():
+            shape = part.solid if part.attachment == "world" else orient(part.home_in_carrier(dec), ra)
+            shape.label = labels.get(name, name)
+            shapes.append(shape)
         if not export_step(Compound(children=shapes), step_path):
             raise OSError("STEP export failed")
         if len(import_step(step_path).solids()) != len(shapes):
-            raise OSError("STEP readback did not contain the four envelope solids")
+            raise OSError("STEP readback did not contain the selected envelope solids")
 
     return {
+        "geometry_provenance": provenance,
         "pose_count": len(ra_angles) * len(dec_angles),
         "clearance_mm": round(clearance, 3),
         "minimum_clearance_mm": minimum,
-        "closest_pair": [moving_name, fixed_name],
+        "closest_pair": list(closest_pair),
         "pose_deg": {"ra": ra, "dec": dec},
         "clearance_pass": clearance >= minimum,
-        "continuous_clearance_lower_bound_mm": round(reported_bound, 3),
-        "continuous_clearance_limiting_part": limiting_part,
+        "continuous_clearance_lower_bound_mm": reported_bound,
+        "continuous_clearance_limiting_part": limiting_pair[0],
+        "continuous_clearance_limiting_pair": list(limiting_pair),
         "continuous_clearance_pass": reported_bound >= minimum,
+        "pair_results": [
+            {"pair": list(pair), "sample_clearance_mm": round(distance, 3),
+             "pose_deg": {"ra": pose[0], "dec": pose[1]},
+             "continuous_lower_bound_mm": round_lower_bound(distance - travel)}
+            for pair, (distance, pose, travel) in results.items()
+        ],
     }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("parameters", type=Path)
-    parser.add_argument("--step", type=Path, help="Write the four solids at the closest sampled pose")
+    parser.add_argument("--step", type=Path, help="Write the envelope solids at the closest sampled pose")
     args = parser.parse_args()
-    result = check_envelope(json.loads(args.parameters.read_text()), args.step)
-    print(json.dumps(result, indent=2))
+    try:
+        configuration = args.parameters.read_bytes()
+        result = check_envelope(json.loads(configuration), args.step)
+        result["envelope_sha256"] = sha256(configuration).hexdigest()
+        output = json.dumps(result, indent=2, allow_nan=False)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
+        parser.exit(1, f"{error}\n")
+    print(output)
     if not result["clearance_pass"]:
         return 1
     return 0 if result["continuous_clearance_pass"] else 2
