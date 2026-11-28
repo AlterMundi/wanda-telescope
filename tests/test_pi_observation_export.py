@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from camera.pi_still import save_still_evidence
-from dev_tools.export_pi_observation import export_pi_observation
+from dev_tools.export_pi_observation import export_pi_observation, select_times
 
 
 SIMULATED = {"kind": "simulated", "fixture_id": "pi-export-test"}
@@ -72,3 +72,20 @@ def test_reported_physical_source_keeps_unknown_timing_and_controls_explicit(tmp
     assert observation["provenance"]["identification"] == "operator-reported"
     assert observation["provenance"]["clock"] == "node-receipt-utc"
     assert json.loads((target / "status.json").read_bytes())["mode"] == "recorded"
+
+
+@pytest.mark.parametrize("wall_clock, exposure", [
+    (1_735_689_660_000_000, 60_000_000),  # Old build emitted microseconds.
+    (1_735_689_659_900_000_000, 60_000_000),  # Start would be before this trigger.
+    (1_735_689_661_000_000_000, 60_000_000),  # Readout would be after the receipt.
+    (1_735_689_660_000_000_000, None),
+])
+def test_invalid_raspberry_pi_wall_time_preserves_only_the_receipt(wall_clock, exposure):
+    record = {
+        "frame_received_at_utc": "2025-01-01T00:01:00.050000Z",
+        "frame_wall_clock_ns": wall_clock, "exposure_us": exposure,
+        "raspberry_pi_timing": {
+            "frame_wall_clock_reference": "first-pixel-readout", "earliest_start_utc_ns": 1_735_689_600_000_000_000,
+        },
+    }
+    assert select_times(record) == (None, "2025-01-01T00:01:00.050000Z")

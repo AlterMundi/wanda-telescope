@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from stat import S_IMODE
 import sys
+import time
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -15,10 +16,12 @@ from PIL import Image, TiffImagePlugin
 import pytest
 
 from camera.pi_still import PiStillBusy, STILL_PRIVATE_PREFIX, save_still_evidence
+from dev_tools.export_pi_observation import export_pi_observation
+from dev_tools.measure_mount_astrometry import exposure_midpoint
 from session.controller import SessionController
 
 
-def stub_pi_camera(monkeypatch):
+def stub_pi_camera(monkeypatch, *, clock=None):
     modules = {
         "libcamera": {"controls": SimpleNamespace(AwbModeEnum=SimpleNamespace(Auto=0))},
         "picamera2": {"Picamera2": Mock()},
@@ -33,7 +36,9 @@ def stub_pi_camera(monkeypatch):
     spec = importlib.util.spec_from_file_location("camera.implementations._pi_evidence_test", source)
     backend = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(backend)
-    monkeypatch.setattr(backend, "time", SimpleNamespace(sleep=lambda _: None))
+    monkeypatch.setattr(backend, "time", clock or SimpleNamespace(
+        sleep=lambda _: None, monotonic_ns=time.monotonic_ns, time_ns=time.time_ns,
+    ))
     return backend.PiCamera
 
 
@@ -282,3 +287,63 @@ def test_still_refuses_capture_if_the_driver_rejects_its_controls(tmp_path, monk
     camera.camera.start.assert_not_called()
     camera.camera.capture_request.assert_not_called()
     assert not list(tmp_path.iterdir())
+
+
+def test_long_still_uses_the_first_post_switch_exposure(tmp_path, monkeypatch):
+    epoch_ns = 1_735_689_600_000_000_000
+    trigger = 1_000_000_000
+    exposure_us = 60_000_000
+    now = trigger
+
+    def clock_now():
+        return now
+
+    def sleep(seconds):
+        nonlocal now
+        now += int(seconds * 1_000_000_000)
+
+    clock = SimpleNamespace(sleep=Mock(side_effect=sleep), monotonic_ns=clock_now, time_ns=lambda: epoch_ns + now - trigger)
+    import camera.pi_still as evidence_module
+    monkeypatch.setattr(evidence_module, "datetime", SimpleNamespace(
+        now=lambda tz: datetime.fromtimestamp(clock.time_ns() / 1_000_000_000, tz=tz),
+    ))
+    camera = stub_pi_camera(monkeypatch, clock=clock)(capture_dir=str(tmp_path))
+    hardware = camera.camera = Mock()
+    hardware.camera_controls = {"ExposureTime": (100, 120_000_000, 10_000)}
+    hardware.create_still_configuration.return_value = {}
+    camera.exposure_us = exposure_us
+
+    def start():
+        # The camera starts exposing while the start call is still returning.
+        sleep(0.1)
+
+    hardware.start.side_effect = start
+    request = Mock()
+    request.make_array.return_value = np.zeros((8, 10, 3), dtype=np.uint8)
+
+    def get_next_request(*, flush):
+        threshold = now if flush is True else flush
+        # Apply Picamera2's exposure-start rule to an old frame and two new ones.
+        chosen_start = next(stamp for stamp in (trigger - 1, trigger + 20_000_000, trigger + 60_040_000_000) if stamp >= threshold)
+        readout = chosen_start + exposure_us * 1_000
+        request.get_metadata.return_value = {
+            "ExposureTime": exposure_us, "AnalogueGain": 1.0, "SensorTimestamp": readout,
+            "FrameWallClock": epoch_ns + readout - trigger,
+        }
+        sleep((readout + 30_000_000 - now) / 1_000_000_000)
+        return request
+
+    hardware.capture_request.side_effect = get_next_request
+    jpeg = tmp_path / "long.jpg"
+    assert camera.capture_file_once(jpeg)
+    hardware.capture_request.assert_called_once_with(flush=trigger)
+    clock.sleep.assert_not_called()
+    request.release.assert_called_once()
+    assert now - trigger == 60_050_000_000
+    observation = export_pi_observation(
+        jpeg, tmp_path / "long-bundle", node_id="wanda-simulated",
+        source={"kind": "simulated", "fixture_id": "long-pi-exposure"},
+    )
+    assert observation["started_at_utc"] == "2025-01-01T00:00:00.020000Z"
+    assert observation["completed_at_utc"] == "2025-01-01T00:01:00.050000Z"
+    assert exposure_midpoint(observation).isoformat() == "2025-01-01T00:00:30.020000+00:00"

@@ -39,6 +39,7 @@ class PiCamera(AbstractCamera):
     source = "pi"
     CAPTURE_MAX_ATTEMPTS = 3
     CAPTURE_RETRY_BACKOFF = 0.5  # seconds
+    STILL_AWB_SETTLE_SECONDS = 0.5
     
     def __init__(self, capture_dir=None):
         """Initialize the Pi camera."""
@@ -210,7 +211,7 @@ class PiCamera(AbstractCamera):
         self.camera.configure(config)
         timing = control_range((config.get("controls") or {}).get("FrameDurationLimits"))
         self._frame_ceiling_us = timing[1] if timing else None
-        self.update_camera_settings(strict=strict_controls)
+        return self.update_camera_settings(strict=strict_controls)
     
     def set_controls(self, controls):
         """Set camera controls."""
@@ -353,12 +354,18 @@ class PiCamera(AbstractCamera):
 
                 # Let Picamera2 negotiate the raw format and sensor size.
                 still_config = self.create_still_configuration(raw={} if save_raw else None)
-                self.configure(still_config, strict_controls=True)
+                controls = self.configure(still_config, strict_controls=True)
+                shutter_us = positive_integer(controls.get("ExposureTime")) if controls else None
+                long_exposure = shutter_us is not None and shutter_us >= self.STILL_AWB_SETTLE_SECONDS * 1_000_000
+                earliest_start_utc_ns = time.time_ns()
+                # Long stills can take the first exposure of the new stream. Preview
+                # frames and anything that started before the trigger stay ineligible.
+                flush = time.monotonic_ns() if long_exposure else True
                 self.camera.start()
                 self.started = True
 
-                # Allow AWB to converge before capture (critical for correct colors)
-                time.sleep(0.5)
+                if not long_exposure:
+                    time.sleep(self.STILL_AWB_SETTLE_SECONDS)
 
                 requested = {
                     "exposure_mode": self.exposure_mode,
@@ -371,7 +378,7 @@ class PiCamera(AbstractCamera):
                 )
                 with staging as directory:
                     raw_dng = Path(directory) / "frame.dng" if save_raw else None
-                    frame, metadata, received_at = read_completed_frame(self.camera, raw_dng)
+                    frame, metadata, received_at = read_completed_frame(self.camera, raw_dng, flush=flush)
 
                     self.camera.stop()
                     self.started = False
@@ -384,7 +391,10 @@ class PiCamera(AbstractCamera):
                         self.update_camera_settings()
 
                     # Still RGB888 provides the BGR byte order expected by OpenCV.
-                    save_still_evidence(filename, frame, metadata, received_at, requested, raw_dng=raw_dng)
+                    save_still_evidence(
+                        filename, frame, metadata, received_at, requested, raw_dng=raw_dng,
+                        earliest_start_utc_ns=earliest_start_utc_ns,
+                    )
 
                 self.capture_status = "Ready"
                 logger.info(f"Successfully captured to {filename}")
@@ -569,6 +579,7 @@ class PiCamera(AbstractCamera):
 
             controls = self._apply_exposure_controls()
             logger.debug("Applied camera controls: %s", controls)
+            return controls
         except Exception as e:
             if strict:
                 raise

@@ -18,8 +18,8 @@ class PiStillBusy(Exception):
     """The local camera refused a still before starting a capture request."""
 
 
-def read_completed_frame(camera, raw_output=None):
-    request = camera.capture_request(flush=True)
+def read_completed_frame(camera, raw_output=None, *, flush=True):
+    request = camera.capture_request(flush=flush)
     try:
         received = datetime.now(timezone.utc).isoformat(timespec="microseconds")
         frame = request.make_array("main")
@@ -39,7 +39,7 @@ def positive_gain(value):
     return value if type(value) in (int, float) and 0 < value < math.inf else None
 
 
-def save_still_evidence(filename, frame, metadata, received_at, requested, *, raw_dng=None):
+def save_still_evidence(filename, frame, metadata, received_at, requested, *, raw_dng=None, earliest_start_utc_ns=None):
     """Publish the evidence record last, bound to the JPEG and optional staged DNG."""
     destination = Path(filename)
     encoded, buffer = cv2.imencode(destination.suffix, frame)
@@ -62,6 +62,10 @@ def save_still_evidence(filename, frame, metadata, received_at, requested, *, ra
             "byte_count": len(image), "sha256": sha256(image).hexdigest(),
         },
     }
+    if earliest_start_utc_ns is not None:
+        record["raspberry_pi_timing"] = {
+            "frame_wall_clock_reference": "first-pixel-readout", "earliest_start_utc_ns": earliest_start_utc_ns,
+        }
     evidence_path = destination.with_name(f"{STILL_PRIVATE_PREFIX}{destination.name}.json")
     raw_path = evidence_path.with_suffix(".dng")
     if raw_dng is not None:

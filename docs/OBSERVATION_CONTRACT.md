@@ -73,8 +73,10 @@ Re-exporting the same record under the same node preserves identity.
 
 Archived status reports `camera_ready: false`. The record establishes a
 completed still, with no preview and no current session progress. In this
-archive, completion time is node receipt UTC. A recorded libcamera wall
-clock can supply exposure start. The source information also identifies
+archive, completion time is node receipt UTC. For records marked with the
+Raspberry Pi readout clock, exposure start uses the wall clock of the same
+frame minus its measured exposure. Missing or inconsistent sensor timing
+leaves `started_at_utc` null. The source information also identifies
 sensor, lens and clock source as reported by the operator. Optional measured
 field of view gives the horizontal and vertical extents and method.
 `orientation.sky_solution` remains null until there is a sky calibration.

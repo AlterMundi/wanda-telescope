@@ -61,15 +61,36 @@ def select_times(record):
     received = datetime.fromisoformat(received_text)
     if received.utcoffset() != timedelta(0):
         raise ValueError("The frame receipt must have a UTC timestamp")
+    received_utc = received.isoformat().replace("+00:00", "Z")
     frame_wall_clock = record.get("frame_wall_clock_ns")
     if frame_wall_clock is None:
-        return None, received.isoformat().replace("+00:00", "Z")
+        return None, received_utc
     if positive_integer(frame_wall_clock) is None:
         raise ValueError("Invalid libcamera frame wall-clock value")
+
+    timing = record.get("raspberry_pi_timing")
+    if timing is not None:
+        if (
+            not isinstance(timing, dict) or timing.get("frame_wall_clock_reference") != "first-pixel-readout"
+            or positive_integer(timing.get("earliest_start_utc_ns")) is None
+        ):
+            raise ValueError("Invalid Raspberry Pi frame timing reference")
+        exposure = positive_integer(record.get("exposure_us"))
+        if exposure is None:
+            return None, received_utc
+        start_ns = frame_wall_clock - exposure * 1_000
+        # A clock step or an old driver reporting µs can invalidate wall time.
+        receipt_us = (received - UNIX_EPOCH) // timedelta(microseconds=1)
+        if start_ns < timing["earliest_start_utc_ns"] or frame_wall_clock // 1_000 > receipt_us:
+            return None, received_utc
+        started = UNIX_EPOCH + timedelta(microseconds=start_ns // 1_000)
+        return started.isoformat().replace("+00:00", "Z"), received_utc
+
+    # Preserve the original timestamp convention of unmarked v1 records.
     started = UNIX_EPOCH + timedelta(microseconds=frame_wall_clock // 1_000)
     if started > received:
         raise ValueError("The recorded sensor exposure starts after the node received the frame")
-    return started.isoformat().replace("+00:00", "Z"), received.isoformat().replace("+00:00", "Z")
+    return started.isoformat().replace("+00:00", "Z"), received_utc
 
 
 def export_pi_observation(jpeg, output, *, node_id, session_id=None, source):

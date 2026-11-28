@@ -83,6 +83,13 @@ starting a capture. The saved-frame exposure and gain establish what the
 sensor actually delivered.
 [Picamera2 controls and use cases](https://datasheets.raspberrypi.com/camera/picamera2-manual.pdf)
 
+When the configured manual shutter is at least 0.5 seconds, WANDA sets a
+Picamera2 cutoff just before starting the still stream. This permits the
+first eligible long exposure. Short exposures keep the existing half-second
+white-balance settling window. Compare actual elapsed time and captured
+metadata during the Pi bench to measure the selected driver's startup cost.
+[Picamera2 request timestamp selection](https://datasheets.raspberrypi.com/camera/picamera2-manual.pdf)
+
 ## Read the WANDA session evidence
 
 For stills saved by a Pi session or the normal WANDA capture action, WANDA
@@ -97,6 +104,12 @@ The configured manual settings are recorded separately under `requested`.
 `frame_received_at_utc` is when the node received the completed request.
 `sensor_timestamp_ns` is the camera's boot-relative sensor timestamp and
 `frame_wall_clock_ns` records libcamera's wall-clock value when supplied.
+The `raspberry_pi_timing` object records the UTC bound sampled before starting
+the still stream and identifies the Pi's first-pixel readout clock. The
+exporter subtracts measured exposure from that frame's wall clock. It keeps
+an unknown start when the metadata is missing or fails the trigger and receipt
+checks. Previously selected v1 bundles keep their recorded timestamps and
+file identities.
 Preserve the node's clock source and sync status with the observing notes.
 The gallery serves images. The sidecars and staging paths are reserved for
 local evidence. A JPEG without its matching sidecar is still viewable and
