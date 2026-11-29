@@ -469,6 +469,34 @@ The result is expressed in mechanical home coordinates. Establish the
 coordinate and pier-side mapping on the actual controller before applying
 the candidate to an astronomical GoTo path.
 
+#### Include failures of the WANDA host and its motion process
+
+After the basic stop trials, use the same restrained assembly to record the
+drive inhibit when the WANDA motion process stops responding and when the
+WANDA host loses power. Observe the fault trigger, drive inhibit and both
+axes using test instruments that keep recording after host power is lost.
+Record the retained motion after the fault, including travel before the
+inhibit and any rebound before verified rest. Use the per-side recovery
+checks for these trials as well.
+
+Add a `watchdog` object to the existing private stop trial with
+`timing_measurement`, `timing_uncertainty_s` for each elapsed interval and the
+chosen `max_inhibit_delay_s` and `max_rest_delay_s`, both measured from the
+fault. In each axis and direction, add `owner_stall` and `host_power_loss` to
+`trials`. Keep the existing stop-run fields. Begin `positions_deg` at the
+fault. Add `seconds_to_inhibit` and `independent_inhibit_verified`. If the
+inhibit time was unavailable, use `null` and leave the verification false.
+Use `rest_verified: false` if the retained trace ends before rest is verified.
+
+The same `mount.travel_limits` command adds timing uncertainty to both
+delays and reserves room for the largest fault-to-rest excursion. A missing
+cut, a timing failure or an excursion beyond the clearance and stop reserve
+precludes a candidate. Review the new, pinned travel report before using its
+reduced range in the load and bench reviews. A report generated from the
+three basic stop trials omits the `watchdog` result. Keep emulator results
+marked `simulated`; physical motion still needs the test on the actual
+assembly, drive inhibit and local recovery procedure.
+
 ### Review one assembly's proposed operating window
 
 After reducing the stop, load, hold, home and axis trials, review their exact

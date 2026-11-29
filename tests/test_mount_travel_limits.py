@@ -85,3 +85,63 @@ def test_travel_screen_requires_the_allowances_from_the_selected_geometry():
         screen_limits(geometry, json.dumps(clearance).encode(), trial)
     clearance["geometry_uncertainty_mm"] = allowances
     assert screen_limits(geometry, json.dumps(clearance).encode(), trial)["candidate_ranges_deg"] is not None
+
+
+@pytest.fixture
+def watchdog_trial():
+    trial = deepcopy(TRIAL)
+    trial["watchdog"] = {
+        "timing_measurement": "Scripted observations on an independent bench clock",
+        "timing_uncertainty_s": 0.03, "max_inhibit_delay_s": 0.9, "max_rest_delay_s": 1.6,
+    }
+    for axis in trial["axes"].values():
+        for side, sign in (("negative", -1), ("positive", 1)):
+            traces = axis[side]["trials"]
+            standard = traces["power_cut"][0]
+            start = standard["positions_deg"][0]
+            for event, excursion, delay in (("owner_stall", 1.8, 0.65), ("host_power_loss", 2.3, 0.8)):
+                traces[event] = [{
+                    **standard, "positions_deg": [start, start + sign * 0.7, start + sign * excursion, start + sign * 1.5],
+                    "seconds_to_inhibit": delay, "seconds_to_rest": 1.5, "independent_inhibit_verified": True,
+                }]
+    return trial
+
+
+def test_watchdog_fault_to_rest_travel_reduces_the_existing_candidate_rectangle(watchdog_trial):
+    initial = assess(TRIAL)
+    assert "watchdog" not in initial
+    report = assess(watchdog_trial)
+    assert report["input_provenance"] == "simulated" and report["watchdog"]["screen_pass"]
+    events = report["axes"]["ra"]["positive"]["events"]
+    assert events["host_power_loss"]["max_fault_to_inhibit_upper_s"] == pytest.approx(0.83)
+    assert events["host_power_loss"]["max_fault_to_rest_upper_s"] == pytest.approx(1.53)
+    assert events["host_power_loss"]["max_excursion_bound_deg"] == pytest.approx(2.5)
+    assert events["host_power_loss"]["max_excursion_bound_deg"] > events["power_cut"]["max_excursion_bound_deg"]
+    assert report["candidate_ranges_deg"]["ra_range_deg"] == pytest.approx([-90.6, 92.6])
+    assert report["candidate_ranges_deg"]["dec_range_deg"] == pytest.approx([-82.3, 82.8])
+
+
+@pytest.mark.parametrize(("change", "finding"), [
+    ({"seconds_to_inhibit": None, "independent_inhibit_verified": False}, "independent inhibit was not verified"),
+    ({"seconds_to_inhibit": 0.88}, "fault-to-inhibit time exceeded the selected bound"),
+    ({"seconds_to_rest": 1.58}, "fault-to-rest time exceeded the selected bound"),
+    ({"positions_deg": [-82, -91, -89]}, "observed excursion exceeded the available reserve"),
+    ({"rest_verified": False}, "rest was not verified"),
+])
+def test_watchdog_failure_precludes_a_candidate(watchdog_trial, change, finding):
+    trace = watchdog_trial["axes"]["dec"]["negative"]["trials"]["host_power_loss"][0]
+    trace.update(change)
+    report = assess(watchdog_trial)
+    assert not report["watchdog"]["screen_pass"] and report["candidate_ranges_deg"] is None
+    assert "host_power_loss: " + finding in report["axes"]["dec"]["negative"]["findings"]
+
+
+def test_watchdog_faults_need_both_directions_and_ordered_timing(watchdog_trial):
+    traces = watchdog_trial["axes"]["ra"]["negative"]["trials"]
+    missing = traces.pop("owner_stall")
+    with pytest.raises(ValueError, match="both axes and directions"):
+        assess(watchdog_trial)
+    traces["owner_stall"] = missing
+    missing[0]["seconds_to_inhibit"] = 2
+    with pytest.raises(ValueError, match="within the retained fault-to-rest trace"):
+        assess(watchdog_trial)

@@ -9,6 +9,7 @@ from mount.equatorial_bench import finite_number
 
 
 EVENTS = ("command_stop", "limit_switch", "power_cut")
+WATCHDOG_EVENTS = ("owner_stall", "host_power_loss")
 SIDES = (("negative", -1), ("positive", 1))
 
 
@@ -49,14 +50,57 @@ def inspect_recovery(side):
     return [key for key in keys if not recovery[key]]
 
 
-def screen_side(side, sign, outer, opposite_outer, *, angle_error, speed_error, requested_speed, reserve):
+def watchdog_settings(value):
+    if not isinstance(value, dict) or set(value) != {
+        "timing_measurement", "timing_uncertainty_s", "max_inhibit_delay_s", "max_rest_delay_s",
+    }:
+        raise ValueError("Select an independent watchdog timing method, uncertainty and both delay bounds")
+    method = value["timing_measurement"]
+    number(value, "timing_uncertainty_s", minimum=0)
+    inhibit, rest = (number(value, key, minimum=0) for key in ("max_inhibit_delay_s", "max_rest_delay_s"))
+    if not isinstance(method, str) or not method.strip() or min(inhibit, rest) == 0:
+        raise ValueError("Record the watchdog timing method and positive inhibit and rest bounds")
+    return value
+
+
+def screen_watchdog_runs(items, runs, settings, event):
+    delays = []
+    confirmed = True
+    for item, run in zip(items, runs, strict=True):
+        delay, verified = item["seconds_to_inhibit"], item["independent_inhibit_verified"]
+        if type(verified) is not bool or (verified and delay is None):
+            raise ValueError(f"{event}: record whether the independent cut was observed, and its time when verified")
+        if delay is not None:
+            if not 0 <= number(item, "seconds_to_inhibit", minimum=0) <= run["seconds_to_rest"]:
+                raise ValueError(f"{event}: the cut time must be within the retained fault-to-rest trace")
+            delays.append(delay)
+        confirmed = confirmed and verified
+
+    uncertainty = settings["timing_uncertainty_s"]
+    inhibit_upper = max(delays) + uncertainty if delays else None
+    rest_upper = max(run["seconds_to_rest"] for run in runs) + uncertainty
+    findings = []
+    if not confirmed:
+        findings.append(f"{event}: independent inhibit was not verified")
+    if inhibit_upper is not None and inhibit_upper > settings["max_inhibit_delay_s"]:
+        findings.append(f"{event}: fault-to-inhibit time exceeded the selected bound")
+    if rest_upper > settings["max_rest_delay_s"]:
+        findings.append(f"{event}: fault-to-rest time exceeded the selected bound")
+    return {"independent_inhibit_verified": confirmed, "max_fault_to_inhibit_upper_s": inhibit_upper,
+            "max_fault_to_rest_upper_s": rest_upper}, findings
+
+
+def screen_side(side, sign, outer, opposite_outer, *, angle_error, speed_error, requested_speed, reserve, watchdog=None):
     traces = side["trials"]
-    if not isinstance(traces, dict) or set(traces) != set(EVENTS):
+    events = EVENTS if watchdog is None else (*EVENTS, *WATCHDOG_EVENTS)
+    if not isinstance(traces, dict) or set(traces) != set(events):
+        if watchdog is not None:
+            raise ValueError("Selected watchdog evidence needs owner-stall and host-power-loss trials on both axes and directions")
         raise ValueError("Select command-stop, limit-switch and power-cut trials for both directions")
 
     results = {}
     problems = inspect_recovery(side)
-    for event in EVENTS:
+    for event in events:
         items = traces[event]
         if not isinstance(items, list) or not items or not all(isinstance(item, dict) for item in items):
             raise ValueError(f"Record at least one measured or simulated run for {event}")
@@ -71,6 +115,10 @@ def screen_side(side, sign, outer, opposite_outer, *, angle_error, speed_error, 
             "observed_peak_upper_deg": max_peak,
             "observed_reverse_upper_deg": opposite_peak,
         }
+        if event in WATCHDOG_EVENTS:
+            timings, findings = screen_watchdog_runs(items, runs, watchdog, event)
+            results[event].update(timings)
+            problems.extend(findings)
         if event == "limit_switch":
             earliest_switch = min(run["trigger"] for run in runs) - angle_error
             latest_switch = max(run["trigger"] for run in runs) + angle_error
@@ -86,7 +134,7 @@ def screen_side(side, sign, outer, opposite_outer, *, angle_error, speed_error, 
     switch_stop = latest_switch + results["limit_switch"]["max_excursion_bound_deg"]
     if switch_stop + reserve > outer:
         problems.append("limit_switch: combined trigger and stop bounds exceeded the available reserve")
-    controllable_excursion = max(results[event]["max_excursion_bound_deg"] for event in ("command_stop", "power_cut"))
+    controllable_excursion = max(results[event]["max_excursion_bound_deg"] for event in events if event != "limit_switch")
     candidate = min(earliest_switch, outer) - controllable_excursion - reserve
     if candidate <= 0:
         problems.append("The measured bounds leave no travel past home on this side")
@@ -113,6 +161,7 @@ def screen_limits(envelope_bytes, clearance_bytes, trial_bytes):
         if not isinstance(trial[key], str) or not trial[key].strip():
             raise ValueError(f"Record {key}")
 
+    watchdog = watchdog_settings(trial["watchdog"]) if "watchdog" in trial else None
     axes = {}
     for axis in ("ra", "dec"):
         geometry_range = envelope[f"{axis}_range_deg"]
@@ -134,7 +183,7 @@ def screen_limits(envelope_bytes, clearance_bytes, trial_bytes):
             outer[sign] = min(sign * end, mechanical - angle_error)
         axes[axis] = {
             name: screen_side(record[name], sign, outer[sign], outer[-sign], angle_error=angle_error,
-                              speed_error=speed_error, requested_speed=speed, reserve=reserve)
+                              speed_error=speed_error, requested_speed=speed, reserve=reserve, watchdog=watchdog)
             for name, sign in SIDES
         }
         axes[axis].update(operating_speed_deg_s=speed, reserve_deg=reserve,
@@ -150,6 +199,7 @@ def screen_limits(envelope_bytes, clearance_bytes, trial_bytes):
         "axes": axes, "candidate_ranges_deg": {
             f"{axis}_range_deg": [axes[axis][name]["candidate_end_deg"] for name, _ in SIDES] for axis in axes
         } if ready else None,
+        **({"watchdog": {**watchdog, "events": list(WATCHDOG_EVENTS), "screen_pass": ready}} if watchdog is not None else {}),
     }
 
 

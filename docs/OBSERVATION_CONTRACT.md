@@ -758,8 +758,8 @@ Run `python -m pytest -q tests/test_motion_watchdog.py` to exercise actual
 process exit and a suspended process during both GoTo and tracking, plus
 expiry despite continued keepalives. This rehearsal uses a second process on
 the same host and an emulated output. Physical acceptance requires a drive
-inhibit that survives host failure and measured time from fault detection to
-rest under load.
+inhibit that survives host failure. Measure elapsed time from the fault to
+both inhibit and rest under load. [Record these measurements in the stop trials](OBSERVATORY.md#include-failures-of-the-wanda-host-and-its-motion-process).
 
 Physical operation requires a controller binding qualified on the bench,
 independent outcome and position measurements, surveyed limits, local interlocks
