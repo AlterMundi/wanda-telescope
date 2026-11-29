@@ -179,7 +179,7 @@ def probe_configuration(selection, *, camera_type=None, still_profile=None):
                     name: control_range(controls.get(name)) for name in ("ExposureTime", "AnalogueGain", "FrameDurationLimits")
                 },
                 "reported_focus_controls": [name for name in FOCUS_CONTROLS if name in controls],
-                "reported_lens_position_range": control_range(controls.get("LensPosition"), allow_zero=True),
+                "reported_lens_position_range": control_range(controls.get("LensPosition"), allow_signed=True),
             }
             if still_profile is not None:
                 report["manual_profile"] = {

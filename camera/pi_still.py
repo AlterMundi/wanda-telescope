@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import re
+from struct import error as StructError, pack, unpack
 from tempfile import TemporaryDirectory
 
 import cv2
@@ -103,14 +104,26 @@ def lens_position_dioptres(value):
     return value if type(value) in (int, float) and -math.inf < value < math.inf else None
 
 
-def control_range(limits, *, allow_zero=False):
+def select_focus_dioptres(value):
+    if lens_position_dioptres(value) is not None:
+        try:
+            # libcamera transports LensPosition as a float32.
+            selected, = unpack("=f", pack("=f", value))
+            if lens_position_dioptres(selected) is not None:
+                return selected
+        except (OverflowError, StructError):
+            pass
+    raise ValueError("Select a finite lens position in the libcamera float range")
+
+
+def control_range(limits, *, allow_signed=False):
     """Read Picamera2's (min, max, default) or older control ranges."""
     if isinstance(limits, (tuple, list)) and len(limits) >= 2:
         lower, upper = limits[:2]
     else:
         lower, upper = getattr(limits, "min", None), getattr(limits, "max", None)
-    if all(positive_gain(value) is not None or (allow_zero and type(value) in (int, float) and value == 0)
-           for value in (lower, upper)) and lower <= upper:
+    valid = lens_position_dioptres if allow_signed else positive_gain
+    if valid(lower) is not None and valid(upper) is not None and lower <= upper:
         return lower, upper
     return None
 
@@ -151,7 +164,8 @@ def still_imaging(sensor_model, configuration, metadata):
     }
 
 
-def save_still_evidence(filename, frame, metadata, received_at, requested, *, raw_dng=None, earliest_start_utc_ns=None, imaging=None):
+def save_still_evidence(filename, frame, metadata, received_at, requested, *, raw_dng=None, earliest_start_utc_ns=None,
+                        imaging=None, requested_focus_dioptres=None):
     """Publish the evidence record last, bound to the JPEG and optional staged DNG."""
     destination = Path(filename)
     encoded, buffer = cv2.imencode(destination.suffix, frame)
@@ -183,6 +197,8 @@ def save_still_evidence(filename, frame, metadata, received_at, requested, *, ra
     lens_position = lens_position_dioptres(metadata.get("LensPosition"))
     if lens_position is not None:
         record["lens_position_dioptres"] = lens_position
+    if requested_focus_dioptres is not None:
+        record["requested_lens_position_dioptres"] = requested_focus_dioptres
     evidence_path = destination.with_name(f"{STILL_PRIVATE_PREFIX}{destination.name}.json")
     raw_path = evidence_path.with_suffix(".dng")
     if raw_dng is not None:

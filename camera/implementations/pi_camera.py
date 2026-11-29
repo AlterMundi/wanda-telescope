@@ -18,7 +18,7 @@ from picamera2.outputs import FileOutput
 from ..base import AbstractCamera
 from ..pi_still import (
     STILL_PRIVATE_PREFIX, PiStillBusy, PiStillModeMismatch, PiStillProfileMismatch, configured_still_mode, control_range, pixel_vector,
-    positive_gain, positive_integer, read_completed_frame, save_still_evidence, still_imaging,
+    positive_gain, positive_integer, read_completed_frame, save_still_evidence, select_focus_dioptres, still_imaging,
 )
 
 logger = logging.getLogger(__name__)
@@ -46,6 +46,7 @@ class PiCamera(AbstractCamera):
         self.video_encoder = None
         self.video_output = None
         self._frame_ceiling_us = None
+        self._fixed_focus_dioptres = None
         self._original_hardware_state = None
         self.status = "Pi camera initialized"
 
@@ -263,9 +264,27 @@ class PiCamera(AbstractCamera):
         self.camera.configure(config)
         timing = control_range((config.get("controls") or {}).get("FrameDurationLimits"))
         self._frame_ceiling_us = timing[1] if timing else None
+        if self._fixed_focus_dioptres is not None:
+            self._apply_fixed_focus(self._fixed_focus_dioptres)
         if still_profile is not None:
             return self._apply_exposure_controls(still_profile)
         return self.update_camera_settings(strict=strict_controls)
+
+    def select_fixed_focus(self, position):
+        """Keep a selected driver-supported focus position across still configurations."""
+        with self._still_lock:
+            if self.camera is None or self.started:
+                raise ValueError("Configure the stopped camera before selecting fixed focus")
+            position = select_focus_dioptres(position)
+            self._apply_fixed_focus(position)
+            self._fixed_focus_dioptres = position
+
+    def _apply_fixed_focus(self, position):
+        supported = self.camera.camera_controls
+        bounds = control_range(supported.get("LensPosition"), allow_signed=True)
+        if "AfMode" not in supported or bounds is None or not bounds[0] <= position <= bounds[1]:
+            raise ValueError("The camera does not advertise manual focus at the selected lens position")
+        self.camera.set_controls({"AfMode": libcamera.controls.AfModeEnum.Manual, "LensPosition": position})
     
     def set_controls(self, controls):
         """Set camera controls."""
@@ -453,6 +472,7 @@ class PiCamera(AbstractCamera):
                     save_still_evidence(
                         filename, frame, metadata, received_at, requested, raw_dng=raw_dng,
                         earliest_start_utc_ns=earliest_start_utc_ns, imaging=imaging,
+                        requested_focus_dioptres=self._fixed_focus_dioptres,
                     )
 
                 self.capture_status = "Ready"

@@ -269,6 +269,17 @@ before capture and preserves its diagnostic output. A run started from a
 saved listing keeps the original listing bytes. Recovery checks the retained
 inventory against the original admission when those files are present.
 
+For a motorized lens with `AfMode` and `LensPosition` advertised in the
+camera check, add `--focus-dioptres` with the selected position in dioptres.
+WANDA selects manual focus and reapplies the same setting after each
+still-mode configuration. It verifies the driver-precision position against
+the reading in both saved frames.
+An unsupported position stops the session before an exposure. A missing
+or different readback leaves the original stills available for diagnosis
+and fails the session check. For a lens adjusted by hand, leave this
+option unset and record its physical focus setting with the survey.
+[Picamera2 manual focus controls](https://datasheets.raspberrypi.com/camera/picamera2-manual.pdf)
+
 Add `--max-clock-shift-ms` with a positive bound selected for the observing
 run. WANDA reads `NTPSynchronized` from `timedatectl` and pairs the system
 UTC clock with `CLOCK_BOOTTIME` before and after capture. The private report

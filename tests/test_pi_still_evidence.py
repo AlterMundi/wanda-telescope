@@ -23,7 +23,7 @@ from session.controller import SessionController
 
 def stub_pi_camera(monkeypatch, *, clock=None):
     modules = {
-        "libcamera": {"controls": SimpleNamespace(AwbModeEnum=SimpleNamespace(Auto=0))},
+        "libcamera": {"controls": SimpleNamespace(AwbModeEnum=SimpleNamespace(Auto=0), AfModeEnum=SimpleNamespace(Manual=0))},
         "picamera2": {"Picamera2": Mock()},
         "picamera2.encoders": {"H264Encoder": Mock()},
         "picamera2.outputs": {"FileOutput": Mock()},

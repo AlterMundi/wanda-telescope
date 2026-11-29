@@ -772,6 +772,7 @@ def test_remote_still_matches_the_exact_first_light_frame(qualified_light, home,
     ("shifted_setpoint", "measured first-light exposure and gain"),
     ("unverified_clock", "did not pass its requested clock check"),
     ("unverified_gain", "did not verify the requested analogue gain"),
+    ("unverified_focus", "did not verify the requested focus position"),
 ])
 def test_incompatible_first_light_binding_does_not_open_a_remote_capture_journal(qualified_light, case, message):
     path, settings, camera, hardware, light = qualified_light
@@ -784,15 +785,17 @@ def test_incompatible_first_light_binding_does_not_open_a_remote_capture_journal
         hardware.camera.id = "/fixture/identical-sensor-other-port"
     elif case == "implicit_mode":
         camera.selected_still_mode = None
-    elif case in ("unverified_clock", "unverified_gain"):
+    elif case in ("unverified_clock", "unverified_gain", "unverified_focus"):
         report_path = path.parent / "run" / REPORT_NAME
         report = json.loads(report_path.read_bytes())
         if case == "unverified_clock":
             report["clock_check"] = {"state": "sync_unverified"}
-        else:
+        elif case == "unverified_gain":
             # Recheck measured values from the pinned still even when the report's flag says it passed.
             assert report["frames"][1]["analogue_gain_within_tolerance"] is True
             report["requested_analogue_gain"] *= 2
+        else:
+            report["requested_lens_position_dioptres"] = 0.0
         raw = manifest_bytes(report)
         report_path.write_bytes(raw)
         settings["first_light"]["report_sha256"] = sha256(raw).hexdigest()

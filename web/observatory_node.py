@@ -37,6 +37,8 @@ def read_first_light_binding(reference, *, observation, revision, coverage=None,
         raise ValueError("The selected first-light run did not pass its requested clock check")
     if "first_light_gain_within_tolerance" in light and light["first_light_gain_within_tolerance"] is not True:
         raise ValueError("The selected first-light frame did not verify the requested analogue gain")
+    if "first_light_focus_verified" in light and light["first_light_focus_verified"] is not True:
+        raise ValueError("The selected first-light frame did not verify the requested focus position")
     return light
 
 

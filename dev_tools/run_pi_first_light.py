@@ -12,7 +12,9 @@ from threading import Event
 
 from PIL import Image
 
-from camera.pi_still import STILL_PRIVATE_PREFIX, parse_still_mode, positive_gain, positive_integer
+from camera.pi_still import (
+    STILL_PRIVATE_PREFIX, lens_position_dioptres, parse_still_mode, positive_gain, positive_integer, select_focus_dioptres,
+)
 from dev_tools.check_pi_camera import MAX_LISTING_BYTES, NATIVE_ARGS, capture_inventory, select_camera
 from dev_tools.export_pi_observation import (
     MAX_COVERAGE_BYTES, load_object, publish_pi_observation, read_verified_pi_still, select_provenance, selected_coverage,
@@ -117,6 +119,8 @@ def record_session(directory, session_id, expected_sensor, exposure_us, gain, re
             camera.opened_camera_id != native["camera_id"] or report.get("selected_still_mode") != native["selected_still_mode"]
         ):
             raise ValueError("The opened camera and selected still mode must match the native inventory")
+        if "requested_lens_position_dioptres" in report:
+            camera.select_fixed_focus(report["requested_lens_position_dioptres"])
         camera.set_exposure_us(exposure_us, gain=gain)
         commit_bytes(directory / ADMISSION, manifest_bytes({
             "schema": "wanda.pi-first-light-admission/v1", "report": report, "source_info": source,
@@ -157,6 +161,12 @@ def assess_analogue_gain(report, measured):
     return target - tolerance <= measured <= target + tolerance
 
 
+def assess_fixed_focus(report, measured):
+    target = select_focus_dioptres(report["requested_lens_position_dioptres"])
+    measured = lens_position_dioptres(measured)
+    return measured is not None and measured == target
+
+
 def verify_frames(directory, *, node_id, session_id, source, exposure_us, report, recovering=False):
     archives = directory / "observations"
     archives.mkdir(mode=0o700, exist_ok=True)
@@ -190,6 +200,8 @@ def verify_frames(directory, *, node_id, session_id, source, exposure_us, report
         }
         if "lens_position_dioptres" in observation:
             frame["lens_position_dioptres"] = observation["lens_position_dioptres"]
+        if "requested_lens_position_dioptres" in report:
+            frame["fixed_focus_verified"] = assess_fixed_focus(report, frame.get("lens_position_dioptres"))
         report["frames"].append(frame)
 
 
@@ -201,7 +213,8 @@ def validate_interrupted_still(image, sidecar, report):
                 "analogue_gain": report["requested_analogue_gain"]}
     imaging = record.get("pi_imaging")
     if (record.get("requested") != expected or not isinstance(imaging, dict)
-            or imaging.get("sensor_model") != report["opened_sensor_model"]):
+            or imaging.get("sensor_model") != report["opened_sensor_model"]
+            or record.get("requested_lens_position_dioptres") != report.get("requested_lens_position_dioptres")):
         raise ValueError("The saved still does not match the admitted manual settings and opened sensor")
     selected_mode = report.get("selected_still_mode")
     if selected_mode is not None and (
@@ -221,6 +234,8 @@ def finalize(directory, report):
             report["issues"].append(f'{frame["capture_id"]}: measured exposure differs from the selected exposure')
         if frame["analogue_gain_within_tolerance"] is False:
             report["issues"].append(f'{frame["capture_id"]}: measured analogue gain differs from the selected gain')
+        if frame.get("fixed_focus_verified") is False:
+            report["issues"].append(f'{frame["capture_id"]}: the saved still did not verify the requested focus position')
     clock = report.get("clock_check")
     if clock is not None:
         clock["state"] = assess_clock(clock, frames)
@@ -319,6 +334,8 @@ def recover_first_light(directory):
         ):
             raise ValueError("Select an interrupted run with its original camera admission and settings")
         assess_analogue_gain(report, None)
+        if "requested_lens_position_dioptres" in report:
+            assess_fixed_focus(report, None)
         verify_retained_inventory(directory, report)
         report.update(frames=[], session=None, recovered_from_interrupted_run=True, admission_sha256=sha256(raw).hexdigest(),
                       issues=["The capture process ended without committing its session report"])
@@ -329,7 +346,8 @@ def recover_first_light(directory):
 
 def run_first_light(directory, *, source, node_id, session_id, exposure_us, gain,
                     camera_factory=open_pi_camera, native_selection=None, native_listing=None,
-                    probe_native=False, camera_id=None, still_mode=None, max_clock_shift_ms=None, gain_tolerance=None):
+                    probe_native=False, camera_id=None, still_mode=None, max_clock_shift_ms=None, gain_tolerance=None,
+                    focus_dioptres=None):
     provenance = select_provenance(source)
     field_of_view, _ = selected_coverage(source)
     if provenance["kind"] != "physical" or type(source.get("mirrored", False)) is not bool:
@@ -345,6 +363,8 @@ def run_first_light(directory, *, source, node_id, session_id, exposure_us, gain
         "analogue_gain_tolerance": gain * DEFAULT_RELATIVE_GAIN_TOLERANCE if gain_tolerance is None else gain_tolerance,
     }
     assess_analogue_gain(gain_settings, None)
+    if focus_dioptres is not None:
+        focus_dioptres = select_focus_dioptres(focus_dioptres)
     if max_clock_shift_ms is not None and positive_integer(max_clock_shift_ms) is None:
         raise ValueError("Select a positive maximum clock offset change in milliseconds")
     if probe_native and (native_selection is not None or native_listing is not None or still_mode is None):
@@ -366,6 +386,8 @@ def run_first_light(directory, *, source, node_id, session_id, exposure_us, gain
         "requested_exposure_us": exposure_us, **gain_settings,
         "frames": [], "session": None, "issues": [],
     }
+    if focus_dioptres is not None:
+        report["requested_lens_position_dioptres"] = focus_dioptres
     with hold_run(directory, new=True):
         if probe_native:
             inventory = capture_inventory()
@@ -409,6 +431,7 @@ def main():
     parser.add_argument("--exposure-us", type=int)
     parser.add_argument("--gain", type=float)
     parser.add_argument("--gain-tolerance", type=float, help="Maximum absolute analogue gain error (default 1%% of --gain)")
+    parser.add_argument("--focus-dioptres", type=float, help="Lock a supported lens at a locally selected position")
     parser.add_argument("--max-clock-shift-ms", type=int,
                         help="Check local synchronization and bound the change in UTC offset during capture")
     native = parser.add_mutually_exclusive_group()
@@ -422,6 +445,7 @@ def main():
         if args.probe_native or any(value is not None for value in (
             *new_capture_args, args.session_id, args.rpicam_listing, args.camera_id, args.still_mode, args.max_clock_shift_ms,
             args.gain_tolerance,
+            args.focus_dioptres,
         )):
             parser.error("Recovery uses the run's retained settings")
         try:
@@ -449,7 +473,8 @@ def main():
         report = run_first_light(args.directory, source=source, node_id=args.node_id, session_id=args.session_id or "first-light",
                                 exposure_us=args.exposure_us, gain=args.gain, native_selection=selection, native_listing=raw,
                                 probe_native=args.probe_native, camera_id=camera_id, still_mode=mode,
-                                max_clock_shift_ms=args.max_clock_shift_ms, gain_tolerance=args.gain_tolerance)
+                                max_clock_shift_ms=args.max_clock_shift_ms, gain_tolerance=args.gain_tolerance,
+                                focus_dioptres=args.focus_dioptres)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     print(args.directory.resolve() / REPORT_NAME)

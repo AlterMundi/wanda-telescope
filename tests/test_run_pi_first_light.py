@@ -221,6 +221,54 @@ def test_cli_refuses_to_overwrite_existing_run(tmp_path, monkeypatch):
     assert not (tmp_path / first_light.REPORT_NAME).exists()
 
 
+@pytest.mark.parametrize(("requested", "applied", "second_readback"), [
+    (0.0, 0.0, 0.0), (0.0, 0.0, 0.25), (0.0, 0.0, None),
+    (0.1, 0.10000000149011612, 0.10000000149011612),
+])
+def test_first_light_locks_supported_focus_across_both_stills(tmp_path, pi, requested, applied, second_readback):
+    _, hardware = pi
+    hardware.camera_controls.update(AfMode=(0, 2, 0), LensPosition=(0.0, 8.0, 1.0))
+    requests = list(hardware.capture_request.side_effect)
+    requests[0].get_metadata.return_value["LensPosition"] = applied
+    requests[1].get_metadata.return_value["LensPosition"] = second_readback
+    hardware.capture_request.side_effect = requests
+
+    output, report = run(tmp_path, pi, focus_dioptres=requested)
+
+    verified = second_readback == applied
+    assert report["requested_lens_position_dioptres"] == applied
+    assert report["session_verified"] is verified
+    assert [frame["fixed_focus_verified"] for frame in report["frames"]] == [True, verified]
+    assert select_light(output, report["frames"][1]["capture_id"])["first_light_focus_verified"] is verified
+    pending_focus = False
+    for event in hardware.method_calls:
+        if event[0] == "configure":
+            pending_focus = False
+        elif event == call.set_controls({"AfMode": 0, "LensPosition": applied}):
+            pending_focus = True
+        elif event == call.start():
+            assert pending_focus
+    assert hardware.start.call_count == hardware.capture_request.call_count == 2
+    for index, measured in enumerate((applied, second_readback), 1):
+        sidecar = output / "first-light" / f".wanda-frame-image_{index:04d}.jpg.json"
+        evidence = json.loads(sidecar.read_bytes())
+        assert evidence["requested_lens_position_dioptres"] == applied
+        assert evidence.get("lens_position_dioptres") == measured
+
+
+@pytest.mark.parametrize("controls", ({}, {"AfMode": (0, 2, 0), "LensPosition": (1.0, 8.0, 1.0)}))
+def test_first_light_refuses_an_unsupported_focus_before_capturing(tmp_path, pi, controls):
+    _, hardware = pi
+    hardware.camera_controls.update(controls)
+    output, report = run(tmp_path, pi, focus_dioptres=0.0)
+    assert report["session_verified"] is False and not report["frames"]
+    assert any("does not advertise manual focus" in issue for issue in report["issues"])
+    assert not (output / first_light.ADMISSION).exists()
+    hardware.start.assert_not_called()
+    hardware.capture_request.assert_not_called()
+    hardware.close.assert_called_once_with()
+
+
 def test_first_light_applies_and_reports_the_same_pinned_mode_in_both_stills(tmp_path, pi):
     backend, hardware = pi
     _, report = run(tmp_path, pi, camera_factory=lambda directory: backend(str(directory), still_mode=MODE))
@@ -277,7 +325,13 @@ from dev_tools import run_pi_first_light as first_light
 from tests.test_run_pi_first_light import EPOCH_NS, GAIN, MODE, NODE, SHUTTER, SOURCE, clock_sample, pi
 
 backend, hardware = pi.__wrapped__(pytest.MonkeyPatch())
-frames = iter(hardware.capture_request.side_effect)
+frames = list(hardware.capture_request.side_effect)
+focus = None
+if sys.argv[3:] == ['fixed-focus']:
+    focus = 0.0
+    hardware.camera_controls.update(AfMode=(0, 2, 0), LensPosition=(0.0, 8.0, 1.0))
+    frames[0].get_metadata.return_value['LensPosition'] = focus
+frames = iter(frames)
 
 def first_then_exit(**options):
     if hardware.capture_request.call_count == 2:
@@ -287,11 +341,11 @@ def first_then_exit(**options):
 hardware.capture_request.side_effect = first_then_exit
 source = json.loads(Path(sys.argv[2]).read_bytes()) if len(sys.argv) > 2 else SOURCE
 maximum = None
-if len(sys.argv) > 3:
+if sys.argv[3:] == ['check-clock']:
     maximum = 1
     first_light.sample_clock = lambda **_: clock_sample(EPOCH_NS - 1_000, 100_000)
 first_light.run_first_light(Path(sys.argv[1]), source=source, node_id=NODE, session_id='first-light', exposure_us=SHUTTER,
-                            gain=GAIN, max_clock_shift_ms=maximum,
+                            gain=GAIN, max_clock_shift_ms=maximum, focus_dioptres=focus,
                             camera_factory=lambda directory: backend(str(directory), still_mode=MODE))
 """
 
@@ -347,6 +401,18 @@ def test_recovers_earlier_admission_without_inventing_a_gain_check(interrupted):
     frame, = report["frames"]
     assert frame["analogue_gain"] == GAIN and frame["analogue_gain_within_tolerance"] is None
     assert "first_light_gain_within_tolerance" not in select_light(interrupted, frame["capture_id"])
+
+
+def test_interrupted_fixed_focus_session_keeps_same_frame_verification(tmp_path):
+    directory, source = tmp_path / "interrupted", tmp_path / "source.json"
+    source.write_bytes(manifest_bytes(SOURCE))
+    interrupt_capture(directory, source, "fixed-focus")
+
+    report = first_light.recover_first_light(directory)
+
+    frame, = report["frames"]
+    assert report["requested_lens_position_dioptres"] == frame["lens_position_dioptres"] == 0.0
+    assert frame["fixed_focus_verified"] and not report["session_verified"]
 
 
 def test_interrupted_clock_check_cannot_be_completed_in_a_later_recovery(tmp_path, monkeypatch):
