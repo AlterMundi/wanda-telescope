@@ -214,6 +214,27 @@ The run then uses the exact libcamera ID and mode. The private report
 records the native index, still mode and listing SHA-256 alongside the
 actual opened device and completed image evidence.
 
+Use `--probe-native` in place of `--rpicam-listing` to collect and check a
+fresh inventory in the same run. Give `--still-mode WIDTH:HEIGHT:BIT_DEPTH`
+or use `WANDA_PI_STILL_MODE`. With multiple CSI cameras, also give the exact
+`--camera-id` or set `WANDA_PI_CAMERA_ID`.
+
+```sh
+/usr/bin/python3 -Es -m dev_tools.run_pi_first_light "$NEW_PRIVATE_RUN" \
+    --node-id wanda-fixed-01 --source-info "$SOURCE_INFO" \
+    --exposure-us "$VERIFIED_EXPOSURE_US" --gain "$VERIFIED_GAIN" \
+    --probe-native --still-mode "$VERIFIED_STILL_MODE"
+```
+
+The fresh probe invokes `rpicam-still --list-cameras` before Picamera2 opens
+a camera and saves stdout and stderr separately in the private run. Close
+other camera applications so the native driver can inspect the modes. The
+report records their checksums and the exit status. A nonzero exit, timeout,
+output limit, ambiguous selection or sensor or mode mismatch ends the run
+before capture and preserves its diagnostic output. A run started from a
+saved listing keeps the original listing bytes. Recovery checks the retained
+inventory against the original admission when those files are present.
+
 The command opens the Pi camera, verifies its advertised sensor, runs two
 stills through WANDA's session controller with tracking off, and releases the
 camera. It keeps the original JPEGs and same-request evidence in `first-light/`

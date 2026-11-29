@@ -13,7 +13,7 @@ from threading import Event
 from PIL import Image
 
 from camera.pi_still import STILL_PRIVATE_PREFIX, parse_still_mode, positive_gain, positive_integer
-from dev_tools.check_pi_camera import MAX_LISTING_BYTES, select_camera
+from dev_tools.check_pi_camera import MAX_LISTING_BYTES, NATIVE_ARGS, capture_inventory, select_camera
 from dev_tools.export_pi_observation import (
     MAX_COVERAGE_BYTES, export_pi_observation, load_object, read_verified_pi_still, select_provenance, selected_coverage,
 )
@@ -28,6 +28,9 @@ ADMISSION = ".wanda-first-light-admission.json"
 COVERAGE = ".wanda-first-light-coverage.json"
 LOCK = ".wanda-first-light.lock"
 MAX_RECORD_BYTES = 64 * 1024
+NATIVE_LISTING = ".wanda-rpicam-listing.txt"
+NATIVE_MESSAGES = ".wanda-rpicam-stderr.txt"
+NATIVE_SELECTION_FIELDS = ("listing_sha256", "rpicam_index", "camera_id", "sensor", "selected_still_mode")
 
 
 def open_pi_camera(directory, *, camera_id=None, still_mode=None):
@@ -245,6 +248,44 @@ def local_source(directory, source, *, copy_coverage=False):
     return selected
 
 
+def retain_native_inventory(directory, stdout, inventory=None):
+    commit_bytes(directory / NATIVE_LISTING, stdout)
+    record = {"source": "saved-listing", "stdout": NATIVE_LISTING, "stdout_sha256": sha256(stdout).hexdigest()}
+    if inventory is not None:
+        commit_bytes(directory / NATIVE_MESSAGES, inventory.stderr)
+        record.update({
+            "source": "local-command", "executable": inventory.executable, "arguments": list(NATIVE_ARGS),
+            "outcome": inventory.outcome,
+            "exit_code": inventory.exit_code, "stderr": NATIVE_MESSAGES, "stderr_sha256": sha256(inventory.stderr).hexdigest(),
+        })
+        if inventory.launch_error is not None:
+            record["launch_error"] = inventory.launch_error
+    return record
+
+
+def verify_retained_inventory(directory, report):
+    recorded = report.get("native_inventory")
+    if recorded is None:
+        return
+    selected = report["native_camera_selection"]
+    raw = read_archive_file(directory / NATIVE_LISTING, MAX_LISTING_BYTES)
+    if recorded["stdout"] != NATIVE_LISTING or recorded["stdout_sha256"] != sha256(raw).hexdigest():
+        raise ValueError("The retained camera inventory does not match first-light admission")
+    current = select_camera(raw, selected["camera_id"], tuple(selected["selected_still_mode"]))
+    if any(selected[key] != current[key] for key in NATIVE_SELECTION_FIELDS):
+        raise ValueError("The retained camera inventory does not match first-light admission")
+    if recorded["source"] == "local-command":
+        messages = read_archive_file(directory / NATIVE_MESSAGES, MAX_LISTING_BYTES)
+        if (
+            recorded["stderr"] != NATIVE_MESSAGES or recorded["stderr_sha256"] != sha256(messages).hexdigest()
+            or recorded["arguments"] != list(NATIVE_ARGS)
+            or recorded["outcome"] != "exited" or type(recorded["exit_code"]) is not int or recorded["exit_code"] != 0
+        ):
+            raise ValueError("The retained native command result does not match first-light admission")
+    elif recorded["source"] != "saved-listing":
+        raise ValueError("Unknown first-light inventory source")
+
+
 def recover_first_light(directory):
     directory = Path(directory).resolve(strict=True)
     with hold_run(directory):
@@ -275,6 +316,7 @@ def recover_first_light(directory):
             or positive_gain(report["requested_analogue_gain"]) is None
         ):
             raise ValueError("Select an interrupted run with its original camera admission and settings")
+        verify_retained_inventory(directory, report)
         report.update(frames=[], session=None, recovered_from_interrupted_run=True, admission_sha256=sha256(raw).hexdigest(),
                       issues=["The capture process ended without committing its session report"])
         verify_frames(directory, node_id=report["node_id"], session_id=report["session_id"], source=source,
@@ -283,7 +325,8 @@ def recover_first_light(directory):
 
 
 def run_first_light(directory, *, source, node_id, session_id, exposure_us, gain,
-                    camera_factory=open_pi_camera, native_selection=None):
+                    camera_factory=open_pi_camera, native_selection=None, native_listing=None,
+                    probe_native=False, camera_id=None, still_mode=None):
     provenance = select_provenance(source)
     field_of_view, _ = selected_coverage(source)
     if provenance["kind"] != "physical" or type(source.get("mirrored", False)) is not bool:
@@ -294,11 +337,15 @@ def run_first_light(directory, *, source, node_id, session_id, exposure_us, gain
         raise ValueError("The session ID conflicts with the first-light output names")
     if positive_integer(exposure_us) is None or positive_gain(gain) is None:
         raise ValueError("Select a positive exposure in microseconds and finite analogue gain")
+    if probe_native and (native_selection is not None or native_listing is not None or still_mode is None):
+        raise ValueError("Select an exact still mode and either a local probe or a saved inventory")
+    if native_listing is not None and (
+        native_selection is None or sha256(native_listing).hexdigest() != native_selection["listing_sha256"]
+    ):
+        raise ValueError("The retained native inventory does not match the selected listing digest")
     if native_selection is not None:
         if native_selection["sensor"].casefold() != provenance["sensor"].casefold():
             raise ValueError("The selected native inventory sensor does not match the source information")
-        camera_factory = partial(camera_factory, camera_id=native_selection["camera_id"],
-                                 still_mode=tuple(native_selection["selected_still_mode"]))
     directory = Path(directory).resolve()
     directory.mkdir(mode=0o700, exist_ok=False)
     sync_path(directory.parent)
@@ -309,11 +356,26 @@ def run_first_light(directory, *, source, node_id, session_id, exposure_us, gain
         "requested_exposure_us": exposure_us, "requested_analogue_gain": gain,
         "frames": [], "session": None, "issues": [],
     }
-    if native_selection is not None:
-        report["native_camera_selection"] = {
-            key: native_selection[key] for key in ("listing_sha256", "rpicam_index", "camera_id", "sensor", "selected_still_mode")
-        }
     with hold_run(directory, new=True):
+        if probe_native:
+            inventory = capture_inventory()
+            report["native_inventory"] = retain_native_inventory(directory, inventory.stdout, inventory)
+            if inventory.outcome != "exited" or inventory.exit_code != 0:
+                report["issues"].append(f"Native camera enumeration failed ({inventory.outcome}, exit {inventory.exit_code})")
+                return finalize(directory, report)
+            try:
+                native_selection = select_camera(inventory.stdout, camera_id, still_mode)
+                if native_selection["sensor"].casefold() != provenance["sensor"].casefold():
+                    raise ValueError("The selected native inventory sensor does not match the source information")
+            except ValueError as error:
+                report["issues"].append(str(error))
+                return finalize(directory, report)
+        elif native_listing is not None:
+            report["native_inventory"] = retain_native_inventory(directory, native_listing)
+        if native_selection is not None:
+            report["native_camera_selection"] = {key: native_selection[key] for key in NATIVE_SELECTION_FIELDS}
+            camera_factory = partial(camera_factory, camera_id=native_selection["camera_id"],
+                                     still_mode=tuple(native_selection["selected_still_mode"]))
         source = local_source(directory, source, copy_coverage=True)
         record_session(directory, session_id, provenance["sensor"], exposure_us, gain, report, camera_factory, source)
         verify_frames(directory, node_id=node_id, session_id=session_id, source=source, exposure_us=exposure_us, report=report)
@@ -329,11 +391,17 @@ def main():
     parser.add_argument("--session-id")
     parser.add_argument("--exposure-us", type=int)
     parser.add_argument("--gain", type=float)
-    parser.add_argument("--rpicam-listing", type=Path, help="Bind the run to the saved native camera inventory")
+    native = parser.add_mutually_exclusive_group()
+    native.add_argument("--rpicam-listing", type=Path, help="Bind the run to the saved native camera inventory")
+    native.add_argument("--probe-native", action="store_true", help="Retain a fresh local rpicam-still list-cameras check before opening the sensor")
+    parser.add_argument("--camera-id", help="Exact libcamera ID for either native inventory option")
+    parser.add_argument("--still-mode", help="WIDTH:HEIGHT:BIT_DEPTH for either native inventory option")
     args = parser.parse_args()
     new_capture_args = (args.source_info, args.node_id, args.exposure_us, args.gain)
     if args.recover:
-        if any(value is not None for value in (*new_capture_args, args.session_id, args.rpicam_listing)):
+        if args.probe_native or any(value is not None for value in (
+            *new_capture_args, args.session_id, args.rpicam_listing, args.camera_id, args.still_mode,
+        )):
             parser.error("Recovery uses the run's retained settings")
         try:
             report = recover_first_light(args.directory)
@@ -343,17 +411,23 @@ def main():
         return 0 if report["session_verified"] else 2
     if any(value is None for value in new_capture_args):
         parser.error("A new run requires --source-info, --node-id, --exposure-us and --gain")
+    if not (args.probe_native or args.rpicam_listing is not None) and (args.camera_id is not None or args.still_mode is not None):
+        parser.error("--camera-id and --still-mode select a camera from a native inventory")
     try:
         source = load_object(args.source_info.read_bytes(), "Source information")
-        selection = None
-        if args.rpicam_listing is not None:
-            mode = parse_still_mode(os.environ.get("WANDA_PI_STILL_MODE"))
+        selection = raw = mode = camera_id = None
+        if args.probe_native or args.rpicam_listing is not None:
+            mode_text = args.still_mode if args.still_mode is not None else os.environ.get("WANDA_PI_STILL_MODE")
+            mode = parse_still_mode(mode_text)
             if mode is None:
-                raise ValueError("Select WANDA_PI_STILL_MODE when binding the session to a native listing")
-            raw = read_archive_file(args.rpicam_listing.resolve(strict=True), MAX_LISTING_BYTES)
-            selection = select_camera(raw, os.environ.get("WANDA_PI_CAMERA_ID"), mode)
+                raise ValueError("Select --still-mode or WANDA_PI_STILL_MODE when using a native inventory")
+            camera_id = args.camera_id if args.camera_id is not None else os.environ.get("WANDA_PI_CAMERA_ID")
+            if args.rpicam_listing is not None:
+                raw = read_archive_file(args.rpicam_listing.resolve(strict=True), MAX_LISTING_BYTES)
+                selection = select_camera(raw, camera_id, mode)
         report = run_first_light(args.directory, source=source, node_id=args.node_id, session_id=args.session_id or "first-light",
-                                exposure_us=args.exposure_us, gain=args.gain, native_selection=selection)
+                                exposure_us=args.exposure_us, gain=args.gain, native_selection=selection, native_listing=raw,
+                                probe_native=args.probe_native, camera_id=camera_id, still_mode=mode)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     print(args.directory.resolve() / REPORT_NAME)

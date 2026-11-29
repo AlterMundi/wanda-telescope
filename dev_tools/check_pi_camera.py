@@ -1,11 +1,17 @@
 """Cross-check the selected CSI camera and mode before a WANDA first-light run."""
 
 import argparse
+from dataclasses import dataclass
 from hashlib import sha256
+from math import isfinite
 import os
 from pathlib import Path
 import re
+from selectors import EVENT_READ, DefaultSelector
+from shutil import which
+from subprocess import DEVNULL, PIPE, Popen, TimeoutExpired
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 from camera.pi_still import configured_still_mode, control_range, parse_still_mode
 from utils.observation import manifest_bytes
@@ -20,6 +26,64 @@ MODE_ROW = re.compile(
     r"\((-?\d+),\s*(-?\d+)\)/([1-9]\d*)x([1-9]\d*) crop\]\s*",
 )
 MAX_LISTING_BYTES = 256 * 1024
+NATIVE_ARGS = ("--list-cameras",)
+
+
+@dataclass(frozen=True)
+class NativeInventory:
+    executable: str | None
+    stdout: bytes
+    stderr: bytes
+    outcome: str
+    exit_code: int | None
+    launch_error: str | None = None
+
+
+def capture_inventory(*, timeout_s=15):
+    """Collect the native camera inventory with bounded time and combined output."""
+    if not isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError("Select a positive finite inventory deadline")
+    executable = which("rpicam-still")
+    if executable is None:
+        return NativeInventory(None, b"", b"", "unavailable", None, "rpicam-still is unavailable")
+    buffers = {"stdout": bytearray(), "stderr": bytearray()}
+    remaining_bytes = MAX_LISTING_BYTES
+    deadline = monotonic() + timeout_s
+    outcome = "exited"
+    try:
+        process = Popen([executable, *NATIVE_ARGS], stdin=DEVNULL, stdout=PIPE, stderr=PIPE)
+    except OSError as error:
+        return NativeInventory(executable, b"", b"", "unavailable", None, str(error))
+    with process, DefaultSelector() as selector:
+        try:
+            for stream in buffers:
+                selector.register(getattr(process, stream), EVENT_READ, stream)
+            while selector.get_map() and outcome == "exited":
+                remaining = deadline - monotonic()
+                events = selector.select(remaining) if remaining > 0 else []
+                if not events:
+                    outcome = "timeout"
+                    break
+                for key, _ in events:
+                    chunk = os.read(key.fd, min(8192, remaining_bytes + 1))
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        continue
+                    buffers[key.data].extend(chunk[:remaining_bytes])
+                    remaining_bytes -= len(chunk)
+                    if remaining_bytes < 0:
+                        outcome = "output_limit"
+                        break
+            if outcome == "exited":
+                try:
+                    process.wait(timeout=max(0, deadline - monotonic()))
+                except TimeoutExpired:
+                    outcome = "timeout"
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+    return NativeInventory(executable, bytes(buffers["stdout"]), bytes(buffers["stderr"]), outcome, process.returncode)
 
 
 def parse_listing(raw):

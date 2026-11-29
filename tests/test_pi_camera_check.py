@@ -90,6 +90,8 @@ def test_first_light_cli_binds_the_native_listing_without_using_a_camera_index(t
     report = json.loads((output / run_pi_first_light.REPORT_NAME).read_bytes())
     native = report["native_camera_selection"]
     assert native["listing_sha256"] == sha256(LISTING).hexdigest()
+    assert report["native_inventory"]["source"] == "saved-listing"
+    assert (output / run_pi_first_light.NATIVE_LISTING).read_bytes() == LISTING
     assert report["opened_camera_id"] == native["camera_id"] == "/fixture/csi-0"
     assert native["rpicam_index"] == 0
     driver.assert_called_once_with(camera_num=1)
@@ -104,3 +106,92 @@ def test_native_selection_rejects_mismatched_source_before_creating_a_run(tmp_pa
         run_pi_first_light.run_first_light(directory, source={**SOURCE, "sensor": "other"},
             node_id=NODE, session_id="night", exposure_us=SHUTTER, gain=GAIN, native_selection=selected)
     assert not directory.exists()
+
+
+def fake_rpicam(tmp_path, monkeypatch, script):
+    binary_dir = tmp_path / "bin"
+    binary_dir.mkdir()
+    program = binary_dir / "rpicam-still"
+    program.write_text("#!" + sys.executable + "\nimport sys\nassert sys.argv[1:] == ['--list-cameras']\n" + script)
+    program.chmod(0o700)
+    monkeypatch.setenv("PATH", str(binary_dir))
+    return program
+
+
+def test_native_inventory_retains_exact_output_and_bounds_its_process(tmp_path, monkeypatch):
+    program = fake_rpicam(tmp_path, monkeypatch, "sys.stdout.buffer.write(b'capture output\\n')\n"
+                         "sys.stderr.buffer.write(b'native message\\n')\nsys.exit(7)\n")
+    result = check_pi_camera.capture_inventory()
+    assert result.executable == str(program) and result.outcome == "exited" and result.exit_code == 7
+    assert (result.stdout, result.stderr) == (b"capture output\n", b"native message\n")
+    monkeypatch.setattr(check_pi_camera, "MAX_LISTING_BYTES", 128)
+    program.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write(b'x' * 1024)\n")
+    result = check_pi_camera.capture_inventory()
+    assert result.outcome == "output_limit" and result.stdout == b"x" * 128
+    program.write_text(f"#!{sys.executable}\nfrom time import sleep\nsleep(10)\n")
+    result = check_pi_camera.capture_inventory(timeout_s=0.2)
+    assert result.outcome == "timeout" and result.exit_code is not None and result.exit_code < 0
+
+
+def test_native_inventory_reports_missing_executable_separately_from_stderr(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    result = check_pi_camera.capture_inventory()
+    assert result.outcome == "unavailable" and result.exit_code is None
+    assert result.launch_error and result.stdout == result.stderr == b""
+
+
+def cli_probe(root, backend, monkeypatch):
+    output = root / "run"
+    source = root / "source.json"
+    source.write_bytes(manifest_bytes(SOURCE))
+    monkeypatch.setitem(sys.modules, "camera.implementations.pi_camera", SimpleNamespace(PiCamera=backend))
+    monkeypatch.setattr(sys, "argv", [
+        "run_pi_first_light", str(output), "--source-info", str(source), "--node-id", NODE,
+        "--exposure-us", str(SHUTTER), "--gain", str(GAIN), "--probe-native",
+        "--camera-id", "/fixture/csi-0", "--still-mode", "24:12:12",
+    ])
+    return output
+
+
+def test_one_command_retains_native_inventory_then_uses_it_for_capture(tmp_path, monkeypatch, pi):
+    fake_rpicam(tmp_path, monkeypatch, f"sys.stdout.buffer.write({TWO_CAMERAS!r})\n"
+                "sys.stderr.buffer.write(b'fixture diagnostic\\n')\n")
+    backend, hardware = pi
+    output = cli_probe(tmp_path, backend, monkeypatch)
+    assert run_pi_first_light.main() == 0
+    report_path = output / run_pi_first_light.REPORT_NAME
+    report = json.loads(report_path.read_bytes())
+    raw, messages = (output / name for name in (run_pi_first_light.NATIVE_LISTING, run_pi_first_light.NATIVE_MESSAGES))
+    assert raw.read_bytes() == TWO_CAMERAS and messages.read_bytes() == b"fixture diagnostic\n"
+    assert report["native_inventory"]["exit_code"] == 0 and report["native_inventory"]["stdout_sha256"] == sha256(TWO_CAMERAS).hexdigest()
+    assert report["native_camera_selection"]["camera_id"] == report["opened_camera_id"] == "/fixture/csi-0"
+    assert report["selected_still_mode"] == list(MODE) and hardware.capture_request.call_count == 2
+    report_path.unlink()
+    raw.write_bytes(TWO_CAMERAS + b"changed")
+    with pytest.raises(ValueError, match="retained camera inventory"):
+        run_pi_first_light.recover_first_light(output)
+    raw.write_bytes(TWO_CAMERAS)
+    recovered = run_pi_first_light.recover_first_light(output)
+    assert len(recovered["frames"]) == 2 and not recovered["session_verified"]
+    assert hardware.capture_request.call_count == 2
+
+
+@pytest.mark.parametrize(("listing", "status", "diagnosis"), [
+    (b"", 6, "Native camera enumeration failed"),
+    (b"No cameras available!\n", 0, "No native camera inventory"),
+    (LISTING.replace(b"stub-sensor", b"unselected-sensor"), 0, "sensor does not match the source information"),
+])
+def test_live_probe_preserves_failure_without_opening_camera(tmp_path, monkeypatch, pi, listing, status, diagnosis):
+    fake_rpicam(tmp_path, monkeypatch, f"sys.stdout.buffer.write({listing!r})\n"
+                f"sys.stderr.write('fixture camera message\\n')\nsys.exit({status})\n")
+    backend, hardware = pi
+    output = cli_probe(tmp_path, backend, monkeypatch)
+    assert run_pi_first_light.main() == 2
+    report = json.loads((output / run_pi_first_light.REPORT_NAME).read_bytes())
+    assert diagnosis in report["issues"][0] and not report["session_verified"] and report["frames"] == []
+    assert report["native_inventory"]["exit_code"] == status
+    assert (output / run_pi_first_light.NATIVE_LISTING).read_bytes() == listing
+    assert (output / run_pi_first_light.NATIVE_MESSAGES).read_bytes() == b"fixture camera message\n"
+    assert not (output / run_pi_first_light.ADMISSION).exists()
+    hardware.capture_request.assert_not_called()
+    sys.modules["picamera2"].Picamera2.assert_not_called()
