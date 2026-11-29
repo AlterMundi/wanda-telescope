@@ -731,7 +731,12 @@ Read `slew_window_active` and `slew_event` for current guard state and the
 last automatic stop. The retained command receipt still reports acceptance.
 
 The window reserves room for both axes to move at the screened speed caps
-during feedback age, the next monitor interval and the stop budget. It rejects
+during feedback age and the next monitor interval. If the bench report pins
+watchdog trials, the stop reserve uses the largest of the verified excursion,
+travel at the speed cap during the verified fault-to-rest time and travel at
+the speed cap during the configured stop budget. Without those trials, the
+legacy fixture uses its configured stop budget. The calibration includes the
+resulting guarded ranges. The window rejects
 stale data, changes in pier side, a missing reference, open interlocks and
 insufficient travel margin. At expiry or a detected fault, the fixture asks
 the controller to stop. After the idle reply, the independent feedback must

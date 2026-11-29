@@ -9,6 +9,18 @@ from mount.equatorial_bench import AxisPose, finite_number
 from mount.onstepx_evidence import numeric_axes
 
 
+def stop_allowance(report, name, cap, stop_time):
+    if "watchdog_stop_bounds" not in report:
+        return cap * stop_time
+    evidence = report["watchdog_stop_bounds"]
+    if not isinstance(evidence, dict) or set(evidence) != set(AXES) or not isinstance(evidence[name], dict):
+        raise ValueError("Select independent stop bounds for both mount axes")
+    excursion, observed_time = (evidence[name].get(key) for key in ("excursion_upper_deg", "fault_to_rest_upper_s"))
+    if not all(finite_number(value) and value >= 0 for value in (excursion, observed_time)):
+        raise ValueError("The watched stop needs finite, nonnegative travel and elapsed time")
+    return max(excursion, cap * max(stop_time, observed_time))
+
+
 @dataclass(frozen=True)
 class TrackingSample:
     """Independent fixture observations stamped on the local monotonic clock."""
@@ -49,7 +61,7 @@ class TrackingWindow:
             cap, screened = axis["requested_speed_cap_deg_s"], axis["stop_screen_speed_deg_s"]
             if not finite_number(cap) or not finite_number(screened) or not 0 < cap <= screened:
                 raise ValueError("Use positive speed caps covered by the selected stop tests")
-            margin = uncertainty[name] + cap * (max_sample_age_s + max_check_gap_s + max_stop_s)
+            margin = uncertainty[name] + cap * (max_sample_age_s + max_check_gap_s) + stop_allowance(report, name, cap, max_stop_s)
             if not finite_number(margin) or bounds[0] + margin >= bounds[1] - margin:
                 raise ValueError("Tracking reaction and position uncertainty leave no operating window")
             self._bounds[name] = bounds[0] + margin, bounds[1] - margin
@@ -70,7 +82,8 @@ class TrackingWindow:
         return self._deadline is not None
 
     def configuration(self):
-        return {**self._settings, "uncertainty_deg": dict(self._settings["uncertainty_deg"])}
+        return {**self._settings, "uncertainty_deg": dict(self._settings["uncertainty_deg"]),
+                "guarded_ranges_deg": {name: list(bounds) for name, bounds in self._bounds.items()}}
 
     def cancel(self):
         self._side = self._deadline = self._checked_at = self._sample_at = None

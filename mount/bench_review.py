@@ -11,6 +11,7 @@ from mount.onstepx_config_check import comparison
 from mount.onstepx_evidence import (
     MAX_EVIDENCE_BYTES, configuration_identity, numeric_axes, pinned_file, readback, readback_started, utc_time,
 )
+from mount.travel_limits import SIDES as TRAVEL_DIRECTIONS, WATCHDOG_EVENTS
 from utils.observation import OBSERVATION_ID, manifest_bytes
 from utils.observation_files import read_archive_file
 
@@ -105,6 +106,26 @@ def controller_comparison(raw, records, hashes, kind, assembly):
     return result
 
 
+def watchdog_stop_bounds(travel):
+    if "watchdog" not in travel:
+        return {}
+    if travel["watchdog"]["screen_pass"] is not True:
+        raise ValueError("Select passing watchdog evidence for the proposed travel")
+    bounds = {}
+    for axis in AXES:
+        directions = [travel["axes"][axis][side]["events"] for side, _ in TRAVEL_DIRECTIONS]
+        watchdog = [events[name] for events in directions for name in WATCHDOG_EVENTS]
+        if any(event["independent_inhibit_verified"] is not True for event in watchdog):
+            raise ValueError("The watchdog travel report must verify every independent inhibit")
+        excursions = [events[name]["max_excursion_bound_deg"] for events in directions
+                      for name in ("command_stop", "power_cut", *WATCHDOG_EVENTS)]
+        times = [event["max_fault_to_rest_upper_s"] for event in watchdog]
+        if not all(finite_number(value) and value >= 0 for value in (*excursions, *times)):
+            raise ValueError("The watchdog travel report needs finite, nonnegative stop bounds")
+        bounds[axis] = {"excursion_upper_deg": max(excursions), "fault_to_rest_upper_s": max(times)}
+    return bounds
+
+
 def review_bench(root, selection):
     raw, records, hashes = selected_inputs(root, selection)
     kind, assembly = selection["provenance"], selection["assembly_id"]
@@ -116,6 +137,7 @@ def review_bench(root, selection):
         or records["clearance"]["continuous_clearance_pass"] is not True or not isinstance(windows, dict)
     ):
         raise ValueError("The selected clearance and stop reports must establish candidate travel")
+    stop_bounds = watchdog_stop_bounds(travel)
 
     requested = selection["operating_ranges_deg"]
     if not isinstance(requested, dict) or set(requested) != set(AXES):
@@ -170,6 +192,7 @@ def review_bench(root, selection):
         "reports_sha256": hashes, "checked_current_readback_at_utc": controller["read_at_utc"],
         "changed_controller_settings": controller["changed_settings"], "axes": areas,
         "checks": checks, "bench_review_pass": all(checks.values()),
+        **({"watchdog_stop_bounds": stop_bounds} if stop_bounds else {}),
     }
 
 

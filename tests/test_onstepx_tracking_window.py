@@ -13,7 +13,8 @@ from mount.motion_journal import MotionConflict
 from mount.onstepx_motion import OnStepXMotion
 from tests.test_motion_journal import ACTOR, command
 from tests.test_mount_axis_calibration import trial as calibration_inputs
-from tests.test_mount_bench_review import selection
+from tests.test_mount_bench_review import assemble, selection
+from tests.test_mount_travel_limits import watchdog_trial
 from tests.test_onstepx_command_fixture import FixturePort, HOME
 from tests.test_onstepx_motion import FIRMWARE, TARGET, TRACKING
 from utils.observation import manifest_bytes
@@ -77,6 +78,46 @@ def test_missing_margin_prevents_tracking_start(mounted):
     clock.step(0.1, pose=AxisPose(39.0, 0))
     rejected(mount, command(mount, "outside-margin", "track"), "MOTION_REFUSED")
     assert port.sent[-1] == b":GXTD#" and b":Te#" not in port.sent and not cuts
+
+
+def test_pinned_watchdog_excursion_reserves_more_room_before_serial_motion(tmp_path, calibration_inputs, watchdog_trial):
+    calibration, _ = calibration_inputs
+    selection = assemble(tmp_path, calibration, {"geometry_provenance": "simulated", "continuous_clearance_pass": True},
+                         stop_trial=watchdog_trial)
+    report = review_bench(tmp_path, selection)
+    assert report["bench_review_pass"]
+    assert report["reports_sha256"]["travel"] == selection["reports"]["travel"]["sha256"]
+    assert report["watchdog_stop_bounds"]["ra"] == pytest.approx({"excursion_upper_deg": 2.5, "fault_to_rest_upper_s": 1.53})
+    previous = {name: value for name, value in report.items() if name != "watchdog_stop_bounds"}
+    assert guarded(manifest_bytes(previous), BenchClock()).configuration()["guarded_ranges_deg"]["ra"] == pytest.approx([-37.9, 37.9])
+
+    clock, port = BenchClock(), FixturePort()
+    window = guarded(manifest_bytes(report), clock)
+    ranges = window.configuration()["guarded_ranges_deg"]
+    assert ranges["ra"] == pytest.approx([-36.6, 36.6])
+    assert ranges["dec"] == pytest.approx([-26.9, 26.9])
+    port.responses[b":MD#"] = b"0"
+    with closing(JournaledOnStepXFixture(
+        OnStepXMotion(port, FIRMWARE, timeout=0.05), tmp_path / "journal", node_id=NODE_ID,
+        targets={"fixed-field": replace(TARGET, pier_side="east")},
+        bench_revision=window.bench_revision, permit=lambda *_: True, tracking=window, inhibit=lambda _: True,
+    )) as mount:
+        mount.confirm_local_home(lambda _: True)
+        clock.step(0.1, pose=AxisPose(37.4, 0))
+        rejected(mount, command(mount, "late-track", "track"), "MOTION_REFUSED")
+        rejected(mount, command(mount, "late-goto", "slew", target={"id": "fixed-field"}), "MOTION_REFUSED")
+        assert b":Te#" not in port.sent and b":MS#" not in port.sent
+        assert mount.command_status(NODE_ID, ACTOR, "late-track") is None
+        assert mount.command_status(NODE_ID, ACTOR, "late-goto") is None
+        clock.step(0.1, pose=AxisPose(25.0, 0))
+        receipt, created = mount.command(ACTOR, command(mount, "inside-qualified-margin", "track"))
+        assert created and receipt["wire_ack"]["controller_status"]["tracking"] and port.sent.count(b":Te#") == 1
+        clock.step(0.1, pose=AxisPose(37.4, 0))
+        mount.poll_motion()
+        status = mount.status()
+        assert status["tracking_event"]["reason"] == "TRACKING_TRAVEL_MARGIN"
+        assert status["recovery_required"] and not status["tracking_window_active"]
+        assert port.sent.count(b":Td#") == 1
 
 
 @pytest.mark.parametrize(("failure", "reason"), [

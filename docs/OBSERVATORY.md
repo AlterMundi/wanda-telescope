@@ -525,7 +525,9 @@ The report pins the evidence, shows any changed controller settings, and
 compares the requested ranges with the overlap between the stop bounds and
 the calibrated span on each selected pier side, after applying angular
 uncertainty. Each commanded speed cap must have independent coverage in the
-selected stops. Exit 0 means those bench checks passed. Exit 2 retains a
+selected stops. When the travel report includes watchdog trials, the bench
+review retains the worst verified stop excursion and fault-to-rest time for
+each axis. Exit 0 means those bench checks passed. Exit 2 retains a
 failed check and its bounds, and exit 1 indicates invalid or mismatched
 evidence. Verify the actual payload, cables and interlocks at the bench.
 Qualify each slew path and measure GoTo accuracy and sidereal tracking with

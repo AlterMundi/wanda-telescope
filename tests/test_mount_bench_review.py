@@ -31,10 +31,10 @@ def pin(root, selection, name, data):
     selection["reports"][name] = {"path": path.name, "sha256": sha256(data).hexdigest()}
 
 
-def assemble(root, calibration, clearance_results):
+def assemble(root, calibration, clearance_results, *, stop_trial=STOP_TRIAL):
     geometry = manifest_bytes(GEOMETRY)
     clearance = manifest_bytes({**clearance_results, "envelope_sha256": sha256(geometry).hexdigest()})
-    travel = manifest_bytes(screen_limits(geometry, clearance, manifest_bytes(STOP_TRIAL)))
+    travel = manifest_bytes(screen_limits(geometry, clearance, manifest_bytes(stop_trial)))
     travel_digest = sha256(travel).hexdigest()
     loads = manifest_bytes(static_load_report(geometry, LOAD_TRIAL.read_bytes(), travel))
     holds = manifest_bytes(simulated_hold(travel, loads))
