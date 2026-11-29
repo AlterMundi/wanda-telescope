@@ -4,9 +4,11 @@ from hashlib import sha256
 from pathlib import Path
 
 from camera.pi_still import PiStillProfile
-from dev_tools.export_pi_observation import load_object, optics_profile, select_provenance, selected_coverage, verify_coverage
-from dev_tools.record_pi_dark import select_light
-from utils.observation import OBSERVATORY_PREFIX, SHA256_HEX
+from dev_tools.export_pi_observation import (
+    apply_coverage, load_object, measured_field_of_view, optics_profile, select_provenance, selected_coverage, verify_coverage,
+)
+from dev_tools.record_pi_dark import read_verified_light
+from utils.observation import OBSERVATORY_PREFIX, SHA256_HEX, manifest_bytes
 from utils.observation_files import MAX_MANIFEST_BYTES, read_archive_file
 from web.mount_readback import register_mount_readback
 from web.observation_archive import create_archive_app
@@ -14,26 +16,34 @@ from web.observation_capture import CaptureJournal, pi_still_recorder
 from web.observation_home import create_home_authorizer
 
 
-def read_first_light_binding(reference, *, node, revision, optics, field_of_view):
+def read_first_light_binding(reference, *, observation, revision, coverage=None, coverage_sha256=None):
     if (
         not isinstance(reference, dict) or set(reference) != {"run", "report_sha256", "capture_id"}
         or not isinstance(reference["run"], str) or not Path(reference["run"]).is_absolute()
         or not isinstance(reference["report_sha256"], str) or not SHA256_HEX.fullmatch(reference["report_sha256"])
     ):
         raise ValueError("Select the first-light run by absolute path, exact report SHA-256 and capture ID")
-    light = select_light(reference["run"], reference["capture_id"], report_sha256=reference["report_sha256"])
-    if light["node_id"] != node or light["manifest_sha256"] != revision or light["optics"] != optics or field_of_view is None:
+    light, original, _ = read_verified_light(reference["run"], reference["capture_id"], report_sha256=reference["report_sha256"])
+    if (light["node_id"] != observation["node_id"] or light["optics"] != optics_profile(observation)
+            or measured_field_of_view(observation) is None):
         raise ValueError("The first-light frame must match the startup observation and its measured field of view")
+    if light["manifest_sha256"] != revision:
+        if coverage is None:
+            raise ValueError("The first-light frame must match the startup observation and its measured field of view")
+        derived = apply_coverage(original, coverage, coverage_sha256)
+        if sha256(manifest_bytes(derived)).hexdigest() != revision:
+            raise ValueError("The startup revision must match the original first-light frame with only the selected survey applied")
     if "first_light_clock_state" in light and light["first_light_clock_state"] != "verified":
         raise ValueError("The selected first-light run did not pass its requested clock check")
     return light
 
 
-def selected_first_light(reference, *, node, revision, camera, optics, field_of_view):
-    light = read_first_light_binding(reference, node=node, revision=revision, optics=optics, field_of_view=field_of_view)
+def selected_first_light(reference, *, observation, revision, camera, coverage, coverage_sha256):
+    light = read_first_light_binding(reference, observation=observation, revision=revision, coverage=coverage,
+                                     coverage_sha256=coverage_sha256)
     if getattr(camera, "opened_camera_id", None) != light["camera_id"]:
         raise ValueError("The opened Pi camera ID does not match the selected first-light camera")
-    imaging = optics["pi_imaging"]
+    imaging = light["optics"]["pi_imaging"]
     if getattr(camera, "selected_still_mode", None) != (*imaging["sensor_output_size_px"], imaging["sensor_bit_depth"]):
         raise ValueError("Select the exact still mode verified by the first-light frame")
     return light
@@ -96,8 +106,8 @@ def create_configured_observatory(path, camera):
             except TypeError as error:
                 raise ValueError("The capture profile requires an exposure, analogue gain and both tolerances") from error
         if "first_light" in settings:
-            light = selected_first_light(settings["first_light"], node=node, revision=revision, camera=camera,
-                                         optics=optics, field_of_view=field)
+            light = selected_first_light(settings["first_light"], observation=selected, revision=revision, camera=camera,
+                                         coverage=coverage, coverage_sha256=expected_coverage)
             measured = (light["exposure_us"], light["analogue_gain"])
             if profile is None:
                 profile = PiStillProfile(*measured, exposure_tolerance_us=0, analogue_gain_tolerance=0)

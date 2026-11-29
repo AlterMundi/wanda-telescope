@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
+import math
 import sys
 from types import SimpleNamespace
 from time import time
@@ -13,6 +14,7 @@ import pytest
 from camera.pi_still import save_still_evidence
 from dev_tools import check_pi_camera, run_pi_node
 from dev_tools.export_pi_observation import export_pi_observation
+from dev_tools.measure_fixed_fov import measure_selection
 from dev_tools.probe_onstepx import publish_snapshot, read_controller
 from dev_tools.run_pi_first_light import REPORT_NAME
 from tests.test_fixed_fov import IMAGING, NODE as OPTICS_NODE, surveyed_optics
@@ -512,6 +514,117 @@ def test_fixed_pi_launcher_preserves_native_output_when_no_camera_can_be_selecte
     assert result["native_inventory"]["stdout"] == stdout.decode()
     assert result["native_inventory"]["stderr"] == stderr.decode()
     execute.assert_not_called()
+
+
+@pytest.fixture
+def surveyed_first_light(tmp_path, pi):
+    source = {key: value for key, value in LIGHT_SOURCE.items() if key != "field_of_view"}
+    source.update(optics_setup_id="first-night-optics", fixed_pose_id="first-night-pose")
+    backend, hardware = pi
+    night, report = run(tmp_path, pi, source=source, camera_factory=lambda directory: backend(str(directory), still_mode=MODE))
+    selected = report["frames"][1]
+    original_bundle = night / selected["bundle"]
+    original_manifest = (original_bundle / "latest.json").read_bytes()
+    original = json.loads(original_manifest)
+    assert original["field_of_view"] is None and report["session_verified"]
+    sky = night / "first-light/image_0002.jpg"
+
+    calibration_jpeg = tmp_path / "calibration.jpg"
+    pixels = np.zeros((12, 24, 3), dtype=np.uint8)
+    center = [11.5, 5.5]
+    rays = []
+    for bearing in range(0, 360, 45):
+        angle = math.radians(bearing)
+        xy = [center[0] + 4 * math.cos(angle), center[1] + 4 * math.sin(angle)]
+        pixels[round(xy[1]), round(xy[0])] = 255
+        rays.append({"bearing_deg": bearing, "visible_xy": xy, "horizon_xy": xy,
+                     "visible_altitude_deg": 0, "outside_altitude_deg": -2})
+    save_still_evidence(calibration_jpeg, pixels, {"ExposureTime": 10_000, "AnalogueGain": 1.0},
+                        "2026-01-02T00:00:00Z", {}, imaging=original["pi_imaging"])
+    calibration = tmp_path / "calibration-bundle"
+    export_pi_observation(calibration_jpeg, calibration, node_id=LIGHT_NODE, source=source)
+    survey = measure_selection(tmp_path, {
+        "node_id": LIGHT_NODE, "provenance": "physical", "optics_setup_id": source["optics_setup_id"],
+        "fixed_pose_id": source["fixed_pose_id"], "assembly": "enclosed", "survey_method": "Scripted angular fixture",
+        "bundle": calibration.name, "manifest_sha256": sha256((calibration / "latest.json").read_bytes()).hexdigest(),
+        "zenith_xy": center, "cross_ray_tolerance_px": 0.25, "altitude_uncertainty_deg": 0.25, "rays": rays,
+    })
+    raw = manifest_bytes(survey)
+    coverage = tmp_path / "coverage.json"
+    coverage.write_bytes(raw)
+    source["coverage_report"] = {"path": str(coverage), "sha256": sha256(raw).hexdigest()}
+    archive = tmp_path / "surveyed-archive"
+    observation = export_pi_observation(sky, archive, node_id=LIGHT_NODE, session_id=report["session_id"], source=source)
+    startup = (archive / "latest.json").read_bytes()
+    assert observation["capture_id"] == selected["capture_id"]
+    assert observation["field_of_view"] == survey["field_of_view"]
+    assert (archive / observation["image"]["path"]).read_bytes() == sky.read_bytes()
+    config = tmp_path / "surveyed-config.json"
+    settings = {"node_id": LIGHT_NODE, "bundle": str(archive), "revision": sha256(startup).hexdigest(),
+                "home_origin": ORIGIN, "readers": [READ], "capturers": [CAPTURE], "source": source,
+                "journal": str(tmp_path / "surveyed-journal"), "first_light": {
+                    "run": str(night), "capture_id": selected["capture_id"],
+                    "report_sha256": sha256((night / REPORT_NAME).read_bytes()).hexdigest(),
+                }}
+    config.write_bytes(manifest_bytes(settings))
+    camera = backend(str(tmp_path), still_mode=MODE)
+    camera.initialize()
+    return config, settings, camera, hardware, original_manifest, original_bundle
+
+
+def test_later_survey_qualifies_the_original_night_frame_for_protected_capture(surveyed_first_light, home, monkeypatch):
+    path, settings, camera, hardware, original, original_bundle = surveyed_first_light
+    raw = (b"Available cameras\n0 : stub-sensor [24x12 12-bit] (/fixture/csi-0)\n"
+           b"    Modes: 'SRGGB12_CSI2P' : 24x12 [30.00 fps - (0, 0)/96x48 crop]\n")
+    monkeypatch.setattr(check_pi_camera, "capture_inventory", lambda: check_pi_camera.NativeInventory(
+        "/usr/bin/rpicam-still", raw, b"", "exited", 0,
+    ))
+    environment, readiness = {}, {}
+    assert run_pi_node.check_selection(path, environment, readiness) == "/fixture/csi-0"
+    assert environment["WANDA_PI_STILL_MODE"] == "24:12:12"
+    assert readiness["archive_revision"] == settings["revision"]
+    assert not (path.parent / "surveyed-journal").exists()
+
+    client = create_configured_observatory(path, camera).test_client()
+    client.set_cookie("__Host-home", READER_COOKIE)
+    selected = client.get(OBSERVATORY_PREFIX + "/latest.json")
+    assert selected.status_code == 200 and sha256(selected.data).hexdigest() == settings["revision"]
+    startup = selected.get_json()
+    assert startup["field_of_view"]["horizontal_deg"] == 179.5
+    assert startup["orientation"]["horizon_samples"]["zenith_xy_px"] == [11.5, 5.5]
+    assert startup["image"]["sha256"] == json.loads(original)["image"]["sha256"]
+    assert startup["capture_id"] == json.loads(original)["capture_id"]
+    assert (original_bundle / "latest.json").read_bytes() == original
+    assert sha256((path.parent / "run" / REPORT_NAME).read_bytes()).hexdigest() == settings["first_light"]["report_sha256"]
+
+    dark_request(hardware)
+    client.set_cookie("__Host-home", CAPTURE_COOKIE)
+    capture = client.post(CAPTURE_PATH, json={"node_id": LIGHT_NODE, "request_id": "post-survey",
+                            "observed_revision": settings["revision"]}, headers={"Origin": ORIGIN})
+    assert capture.status_code == 201
+    assert hardware.capture_request.call_count == 3
+    receipt = capture.get_json()["data"]
+    journal = CaptureJournal(settings["journal"])
+    journal.select_archive(LIGHT_NODE, receipt["observation_revision"], expected=None, provenance="physical")
+    client.set_cookie("__Host-home", READER_COOKIE)
+    repeated = client.get(OBSERVATORY_PREFIX + "/latest.json").get_json()
+    assert repeated["exposure_us"] == startup["exposure_us"] and repeated["analogue_gain"] == startup["analogue_gain"]
+    assert repeated["field_of_view"] == startup["field_of_view"]
+
+
+def test_surveyed_first_light_rejects_an_unrelated_manifest_change(surveyed_first_light):
+    path, settings, camera, hardware, _, _ = surveyed_first_light
+    manifest = path.parent / "surveyed-archive/latest.json"
+    changed = json.loads(manifest.read_bytes())
+    changed["completed_at_utc"] = "2025-12-30T00:00:00Z"
+    raw = manifest_bytes(changed)
+    manifest.write_bytes(raw)
+    settings["revision"] = sha256(raw).hexdigest()
+    path.write_bytes(manifest_bytes(settings))
+    with pytest.raises(ValueError, match="only the selected survey applied"):
+        create_configured_observatory(path, camera)
+    assert hardware.capture_request.call_count == 2
+    assert not (path.parent / "surveyed-journal").exists()
 
 
 @pytest.mark.parametrize("mismatch", (None, "crop", "missing_crop", "dimensions"))

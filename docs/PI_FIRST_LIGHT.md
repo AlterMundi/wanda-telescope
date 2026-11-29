@@ -488,6 +488,9 @@ absolute local `path` and the exact `sha256` of `coverage.json` to the source
 information. The report must belong to the same node and setup. WANDA also
 matches the lens, sensor mode, crop, image dimensions and orientation before
 including the measured field and the report's digest in a new observation.
+The survey can follow the first night if its optics and fixed pose still
+match the night frame. Re-export the original JPEG and retain the original
+run report when selecting the new [protected startup archive](OBSERVATION_CONTRACT.md#bind-the-archive-to-a-running-wanda-node).
 If the recorded profile changes or is incomplete, export the frame without
 that coverage reference or survey its actual setup. The coverage files, local
 paths and lens/focus notes stay with the private bench record.

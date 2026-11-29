@@ -22,7 +22,7 @@ MAX_REPORT_BYTES = 64 * 1024
 FRAME_BUNDLE = re.compile(r"observations/(image_[0-9]{4})")
 
 
-def select_light(run, capture_id, *, report_sha256=None, inspect_jpeg=False, region=None):
+def read_verified_light(run, capture_id, *, report_sha256=None):
     run = Path(run).resolve(strict=True)
     raw = read_archive_file(run / LIGHT_REPORT, MAX_REPORT_BYTES)
     digest = sha256(raw).hexdigest()
@@ -72,6 +72,11 @@ def select_light(run, capture_id, *, report_sha256=None, inspect_jpeg=False, reg
     }
     if "clock_check" in report:
         result["first_light_clock_state"] = report["clock_check"]["state"]
+    return result, light, archived
+
+
+def select_light(run, capture_id, *, report_sha256=None, inspect_jpeg=False, region=None):
+    result, _, archived = read_verified_light(run, capture_id, report_sha256=report_sha256)
     if inspect_jpeg:
         with Image.open(BytesIO(archived), formats=["JPEG"]) as decoded:
             result["jpeg_diagnostics"] = jpeg_diagnostics(decoded, region)

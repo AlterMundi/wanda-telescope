@@ -140,6 +140,24 @@ def verify_coverage(observation, report):
         raise ValueError("The selected coverage report does not match the frame's fixed camera pose")
 
 
+def apply_coverage(observation, report, digest):
+    """Apply the selected survey while retaining the original capture and imaging metadata."""
+    verify_coverage(observation, report)
+    image = observation["image"]
+    orientation = {key: value for key, value in observation["orientation"].items()
+                   if key not in ("horizon_samples", "zenith_projection")}
+    geometry = geometry_from_survey(report, image["width_px"], image["height_px"])
+    if geometry is not None:
+        orientation["horizon_samples"] = geometry
+    projection = projection_from_survey(report)
+    if projection is not None:
+        if geometry is None:
+            raise ValueError("A surveyed zenith projection needs horizon geometry in the stored image")
+        orientation["zenith_projection"] = projection
+    return {**observation, "field_of_view": measured_field_of_view(report), "orientation": orientation,
+            "provenance": {**observation["provenance"], "coverage_report_sha256": digest}}
+
+
 def select_times(record):
     received_text = record.get("frame_received_at_utc")
     if not isinstance(received_text, str):
@@ -256,16 +274,7 @@ def export_pi_observation(jpeg, output, *, node_id, session_id=None, source, sti
         if not simulated and model is not None and model.casefold() != provenance["sensor"].casefold():
             raise ValueError("The selected sensor does not match the still evidence")
     if coverage is not None:
-        verify_coverage(observation, coverage)
-        provenance["coverage_report_sha256"] = source["coverage_report"]["sha256"]
-        geometry = geometry_from_survey(coverage, image["width_px"], image["height_px"])
-        if geometry is not None:
-            observation["orientation"]["horizon_samples"] = geometry
-        projection = projection_from_survey(coverage)
-        if projection is not None:
-            if geometry is None:
-                raise ValueError("A surveyed zenith projection needs horizon geometry in the stored image")
-            observation["orientation"]["zenith_projection"] = projection
+        observation = apply_coverage(observation, coverage, source["coverage_report"]["sha256"])
     status = {
         "schema": "wanda.node-status/v1",
         "node_id": node_id, "latest_capture_id": capture_id, "camera_ready": False,

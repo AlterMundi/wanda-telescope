@@ -193,6 +193,15 @@ frame's measured exposure and gain become the remote targets. Set
 `capture_profile` with those same targets and the bench-verified
 tolerances, or omit it for an exact match.
 
+When the fixed-camera survey is completed after the first night, export the
+same original JPEG with the original node ID, session ID and source
+information plus the pinned `coverage_report`. Select that new bundle and
+revision, and use the same survey in the node's `source`. Keep the existing
+`first_light` reference to the original run. Before admitting capture, the
+node rebuilds the survey annotation against the pinned original manifest
+and compares the exact new revision. The JPEG bytes, capture ID, times,
+exposure, gain and imaging profile remain tied to the original still.
+
 When the startup frame has complete imaging metadata, each saved remote
 still must match its sensor sampling, sensor crop, transform and JPEG
 dimensions before it can receive a completed receipt. A mismatch leaves

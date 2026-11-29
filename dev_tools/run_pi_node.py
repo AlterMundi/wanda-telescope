@@ -12,7 +12,7 @@ from dev_tools.check_pi_runtime import report_runtime
 def check_selection(configuration, environment, report):
     from camera.pi_still import parse_still_mode
     from dev_tools.check_pi_camera import capture_inventory, select_camera
-    from dev_tools.export_pi_observation import optics_profile
+    from dev_tools.export_pi_observation import selected_coverage
     from utils.observation_files import load_archive
     from web.observatory_node import read_first_light_binding, select_node_archive
 
@@ -26,9 +26,11 @@ def check_selection(configuration, environment, report):
     camera_id = environment.get("WANDA_PI_CAMERA_ID")
     mode = parse_still_mode(environment.get("WANDA_PI_STILL_MODE"))
     if settings["capturers"] and "first_light" in settings:
-        profile = optics_profile(observation)
-        light = read_first_light_binding(settings["first_light"], node=node, revision=revision, optics=profile,
-                                         field_of_view=observation.get("field_of_view"))
+        source = settings["source"]
+        _, coverage = selected_coverage(source)
+        digest = source["coverage_report"]["sha256"] if coverage is not None else None
+        light = read_first_light_binding(settings["first_light"], observation=observation, revision=revision,
+                                         coverage=coverage, coverage_sha256=digest)
         imaging = light["optics"]["pi_imaging"]
         selected_mode = (*imaging["sensor_output_size_px"], imaging["sensor_bit_depth"])
         if (camera_id is not None and camera_id != light["camera_id"]) or (mode is not None and mode != selected_mode):
