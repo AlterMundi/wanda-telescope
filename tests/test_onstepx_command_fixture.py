@@ -4,7 +4,9 @@ import json
 import subprocess
 import sys
 from threading import Thread
+from time import time
 
+from flask import request as incoming
 import pytest
 from werkzeug.serving import make_server
 
@@ -15,6 +17,7 @@ from mount.motion_journal import MotionConflict
 from mount.onstepx_motion import OnStepXMotion
 from tests.test_motion_journal import ACTOR, command
 from tests.test_onstepx_motion import FIRMWARE, MotionPort, READY, REPLIES, SLEWING, TARGET, TRACKING
+from web import observation_home
 from web.observation_access import ObservationAccess
 
 
@@ -119,6 +122,67 @@ def test_http_serial_fixture_requires_scope_local_permit_and_one_target(tmp_path
             server.shutdown()
             thread.join()
             server.server_close()
+            wanda.cleanup()
+
+
+def test_home_motion_requires_explicit_current_permission_and_actor_owned_receipts(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "LOCAL_MODE", True)
+    monkeypatch.setenv("MOCK_MOUNT", "1")
+    origin = "https://mount-home.example"
+    reader, capturer, operator, other = (f"human:telegram:{index}" for index in range(295, 299))
+    cookies = {actor: key * 43 for actor, key in zip((reader, capturer, operator, other), "abcd")}
+    identities = {cookie: {"contract": "dm.home-session/v1", "origin": origin, "expires": int(time()) + 600,
+                           "actor": {"kind": "human", "ref": actor}} for actor, cookie in cookies.items()}
+    monkeypatch.setattr(observation_home, "lookup_identity", lambda _, token: identities.get(token))
+    scopes = {"node_id": NODE_ID, "readers": [reader], "capturers": [capturer]}
+    authorized = observation_home.create_home_authorizer(origin, **scopes, motion_operators=[operator, other])
+    default = observation_home.create_home_authorizer(origin, **scopes)
+    with pytest.raises(ValueError, match="motion grant"):
+        observation_home.create_home_authorizer(origin, **scopes, motion_operators=["being:mount"])
+
+    port = FixturePort()
+    with closing(selected_mount(tmp_path / "journal", port, lambda *_: True)) as mount:
+        captures = tmp_path / "captures"
+        captures.mkdir()
+        wanda, app = create_fixture(captures, authorize=authorized, motion=mount)
+        client = app.test_client()
+        mount.confirm_local_home(lambda _: True)
+        request = command(mount, "home-slew", "slew", target={"id": "fixed-field"})
+        headers = {"Origin": origin, "Sec-Fetch-Site": "same-origin"}
+        retained = MOUNT_COMMANDS + "?operation_id=home-slew"
+        try:
+            assert client.post(MOUNT_COMMANDS, json=request, headers=headers).status_code == 401
+            for actor in (reader, capturer):
+                client.set_cookie(observation_home.COOKIE, cookies[actor])
+                assert client.post(MOUNT_COMMANDS, json=request, headers=headers).status_code == 403
+                assert client.get(retained).status_code == 403
+            client.set_cookie(observation_home.COOKIE, cookies[operator])
+            assert client.get(MOUNT_STATUS).status_code == 403
+            with app.test_request_context(MOUNT_COMMANDS, method="POST", headers={
+                **headers, "Cookie": f"{observation_home.COOKIE}={cookies[operator]}",
+            }):
+                assert default(incoming, NODE_ID, "motion").allowed is False
+                assert authorized(incoming, "another-node", "motion").allowed is False
+            for refused in ({}, {**headers, "Origin": "https://other-home.example"},
+                            {**headers, "Sec-Fetch-Site": "same-site"}, {**headers, "Sec-Fetch-Site": "cross-site"}):
+                assert client.post(MOUNT_COMMANDS, json=request, headers=refused).status_code == 403
+            assert b":MS#" not in port.sent
+
+            accepted = client.post(MOUNT_COMMANDS, json=request, headers=headers)
+            assert accepted.status_code == 201
+            receipt = accepted.get_json()["data"]
+            assert receipt["provenance"] == "simulated"
+            assert client.get(retained).get_json()["data"]["receipt"] == receipt
+            assert client.head(retained).headers["Cache-Control"] == "private, no-store"
+            assert client.post(MOUNT_COMMANDS, json=request, headers=headers).status_code == 200
+            client.set_cookie(observation_home.COOKIE, cookies[other])
+            assert client.get(retained).status_code == 404
+            client.set_cookie(observation_home.COOKIE, cookies[operator])
+            identities[cookies[operator]]["expires"] = 0
+            assert client.get(retained).status_code == 401
+            assert client.post(MOUNT_COMMANDS, json=request, headers=headers).status_code == 401
+            assert port.sent.count(b":MS#") == 1
+        finally:
             wanda.cleanup()
 
 

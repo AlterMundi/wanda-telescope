@@ -33,7 +33,7 @@ def lookup_identity(origin, token):
         connection.close()
 
 
-def create_home_authorizer(origin, *, node_id, readers, capturers):
+def create_home_authorizer(origin, *, node_id, readers, capturers, motion_operators=None):
     if not isinstance(origin, str):
         raise ValueError("Select the exact registered HTTPS Home origin")
     target = urlsplit(origin)
@@ -43,8 +43,7 @@ def create_home_authorizer(origin, *, node_id, readers, capturers):
         or origin != f"https://{target.netloc}" or any(ord(char) < 33 or ord(char) > 126 for char in origin)
     ):
         raise ValueError("Select the exact registered HTTPS Home origin")
-    # Access to the reader and access to issue a capture are distinct grants.
-    grants = {"read": readers, "capture": capturers}
+    grants = {"read": readers, "capture": capturers, "motion": [] if motion_operators is None else motion_operators}
     for operation, actors in grants.items():
         if not isinstance(actors, list) or not all(isinstance(actor, str) and HUMAN_REF.fullmatch(actor) for actor in actors):
             raise ValueError(f"Select exact Home human references for the {operation} grant")
@@ -73,7 +72,10 @@ def create_home_authorizer(origin, *, node_id, readers, capturers):
             raise OSError("Home identity response is missing its actor reference")
         allowed = actor.get("kind") == "human" and selected_node == node_id and reference in grants.get(operation, ())
         if request.method == "POST":
-            allowed = allowed and request.headers.get("Origin") == origin and request.headers.get("Sec-Fetch-Site") != "cross-site"
+            site = request.headers.get("Sec-Fetch-Site")
+            allowed = allowed and request.headers.get("Origin") == origin and site != "cross-site"
+            if operation == "motion":
+                allowed = allowed and site in (None, "same-origin")
         return ObservationAccess(reference, allowed)
 
     return authorize

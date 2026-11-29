@@ -655,6 +655,18 @@ before WANDA closes the old command as `closed_unverified` and allows new motion
 Run `python -m pytest -q tests/test_onstepx_command_fixture.py` to exercise the
 protected HTTP, lost-reply and process-loss paths.
 
+An authenticated harness can use WANDA's `create_home_authorizer` from
+`web.observation_home`, with an explicit `motion_operators` list of the
+owner-selected human references in the receiving HTTPS Home. This grants
+motion submissions and access to the actor's own retained receipts. Give
+those operators a separate `readers` grant if they need current mount state.
+An omitted motion list grants no motion permission. Use the exact receiving
+origin for POSTs. If the browser sends `Sec-Fetch-Site`, it must be
+`same-origin` for a motion POST. WANDA checks the current Home identity and
+expiry on every submission, replay and receipt read. Home-backed fixture
+admission uses emulated motion. The configured Raspberry Pi archive exposes
+its selected readback and capture services.
+
 For a bounded GoTo and tracking rehearsal, construct `TrackingWindow` with
 the exact simulated bench report, an independent position and interlock
 sample reader, and a local monotonic clock. Pass it to `JournaledOnStepXFixture` as `tracking`
