@@ -80,9 +80,11 @@ leaves `started_at_utc` null. The source information also identifies
 sensor, lens and clock source as reported by the operator. Optional measured
 field of view gives the horizontal and vertical extents and method.
 Pi stills can include `pi_imaging` with the sensor mode, crop and transform
-recorded for the capture. When the selected surveyed report matches the
-recorded frame profile, provenance also carries `optics_setup_id` and
-`coverage_report_sha256`. These refer to the original private survey.
+recorded for the capture. Provenance can record the operator-reported
+`optical_assembly` as `bare` or `enclosed`. When present, the assembly must
+match the selected survey. When the report matches the recorded frame
+profile, provenance pins the private survey with `coverage_report_sha256`
+and identifies the setup with `optics_setup_id`.
 `orientation.sky_solution` remains null until there is a sky calibration.
 
 When the pinned survey includes point-level geometry, the observation carries

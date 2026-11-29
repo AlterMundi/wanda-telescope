@@ -20,6 +20,7 @@ from utils.observation_files import load_archive, read_archive_file, sync_path
 
 UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 MAX_COVERAGE_BYTES = 256 * 1024
+OPTICAL_ASSEMBLIES = ("bare", "enclosed")
 
 
 def load_object(raw, description):
@@ -29,12 +30,22 @@ def load_object(raw, description):
     return record
 
 
+def selected_optical_assembly(record):
+    assembly = record.get("optical_assembly")
+    if assembly is not None and assembly not in OPTICAL_ASSEMBLIES:
+        raise ValueError("Select bare or enclosed optics for optical_assembly")
+    return assembly
+
+
 def select_provenance(source):
     setup = source.get("optics_setup_id")
     pose = source.get("fixed_pose_id")
     if setup is not None and (not isinstance(setup, str) or not OBSERVATION_ID.fullmatch(setup)):
         raise ValueError("Select a valid optics setup ID")
     optics = {} if setup is None else {"optics_setup_id": setup}
+    assembly = selected_optical_assembly(source)
+    if assembly is not None:
+        optics["optical_assembly"] = assembly
     if pose is not None:
         if not isinstance(pose, str) or not OBSERVATION_ID.fullmatch(pose):
             raise ValueError("Select a valid fixed camera pose ID")
@@ -121,12 +132,19 @@ def optics_profile(observation):
     image, provenance, orientation = (observation[key] for key in ("image", "provenance", "orientation"))
     if type(orientation.get("mirrored")) is not bool:
         return None
-    return {"pi_imaging": imaging, "image_size_px": [image["width_px"], image["height_px"]],
-            "lens": provenance.get("lens"), "mirrored": orientation["mirrored"]}
+    profile = {"pi_imaging": imaging, "image_size_px": [image["width_px"], image["height_px"]],
+               "lens": provenance.get("lens"), "mirrored": orientation["mirrored"]}
+    assembly = selected_optical_assembly(provenance)
+    if assembly is not None:
+        profile["optical_assembly"] = assembly
+    return profile
 
 
 def verify_coverage(observation, report):
     provenance = observation["provenance"]
+    assembly = selected_optical_assembly(provenance)
+    if assembly is not None and report.get("assembly") != assembly:
+        raise ValueError("The selected coverage report does not match the frame's optical assembly")
     profile = optics_profile(observation)
     if (
         profile is None or not provenance.get("optics_setup_id")

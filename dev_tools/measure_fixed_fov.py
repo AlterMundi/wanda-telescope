@@ -9,7 +9,7 @@ from typing import NamedTuple
 
 from PIL import Image
 
-from dev_tools.export_pi_observation import load_object, optics_profile
+from dev_tools.export_pi_observation import OPTICAL_ASSEMBLIES, load_object, optics_profile, selected_optical_assembly
 from utils.horizon_samples import AXIS_BEARINGS, BEARINGS
 from utils.observation import OBSERVATION_ID, SHA256_HEX, manifest_bytes
 from utils.observation_files import load_archive, read_archive_file
@@ -190,7 +190,8 @@ def measure_selection(root, selection):
     kind = selection.get("provenance")
     if kind not in ("physical", "simulated"):
         raise ValueError("Select physical or simulated provenance")
-    if selection.get("assembly") not in ("bare", "enclosed"):
+    assembly = selection.get("assembly")
+    if assembly not in OPTICAL_ASSEMBLIES:
         raise ValueError("Select bare or enclosed optics")
     survey = selection.get("survey_method")
     if not isinstance(survey, str) or not survey.strip():
@@ -201,6 +202,9 @@ def measure_selection(root, selection):
     _, observation, _ = load_archive(root / path, node, digest)
     if observation["provenance"]["kind"] != kind:
         raise ValueError("Calibration provenance differs from the selected observation")
+    frame_assembly = selected_optical_assembly(observation["provenance"])
+    if frame_assembly is not None and frame_assembly != assembly:
+        raise ValueError("The survey optical assembly differs from the selected calibration observation")
     pose = selection.get("fixed_pose_id")
     if pose is not None and selected_id(pose, "fixed camera pose") != observation["provenance"].get("fixed_pose_id"):
         raise ValueError("The fixed camera pose differs from the selected calibration observation")
@@ -235,7 +239,7 @@ def measure_selection(root, selection):
     bound = "visible_span_deg" if uncertainty is None else "visible_span_lower_bound_deg"
     report = {
         "schema": "wanda.fixed-fov/v1", "node_id": node, "optics_setup_id": setup,
-        "assembly": selection["assembly"], "survey_method": survey, "provenance": kind,
+        "assembly": assembly, "survey_method": survey, "provenance": kind,
         "capture_id": observation["capture_id"], "manifest_sha256": digest, "image_sha256": image["sha256"],
         "image_size_px": size, "zenith_xy_px": zenith, "cross_ray_tolerance_px": tolerance,
         "axes": axes,

@@ -260,6 +260,30 @@ def test_qualifies_a_new_frame_using_the_exact_surveyed_optics(tmp_path, surveye
     assert "survey_method" not in geometry
 
 
+def test_survey_and_night_frame_must_record_the_same_optical_assembly(tmp_path):
+    source = {**OPTICS, "optical_assembly": "bare"}
+    _, selection = survey(tmp_path, source=source, imaging=IMAGING)
+    with pytest.raises(ValueError, match="optical assembly differs from the selected calibration"):
+        measure_selection(tmp_path, {**selection, "assembly": "enclosed"})
+
+    report = measure_selection(tmp_path, selection)
+    assert report["assembly"] == report["optics_profile"]["optical_assembly"] == "bare"
+    raw = manifest_bytes(report)
+    path = tmp_path / "coverage.json"
+    path.write_bytes(raw)
+    selected = {**source, "coverage_report": {"path": str(path), "sha256": sha256(raw).hexdigest()}}
+    jpeg = tmp_path / "night.jpg"
+    save_still_evidence(jpeg, np.zeros((280, 320, 3), dtype=np.uint8), {}, "2025-01-02T00:00:00Z", {}, imaging=IMAGING)
+    qualified = export_pi_observation(jpeg, tmp_path / "qualified", node_id=NODE, source=selected)
+    assert qualified["provenance"]["optical_assembly"] == "bare"
+    assert qualified["field_of_view"] == report["field_of_view"]
+
+    for assembly, reason in (("enclosed", "optical assembly"), (None, "optics and imaging profile")):
+        with pytest.raises(ValueError, match=reason):
+            export_pi_observation(jpeg, tmp_path / "mismatch", node_id=NODE, source={**selected, "optical_assembly": assembly})
+    assert not (tmp_path / "mismatch").exists()
+
+
 def test_export_and_archive_keep_unsurveyed_sections_unresolved(tmp_path):
     _, selection = survey(tmp_path, assembly="enclosed", obstructed=90, source=OPTICS, imaging=IMAGING)
     selection["rays"][1].pop("horizon_xy")

@@ -575,7 +575,7 @@ def test_fixed_pi_launcher_preserves_native_output_when_no_camera_can_be_selecte
 @pytest.fixture
 def surveyed_first_light(tmp_path, pi):
     source = {key: value for key, value in LIGHT_SOURCE.items() if key != "field_of_view"}
-    source.update(optics_setup_id="first-night-optics", fixed_pose_id="first-night-pose")
+    source.update(optics_setup_id="first-night-optics", fixed_pose_id="first-night-pose", optical_assembly="enclosed")
     backend, hardware = pi
     night, report = run(tmp_path, pi, source=source, camera_factory=lambda directory: backend(str(directory), still_mode=MODE))
     selected = report["frames"][1]
@@ -666,6 +666,18 @@ def test_later_survey_qualifies_the_original_night_frame_for_protected_capture(s
     repeated = client.get(OBSERVATORY_PREFIX + "/latest.json").get_json()
     assert repeated["exposure_us"] == startup["exposure_us"] and repeated["analogue_gain"] == startup["analogue_gain"]
     assert repeated["field_of_view"] == startup["field_of_view"]
+
+
+def test_protected_capture_rejects_an_optical_assembly_change(surveyed_first_light):
+    path, settings, camera, hardware, _, _ = surveyed_first_light
+    settings["source"]["optical_assembly"] = "bare"
+    path.write_bytes(manifest_bytes(settings))
+
+    with pytest.raises(ValueError, match="selected optics and image orientation"):
+        create_configured_observatory(path, camera)
+
+    assert hardware.capture_request.call_count == 2
+    assert not Path(settings["journal"]).exists()
 
 
 def test_surveyed_first_light_rejects_an_unrelated_manifest_change(surveyed_first_light):

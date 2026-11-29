@@ -418,7 +418,8 @@ the identified `sensor`, `lens` and `clock_source` only after verifying that
 unit. Optionally include `field_of_view` with numeric `horizontal_deg` and
 `vertical_deg` and a `method` string describing an operator-supplied
 measurement, or select the surveyed report as described below. Set
-`mirrored` if the stored image is mirrored. For simulated trials use
+`optical_assembly` to `bare` or `enclosed` to record the installed optics.
+Set `mirrored` if the stored image is mirrored. For simulated trials use
 `{"kind":"simulated","fixture_id":"pi-export-trial"}`.
 
 ```sh
@@ -458,13 +459,15 @@ buildings. A strongly tilted view needs its own calibration.
 [All-sky camera calibration example](https://arxiv.org/abs/2501.08358)
 
 Set `optics_setup_id` in the source information for the current sensor, lens,
-focus, mode and cover, then export the selected calibration JPEG to a local
-observation bundle. Create a
+focus, mode and cover. Set `optical_assembly` in both the calibration and
+night capture source information. Export the selected calibration JPEG to a
+local observation bundle. Create a
 private survey JSON file with `node_id`, `provenance`, `bundle` and
 `manifest_sha256` as for the other reducers. Supply `optics_setup_id` for the
 specific sensor, lens, focus and recording mode, and set `assembly` to `bare`
-or `enclosed`. Include a `survey_method`, the surveyed `zenith_xy` and the
-`cross_ray_tolerance_px` allowed by the physical marks and alignment.
+or `enclosed` to match the recorded optical assembly. Include a `survey_method`,
+the surveyed `zenith_xy` and the `cross_ray_tolerance_px` allowed by the physical
+marks and alignment.
 
 The `rays` array needs one entry each for 0° (right), 90° (down), 180° (left)
 and 270° (up), measured clockwise from image +X. Add the four diagonal rays
@@ -490,7 +493,8 @@ horizon mark, and measured exclusions. It gives the largest angular gap
 between visible marks, the radii and the smallest margin to the JPEG edge.
 Eight visible targets establish visibility at those bearings. Inspect the
 arcs between them for localized clipping and check glare separately.
-Compare bare and enclosed reports for the same `optics_setup_id` and orientation.
+Compare bare and enclosed reports with distinct `optics_setup_id` values.
+Keep the sensor mode, focus and camera pose fixed when comparing the cover.
 
 The optional `projection_trial` checks the lens projection and true-north
 orientation on the same JPEG. Set `projection` to `ARC` (equidistant) or
@@ -522,8 +526,9 @@ After verifying the focus and cover are still the same, use the same
 `optics_setup_id` for the night observation. Add `coverage_report` with the
 absolute local `path` and the exact `sha256` of `coverage.json` to the source
 information. The report must belong to the same node and setup. WANDA also
-matches the lens, sensor mode, crop, image dimensions and orientation before
-including the measured field and the report's digest in a new observation.
+matches the lens, recorded optical assembly, sensor mode, crop, image dimensions
+and orientation before including the measured field and the report's digest in
+a new observation.
 The survey can follow the first night if its optics and fixed pose still
 match the night frame. Re-export the original JPEG and retain the original
 run report when selecting the new [protected startup archive](OBSERVATION_CONTRACT.md#bind-the-archive-to-a-running-wanda-node).

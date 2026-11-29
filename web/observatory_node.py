@@ -58,7 +58,7 @@ def validate_capture_binding(settings, observation):
     mirrored = source.get("mirrored", False)
     if (physical["kind"] != "physical"
             or any(baseline.get(key) != physical.get(key)
-                   for key in ("kind", "sensor", "lens", "optics_setup_id", "fixed_pose_id"))
+                   for key in ("kind", "sensor", "lens", "optics_setup_id", "fixed_pose_id", "optical_assembly"))
             or observation.get("field_of_view") != field
             or type(mirrored) is not bool or observation["orientation"]["mirrored"] is not mirrored):
         raise ValueError("Protected capture requires a physical startup observation with the selected optics and image orientation")
