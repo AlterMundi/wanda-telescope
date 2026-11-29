@@ -113,6 +113,7 @@ test("keeps the exact surveyed image points and flags incomplete horizon bearing
   const archive = await loadArchivedObservation(new AbortController().signal)
   expect(archive.horizon).toEqual({
     zenith: [11, 7],
+    projection: null,
     samples: [
       { bearing: 0, state: "visible", point: [22, 7] },
       { bearing: 90, state: "outside_bracket", point: null },
@@ -120,6 +121,30 @@ test("keeps the exact surveyed image points and flags incomplete horizon bearing
       { bearing: 270, state: "unrecorded", point: null },
     ],
   })
+})
+
+const fixedPose = { ...survey, fixed_pose_id: "roof-a", optics_setup_id: "optics-2" }
+const projection = {
+  schema: "wanda.fixed-zenith-projection/v1", projection: "ARC", azimuth_sign: -1,
+  north_image_bearing_deg: 32, radial_scale_px: 7, max_check_error_px: 0.25,
+}
+
+test("reads the surveyed north direction inside its pinned observation", async () => {
+  provideArchive({ provenance: fixedPose,
+    orientation: { ...pixelCoordinates, horizon_samples: horizon, zenith_projection: projection } })
+  const archive = await loadArchivedObservation(new AbortController().signal)
+  expect(archive.horizon?.projection).toEqual({ north: 32, projection: "ARC", error: 0.25 })
+})
+
+test.each([
+  { provenance: survey },
+  { orientation: { ...pixelCoordinates, zenith_projection: projection } },
+  { orientation: { ...pixelCoordinates, horizon_samples: horizon,
+    zenith_projection: { ...projection, north_image_bearing_deg: 360 } } },
+])("rejects a zenith projection missing its verified geometry or pose", async changes => {
+  provideArchive({ provenance: fixedPose,
+    orientation: { ...pixelCoordinates, horizon_samples: horizon, zenith_projection: projection }, ...changes })
+  await expect(loadArchivedObservation(new AbortController().signal)).rejects.toThrow(/zenith projection/)
 })
 
 test.each([["unverified", { provenance: { kind: "simulated" } }, "invalid surveyed horizon"],

@@ -280,6 +280,13 @@ displayed as such. The page renders archive metadata with simulation marked
 explicitly and offers a download of the verified JPEG. For a matching horizon
 survey, **Horizon samples** overlays the measured zenith and visible points
 on the exact image and reports outside and unconfirmed bearings.
+When the coverage report has a checked projection and a matching fixed pose,
+`orientation.zenith_projection` carries the model code (`ARC` or `ZEA`),
+azimuth sign, image bearing of true north, pixel scale and maximum held-out
+pixel error under `wanda.fixed-zenith-projection/v1`. Image bearings increase
+clockwise from image +X in the stored pixel grid. The original horizon
+geometry supplies the zenith. The overlay marks the direction of true north.
+Both consumers can compare this orientation against the same manifest digest.
 
 For an operator's receiving instance, set `WANDA_CAPTURE_ORIGIN` to the exact
 HTTPS Home origin also selected in the node's `home_origin`. The default

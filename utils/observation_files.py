@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from utils.horizon_samples import validate_horizon_samples
+from utils.horizon_samples import validate_horizon_samples, validate_zenith_projection
 from utils.observation import OBSERVATION_ID, SHA256_HEX
 
 
@@ -61,6 +61,13 @@ def validate_archive_manifest(manifest, node_id, revision):
         ):
             raise ValueError("Surveyed horizon geometry needs a pinned survey and stored image coordinates")
         validate_horizon_samples(orientation["horizon_samples"], image["width_px"], image["height_px"])
+    if isinstance(orientation, dict) and "zenith_projection" in orientation:
+        if "horizon_samples" not in orientation or not all(
+            isinstance(provenance.get(key), str) and OBSERVATION_ID.fullmatch(provenance[key])
+            for key in ("fixed_pose_id", "optics_setup_id")
+        ):
+            raise ValueError("A surveyed zenith projection needs its pinned fixed pose and horizon geometry")
+        validate_zenith_projection(orientation["zenith_projection"])
     return observation
 
 

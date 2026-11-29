@@ -436,6 +436,14 @@ report if the projection misses the bounds or the orientation is ambiguous.
 The projection trial describes its surveyed targets. Coverage still comes
 from the visible and outside sightings and the intervening horizon checks.
 
+To carry checked orientation into the observation, use the same opaque
+`fixed_pose_id` in the calibration frame's source information, the survey
+selection and the night capture's source information. Use a new ID and
+survey after moving, turning or re-levelling the camera. The archive
+includes the selected projection, its true-north bearing in the JPEG and
+the maximum error on the separate check points. WANDA web shows **N** in
+the **Horizon samples** overlay for that fixed pose.
+
 After verifying the focus and cover are still the same, use the same
 `optics_setup_id` for the night observation. Add `coverage_report` with the
 absolute local `path` and the exact `sha256` of `coverage.json` to the source

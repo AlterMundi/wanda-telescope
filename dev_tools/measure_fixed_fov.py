@@ -201,6 +201,9 @@ def measure_selection(root, selection):
     _, observation, _ = load_archive(root / path, node, digest)
     if observation["provenance"]["kind"] != kind:
         raise ValueError("Calibration provenance differs from the selected observation")
+    pose = selection.get("fixed_pose_id")
+    if pose is not None and selected_id(pose, "fixed camera pose") != observation["provenance"].get("fixed_pose_id"):
+        raise ValueError("The fixed camera pose differs from the selected calibration observation")
 
     image = observation["image"]
     size = image["width_px"], image["height_px"]
@@ -248,6 +251,8 @@ def measure_selection(root, selection):
         report["altitude_uncertainty_deg"] = uncertainty
         if min(report["field_of_view"][axis] for axis in ("horizontal_deg", "vertical_deg")) <= 0:
             raise ValueError("The altitude uncertainty leaves no positive field-of-view bound")
+    if pose is not None:
+        report["fixed_pose_id"] = pose
     if "projection_trial" in selection:
         trial = selection["projection_trial"]
         if not isinstance(trial, dict):

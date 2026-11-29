@@ -27,10 +27,29 @@ function imagePoint(point: unknown, width: number, height: number): [number, num
   throw new Error("WANDA returned a surveyed point outside the archived image.")
 }
 
-function horizonSamples(orientation: unknown, survey: unknown, width: number, height: number) {
+function zenithProjection(raw: unknown, provenance: Record<string, unknown>) {
+  const value = dataObject(raw)
+  const { schema, projection, azimuth_sign: sign, north_image_bearing_deg: north,
+    radial_scale_px: scale, max_check_error_px: error } = value
+  if (Object.keys(value).length !== 6 || schema !== "wanda.fixed-zenith-projection/v1" ||
+      (projection !== "ARC" && projection !== "ZEA") || (sign !== 1 && sign !== -1) ||
+      typeof north !== "number" || !(north >= 0 && north < 360) || measured(scale) === null ||
+      typeof error !== "number" || !Number.isFinite(error) || error < 0 ||
+      ![provenance.fixed_pose_id, provenance.optics_setup_id].every(id => typeof id === "string" && observationId.test(id))) {
+    throw new Error("WANDA returned an invalid surveyed zenith projection.")
+  }
+  return { north, projection, error }
+}
+
+function horizonSamples(orientation: unknown, provenance: Record<string, unknown>, width: number, height: number) {
   if (orientation == null) return null
   const image = dataObject(orientation)
-  if (!Object.hasOwn(image, "horizon_samples")) return null
+  const hasProjection = Object.hasOwn(image, "zenith_projection")
+  if (!Object.hasOwn(image, "horizon_samples")) {
+    if (hasProjection) throw new Error("WANDA returned a zenith projection without horizon geometry.")
+    return null
+  }
+  const survey = provenance.coverage_report_sha256
   const geometry = dataObject(image.horizon_samples)
   if (geometry.schema !== "wanda.horizon-samples/v1" || !Array.isArray(geometry.samples) ||
       geometry.samples.length > 8 || typeof survey !== "string" || !sha256.test(survey) ||
@@ -54,7 +73,7 @@ function horizonSamples(orientation: unknown, survey: unknown, width: number, he
   if (![0, 90, 180, 270].every(bearing => samples.some(sample => sample.bearing === bearing))) {
     throw new Error("WANDA returned incomplete surveyed axes.")
   }
-  return { zenith, samples }
+  return { zenith, samples, projection: hasProjection ? zenithProjection(image.zenith_projection, provenance) : null }
 }
 
 async function readArchive(path: string, signal: AbortSignal, revision?: string) {
@@ -138,7 +157,7 @@ async function loadSelection(signal: AbortSignal) {
   const field = observation.field_of_view == null ? null : dataObject(observation.field_of_view)
   const horizontal = measured(field?.horizontal_deg)
   const vertical = measured(field?.vertical_deg)
-  const horizon = horizonSamples(observation.orientation, provenance.coverage_report_sha256, width, height)
+  const horizon = horizonSamples(observation.orientation, provenance, width, height)
   return {
     capture, node, capturedAt, width, height, revision, imageDigest,
     jpeg: new Blob([jpeg], { type: "image/jpeg" }),

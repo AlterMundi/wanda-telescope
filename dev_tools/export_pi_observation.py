@@ -12,7 +12,7 @@ from PIL import Image
 from camera.pi_still import (
     STILL_PRIVATE_PREFIX, PiStillOpticsMismatch, PiStillProfileMismatch, pixel_vector, positive_gain, positive_integer,
 )
-from utils.horizon_samples import geometry_from_survey
+from utils.horizon_samples import geometry_from_survey, projection_from_survey
 from utils.observation import OBSERVATION_ID, SHA256_HEX, manifest_bytes
 from utils.observation_files import read_archive_file
 
@@ -30,9 +30,14 @@ def load_object(raw, description):
 
 def select_provenance(source):
     setup = source.get("optics_setup_id")
+    pose = source.get("fixed_pose_id")
     if setup is not None and (not isinstance(setup, str) or not OBSERVATION_ID.fullmatch(setup)):
         raise ValueError("Select a valid optics setup ID")
     optics = {} if setup is None else {"optics_setup_id": setup}
+    if pose is not None:
+        if not isinstance(pose, str) or not OBSERVATION_ID.fullmatch(pose):
+            raise ValueError("Select a valid fixed camera pose ID")
+        optics["fixed_pose_id"] = pose
     if source.get("kind") == "simulated":
         fixture_id = source.get("fixture_id")
         if not isinstance(fixture_id, str) or not OBSERVATION_ID.fullmatch(fixture_id):
@@ -128,6 +133,11 @@ def verify_coverage(observation, report):
         or provenance["optics_setup_id"] != report.get("optics_setup_id") or profile != report.get("optics_profile")
     ):
         raise ValueError("The selected coverage report does not match the frame's optics and imaging profile")
+    pose = report.get("fixed_pose_id")
+    if pose is not None and (
+        not isinstance(pose, str) or not OBSERVATION_ID.fullmatch(pose) or pose != provenance.get("fixed_pose_id")
+    ):
+        raise ValueError("The selected coverage report does not match the frame's fixed camera pose")
 
 
 def select_times(record):
@@ -251,6 +261,11 @@ def export_pi_observation(jpeg, output, *, node_id, session_id=None, source, sti
         geometry = geometry_from_survey(coverage, image["width_px"], image["height_px"])
         if geometry is not None:
             observation["orientation"]["horizon_samples"] = geometry
+        projection = projection_from_survey(coverage)
+        if projection is not None:
+            if geometry is None:
+                raise ValueError("A surveyed zenith projection needs horizon geometry in the stored image")
+            observation["orientation"]["zenith_projection"] = projection
     status = {
         "schema": "wanda.node-status/v1",
         "node_id": node_id, "latest_capture_id": capture_id, "camera_ready": False,

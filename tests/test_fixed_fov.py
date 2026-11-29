@@ -174,6 +174,45 @@ def test_projection_trial_retains_ambiguous_orientation_and_rejects_reused_targe
         measure_selection(tmp_path, selection)
 
 
+@pytest.mark.parametrize("state", ["same-pose", "different-pose", "no-pose", "failed-check"])
+def test_projection_export_requires_same_fixed_pose_and_passed_check(tmp_path, state):
+    source = {**SOURCE, "optics_setup_id": SETUP, "fixed_pose_id": "pose-a"}
+    _, selection = survey(tmp_path, source=source, imaging=IMAGING)
+    selection["projection_trial"] = projection_trial("ARC", 1)
+    if state != "no-pose":
+        selection["fixed_pose_id"] = "pose-a"
+        with pytest.raises(ValueError, match="fixed camera pose differs"):
+            measure_selection(tmp_path, {**selection, "fixed_pose_id": "pose-b"})
+    if state == "failed-check":
+        selection["projection_trial"]["targets"][-1]["xy"][0] += 5
+    report = measure_selection(tmp_path, selection)
+    path = tmp_path / "survey.json"
+    raw = manifest_bytes(report)
+    path.write_bytes(raw)
+    selected = {**source, "coverage_report": {"path": str(path), "sha256": sha256(raw).hexdigest()}}
+    if state == "different-pose":
+        with pytest.raises(ValueError, match="frame's fixed camera pose"):
+            export_pi_observation(tmp_path / "bare.jpg", tmp_path / "with-projection", node_id=NODE,
+                                  source={**selected, "fixed_pose_id": "pose-b"})
+        return
+    output = tmp_path / "with-projection"
+    result = export_pi_observation(tmp_path / "bare.jpg", output, node_id=NODE, source=selected)
+    data = (output / "latest.json").read_bytes()
+    assert validate_archive_manifest(data, NODE, sha256(data).hexdigest()) == result
+    assert "horizon_samples" in result["orientation"]
+    if state != "same-pose":
+        assert "zenith_projection" not in result["orientation"]
+        return
+    projected = result["orientation"]["zenith_projection"]
+    assert projected["schema"] == "wanda.fixed-zenith-projection/v1" and projected["projection"] == "ARC"
+    assert projected["north_image_bearing_deg"] == pytest.approx(37)
+    assert result["orientation"]["sky_solution"] is None and "marker-0" not in data.decode()
+    del result["provenance"]["fixed_pose_id"]
+    incorrect = manifest_bytes(result)
+    with pytest.raises(ValueError, match="pinned fixed pose"):
+        validate_archive_manifest(incorrect, NODE, sha256(incorrect).hexdigest())
+
+
 def test_refuses_provenance_mismatch_unpinned_image_and_bad_survey_geometry(tmp_path):
     _, selection = survey(tmp_path, "enclosed", obstructed=0)
     with pytest.raises(ValueError, match="differs from the selected observation"):

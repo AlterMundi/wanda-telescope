@@ -72,6 +72,20 @@ function ObservationDetails({ archive, imageUrl }: { archive: Archive; imageUrl:
   const horizon = archive.horizon
   const visible = horizon?.samples.filter(sample => sample.point !== null) ?? []
   const outside = horizon?.samples.filter(sample => sample.state === "outside_bracket").length ?? 0
+  const projection = horizon?.projection
+  const checkError = projection && projection.error > 0 && projection.error < 0.01 ? "<0.01" :
+    projection?.error.toLocaleString("en-US", { maximumFractionDigits: 2 })
+  let northMark: [number, number] | null = null
+  if (horizon && projection) {
+    const [x, y] = horizon.zenith
+    const angle = Math.PI * projection.north / 180
+    const dx = Math.cos(angle)
+    const dy = Math.sin(angle)
+    const xEdge = Math.abs(dx) < 1e-12 ? Infinity : (dx < 0 ? -x : archive.width - 1 - x) / dx
+    const yEdge = Math.abs(dy) < 1e-12 ? Infinity : (dy < 0 ? -y : archive.height - 1 - y) / dy
+    const distance = 0.4 * Math.min(xEdge, yEdge)
+    if (distance > 0) northMark = [x + dx * distance, y + dy * distance]
+  }
 
   function position([x, y]: [number, number]) {
     return { left: `${100 * (x + 0.5) / archive.width}%`, top: `${100 * (y + 0.5) / archive.height}%` }
@@ -94,6 +108,10 @@ function ObservationDetails({ archive, imageUrl }: { archive: Archive; imageUrl:
                     className="absolute size-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-cyan-200 outline outline-1 outline-black"
                     style={position(point)} />
                 ))}
+                {northMark && (
+                  <span data-true-north style={position(northMark)}
+                    className="absolute min-w-6 -translate-x-1/2 -translate-y-1/2 rounded-full border border-white bg-black px-1 text-center text-base font-semibold text-white">N</span>
+                )}
               </div>
             )}
           </div>
@@ -115,6 +133,7 @@ function ObservationDetails({ archive, imageUrl }: { archive: Archive; imageUrl:
               <div className="flex flex-wrap gap-x-4 gap-y-2">
                 <span className="flex items-center gap-2"><span aria-hidden="true" className="size-3 border-2 border-amber-700 dark:border-amber-300" /> Zenith</span>
                 <span className="flex items-center gap-2"><span aria-hidden="true" className="size-3 rounded-full border-2 border-cyan-700 dark:border-cyan-200" /> Visible horizon</span>
+                {projection && <span>True north direction{northMark ? " (N)" : ""} · {projection.projection}, {checkError} px max check error</span>}
               </div>
             </div>
           )}

@@ -55,7 +55,8 @@ def create_configured_observatory(path, camera):
         baseline = selected["provenance"]
         mirrored = source.get("mirrored", False)
         if (physical["kind"] != "physical"
-                or any(baseline.get(key) != physical.get(key) for key in ("kind", "sensor", "lens", "optics_setup_id"))
+                or any(baseline.get(key) != physical.get(key)
+                       for key in ("kind", "sensor", "lens", "optics_setup_id", "fixed_pose_id"))
                 or selected.get("field_of_view") != field
                 or type(mirrored) is not bool or selected["orientation"]["mirrored"] is not mirrored):
             raise ValueError("Protected capture requires a physical startup observation with the selected optics and image orientation")
