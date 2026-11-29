@@ -405,13 +405,36 @@ python -m dev_tools.measure_fixed_fov /path/to/private/survey.json > /path/to/pr
 ```
 
 The report gives a visible lower bound and a bracket for each angular span.
-It records horizon sightings, their radii and the smallest measured margin
-to the JPEG edge. An outside target at or above 0° puts that ray's horizon
-beyond the surveyed usable edge. A missing horizon entry with the edge
-below the horizon is unrecorded. Eight visible targets establish visibility
-at those bearings. Inspect the arcs between them for localized clipping and
-check glare separately. Compare bare and enclosed reports for the same
-`optics_setup_id` and orientation.
+Set `altitude_uncertainty_deg` to the absolute error bound of the angle
+measurement when known. The report retains the nominal measurements and
+uses the conservative lower bound in the exported field of view. A target
+beyond the usable edge establishes an excluded horizon on its ray when the
+target's lower altitude bound is at or above 0°.
+
+The horizon summary lists unmeasured bearings, measured rays without a
+horizon mark, and measured exclusions. It gives the largest angular gap
+between visible marks, the radii and the smallest margin to the JPEG edge.
+Eight visible targets establish visibility at those bearings. Inspect the
+arcs between them for localized clipping and check glare separately.
+Compare bare and enclosed reports for the same `optics_setup_id` and orientation.
+
+The optional `projection_trial` checks the lens projection and true-north
+orientation on the same JPEG. Set `projection` to `ARC` (equidistant) or
+`ZEA` (equal area), and select positive `max_fit_error_px` and
+`max_check_error_px` limits from the target and pixel measurement precision.
+Give each `targets` entry an `id`, `role` (`fit` or `check`), `true_azimuth_deg`
+clockwise from true north, `altitude_deg` from 0° to below zenith, and `xy`
+in the original JPEG. Use at least three fit and two separate check points,
+distributed across azimuth and altitude, including near the field edge.
+[Celestial projection definitions](https://www.aoc.nrao.edu/~egreisen/AnAII.pdf)
+
+The reducer fits radial scale and image rotation around the surveyed zenith.
+It tests both directions of increasing azimuth and records the predicted
+pixel and error for each held-out point. It selects the orientation only
+when one direction passes both error bounds. Exit 2 preserves the survey
+report if the projection misses the bounds or the orientation is ambiguous.
+The projection trial describes its surveyed targets. Coverage still comes
+from the visible and outside sightings and the intervening horizon checks.
 
 After verifying the focus and cover are still the same, use the same
 `optics_setup_id` for the night observation. Add `coverage_report` with the

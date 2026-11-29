@@ -71,6 +71,7 @@ def test_cli_pins_evidence_for_eight_visible_horizon_targets_and_exports_extent(
     assert report["image_sha256"] == observation["image"]["sha256"]
     assert report["provenance"] == "simulated"
     assert report["horizon"]["all_eight_sampled_positions_visible"] is True
+    assert report["horizon"]["largest_gap_between_visible_marks_deg"] == 45
     assert report["horizon"]["radius_range_px"] == pytest.approx([110, 110])
     assert report["horizon"]["min_frame_margin_px"] == 29
     assert report["axes"]["horizontal"] == report["axes"]["vertical"] == {"visible_span_deg": 180, "outside_span_deg": 184}
@@ -96,7 +97,81 @@ def test_cover_trial_brackets_clipping_without_extrapolating_visibility(tmp_path
     four_rays[0] = {key: value for key, value in four_rays[0].items() if key != "horizon_xy"}
     partial = measure_selection(tmp_path, {**selection, "rays": four_rays})
     assert partial["horizon"]["measured_bearings"] == 4
+    assert partial["horizon"]["unmeasured_bearings_deg"] == [45, 135, 225, 315]
+    assert partial["horizon"]["unrecorded_horizon_bearings_deg"] == [0]
+    assert partial["horizon"]["outside_horizon_bearings_deg"] == [90]
+    assert partial["horizon"]["largest_gap_between_visible_marks_deg"] == 270
     assert partial["rays"][0]["horizon"] == "unrecorded"
+
+
+def test_uncertainty_limits_the_exported_visible_span_and_excluded_horizon(tmp_path):
+    _, selection = survey(tmp_path, "enclosed", obstructed=90)
+    selection["rays"][2].update(visible_altitude_deg=1, outside_altitude_deg=0.1)
+    result = measure_selection(tmp_path, {**selection, "altitude_uncertainty_deg": 0.25})
+    assert result["axes"]["horizontal"]["visible_span_deg"] == 180
+    assert result["field_of_view"]["horizontal_deg"] == 179.5
+    assert result["axes"]["vertical"]["outside_span_upper_bound_deg"] == pytest.approx(182.4)
+    assert result["horizon"]["outside_horizon_bearings_deg"] == []
+    assert result["horizon"]["unrecorded_horizon_bearings_deg"] == [90]
+    assert result["horizon"]["largest_gap_between_visible_marks_deg"] == 90
+
+
+def projection_trial(code, sign, *, directions=None):
+    if directions is None:
+        directions = [(14, 0), (119, 31), (203, 56), (310, 69), (65, 11), (241, 45)]
+    targets = []
+    for index, (azimuth, altitude) in enumerate(directions):
+        radial = (math.pi / 2 - math.radians(altitude) if code == "ARC"
+                  else math.sqrt(2 - 2 * math.sin(math.radians(altitude))))
+        targets.append({"id": f"marker-{index}", "role": "fit" if index < 4 else "check",
+                        "true_azimuth_deg": azimuth, "altitude_deg": altitude,
+                        "xy": marked_xy(37 + sign * azimuth, 80 * radial)})
+    return {"projection": code, "max_fit_error_px": 0.5, "max_check_error_px": 0.5, "targets": targets}
+
+
+@pytest.mark.parametrize(("code", "sign"), [("ARC", 1), ("ZEA", -1)])
+def test_fits_true_north_orientation_and_checks_a_pinned_projection(tmp_path, code, sign):
+    observation, selection = survey(tmp_path)
+    selection["projection_trial"] = projection_trial(code, sign)
+    result = measure_selection(tmp_path, selection)
+    trial = result["projection_trial"]
+    assert result["provenance"] == "simulated" and result["image_sha256"] == observation["image"]["sha256"]
+    assert trial["state"] == "checked" and trial["selected_sign"] == sign
+    fitted, = [candidate for candidate in trial["candidates"] if candidate["within_error_bounds"]]
+    assert fitted["radial_scale_px"] == pytest.approx(80)
+    assert fitted["north_image_bearing_deg"] == pytest.approx(37)
+    assert fitted["max_error_px"]["check"] < 1e-8
+    assert [target["role"] for target in fitted["targets"]].count("check") == 2
+
+
+def test_projection_trial_keeps_coverage_and_rejects_an_independent_miss(tmp_path):
+    _, selection = survey(tmp_path)
+    trial = projection_trial("ARC", 1)
+    trial["targets"][-1]["xy"][0] += 10
+    selection["projection_trial"] = trial
+    file = tmp_path / "invalid-model.json"
+    file.write_bytes(manifest_bytes(selection))
+    result = subprocess.run([sys.executable, "-m", "dev_tools.measure_fixed_fov", str(file)],
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 2, result.stderr
+    report = json.loads(result.stdout)
+    trial = report["projection_trial"]
+    assert trial["state"] == "outside_error_bounds" and trial["selected_sign"] is None
+    direct = trial["candidates"][0]
+    assert direct["max_error_px"]["fit"] < 1e-8 and direct["max_error_px"]["check"] == pytest.approx(10)
+    assert report["horizon"]["all_eight_sampled_positions_visible"]
+
+
+def test_projection_trial_retains_ambiguous_orientation_and_rejects_reused_targets(tmp_path):
+    _, selection = survey(tmp_path)
+    targets = [(0, 40), (180, 35), (0, 75), (180, 65), (0, 50), (180, 20)]
+    selection["projection_trial"] = projection_trial("ZEA", -1, directions=targets)
+    trial = measure_selection(tmp_path, selection)["projection_trial"]
+    assert trial["state"] == "ambiguous" and trial["selected_sign"] is None
+    items = selection["projection_trial"]["targets"]
+    items[-1] = {**items[0], "role": "check", "id": "duplicate-fit-pixels"}
+    with pytest.raises(ValueError, match="distinct ID, pixel and sky direction"):
+        measure_selection(tmp_path, selection)
 
 
 def test_refuses_provenance_mismatch_unpinned_image_and_bad_survey_geometry(tmp_path):

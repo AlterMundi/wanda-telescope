@@ -1,9 +1,11 @@
 """Reduce a surveyed field-of-view trial for a zenith-facing WANDA camera."""
 
 import argparse
+import cmath
 from hashlib import sha256
 import math
 from pathlib import Path
+from typing import NamedTuple
 
 from PIL import Image
 
@@ -14,6 +16,15 @@ from utils.observation_files import load_archive, read_archive_file
 
 
 MAX_SELECTION_BYTES = 64 * 1024
+
+
+class ProjectionTarget(NamedTuple):
+    marker: str
+    role: str
+    azimuth_deg: float
+    altitude_deg: float
+    measured_offset: complex
+    radial_basis: complex
 
 
 def selected_id(value, label):
@@ -48,7 +59,7 @@ def radial_point(value, *, image_size, zenith, direction, tolerance, label):
     }
 
 
-def measure_ray(item, image_size, zenith, tolerance):
+def measure_ray(item, image_size, zenith, tolerance, altitude_uncertainty=0):
     bearing = item.get("bearing_deg")
     if type(bearing) is not int or bearing not in BEARINGS:
         raise ValueError("Ray bearing must be a multiple of 45° from 0° through 315°")
@@ -65,7 +76,7 @@ def measure_ray(item, image_size, zenith, tolerance):
         "bearing_deg": bearing,
         "visible_altitude_deg": visible, "outside_altitude_deg": outside,
         "visible": visible_point,
-        "horizon": "outside_bracket" if outside >= 0 else "unrecorded",
+        "horizon": "outside_bracket" if outside >= altitude_uncertainty else "unrecorded",
     }
     if horizon is not None:
         if visible > 0 or outside >= 0:
@@ -75,11 +86,101 @@ def measure_ray(item, image_size, zenith, tolerance):
     return result
 
 
-def axis_bracket(first, second):
+def axis_bracket(first, second, altitude_uncertainty=None):
     # Both surveyed rays are in one vertical plane on opposite sides of zenith.
-    return {
+    window = {
         "visible_span_deg": 180 - first["visible_altitude_deg"] - second["visible_altitude_deg"],
         "outside_span_deg": 180 - first["outside_altitude_deg"] - second["outside_altitude_deg"],
+    }
+    if altitude_uncertainty is not None:
+        window.update({
+            "visible_span_lower_bound_deg": 180 - sum(min(90, ray["visible_altitude_deg"] + altitude_uncertainty)
+                                                     for ray in (first, second)),
+            "outside_span_upper_bound_deg": 180 - sum(max(-90, ray["outside_altitude_deg"] - altitude_uncertainty)
+                                                     for ray in (first, second)),
+        })
+    return window
+
+
+def horizon_summary(results):
+    visible = sorted(bearing for bearing, ray in results.items() if ray["horizon"] == "visible")
+    marks = [results[bearing]["horizon_point"] for bearing in visible]
+    gaps = [end - start for start, end in zip(visible, [*visible[1:], visible[0] + 360])] if visible else []
+    return {
+        "measured_bearings": len(results), "visible_bearings": len(visible),
+        "all_eight_sampled_positions_visible": len(visible) == len(BEARINGS),
+        "unmeasured_bearings_deg": sorted(BEARINGS - results.keys()),
+        "unrecorded_horizon_bearings_deg": sorted(key for key, ray in results.items() if ray["horizon"] == "unrecorded"),
+        "outside_horizon_bearings_deg": sorted(key for key, ray in results.items() if ray["horizon"] == "outside_bracket"),
+        "largest_gap_between_visible_marks_deg": max(gaps) if gaps else None,
+        "radius_range_px": [min(p["radius_px"] for p in marks), max(p["radius_px"] for p in marks)] if marks else None,
+        "min_frame_margin_px": min((p["frame_margin_px"] for p in marks), default=None),
+    }
+
+
+def fit_zenith_projection(selection, size, zenith):
+    """Fit a selected radial law and check it on separate surveyed targets."""
+    code = selection.get("projection")
+    limits = {role: selection.get(f"max_{role}_error_px") for role in ("fit", "check")}
+    if code not in ("ARC", "ZEA") or any(not finite_number(limit) or limit <= 0 for limit in limits.values()):
+        raise ValueError("Select ARC or ZEA with positive pixel error bounds for fit and check targets")
+    targets = selection.get("targets")
+    if not isinstance(targets, list) or not all(isinstance(item, dict) for item in targets):
+        raise ValueError("Select separate surveyed fit and check targets")
+    center = complex(*zenith)
+    observations = []
+    for item in targets:
+        target = selected_id(item.get("id"), "projection target")
+        role, azimuth, altitude = (item.get(key) for key in ("role", "true_azimuth_deg", "altitude_deg"))
+        if role not in ("fit", "check") or not all(map(finite_number, (azimuth, altitude))) or not (0 <= azimuth < 360 and 0 <= altitude < 90):
+            raise ValueError("Use true azimuth clockwise from north and altitude from 0° to below zenith")
+        measured = complex(*image_position(item.get("xy"), *size, target)) - center
+        if not measured:
+            raise ValueError("A projection target with a nonzero zenith distance must differ from the surveyed zenith")
+        zenith_rad = math.radians(90 - altitude)
+        radius = zenith_rad if code == "ARC" else 2 * math.sin(zenith_rad / 2)
+        basis = cmath.rect(radius, math.radians(azimuth))
+        observations.append(ProjectionTarget(target, role, azimuth, altitude, measured, basis))
+    if any(len({getattr(row, field) for row in observations}) != len(observations)
+           for field in ("marker", "measured_offset", "radial_basis")):
+        raise ValueError("Each fit and check target needs a distinct ID, pixel and sky direction")
+    data = {role: [row for row in observations if row.role == role] for role in limits}
+    if len(data["fit"]) < 3 or len(data["check"]) < 2:
+        raise ValueError("Use at least three fit targets and two independent check targets")
+
+    def fit_direction(sign):
+        def oriented(basis):
+            return basis if sign == 1 else basis.conjugate()
+
+        # Least-squares scale and rotation for one direction of increasing azimuth.
+        denominator = sum(abs(row.radial_basis) ** 2 for row in data["fit"])
+        coefficient = sum(row.measured_offset * oriented(row.radial_basis).conjugate()
+                          for row in data["fit"]) / denominator
+        rows = []
+        for target, role, azimuth, altitude, measured, basis in observations:
+            projected = coefficient * oriented(basis)
+            absolute = center + projected
+            error = abs(projected - measured)
+            rows.append({
+                "id": target, "role": role, "true_azimuth_deg": azimuth, "altitude_deg": altitude,
+                "measured_xy_px": [(center + measured).real, (center + measured).imag],
+                "predicted_xy_px": [absolute.real, absolute.imag], "error_px": error,
+            })
+        maximum = {role: max(row["error_px"] for row in rows if row["role"] == role) for role in limits}
+        return {
+            "azimuth_sign": sign, "radial_scale_px": abs(coefficient),
+            "north_image_bearing_deg": math.degrees(cmath.phase(coefficient)) % 360,
+            "max_error_px": maximum, "targets": rows,
+            "within_error_bounds": bool(coefficient) and all(maximum[role] <= limits[role] for role in limits),
+        }
+
+    candidates = [fit_direction(sign) for sign in (1, -1)]
+    accepted = [candidate for candidate in candidates if candidate["within_error_bounds"]]
+    return {
+        "schema": "wanda.zenith-projection-trial/v1", "projection": code, "max_allowed_error_px": limits,
+        "state": "checked" if len(accepted) == 1 else "ambiguous" if accepted else "outside_error_bounds",
+        "selected_sign": accepted[0]["azimuth_sign"] if len(accepted) == 1 else None,
+        "candidates": candidates,
     }
 
 
@@ -110,10 +211,13 @@ def measure_selection(root, selection):
     rays = selection.get("rays")
     if not isinstance(rays, list) or not all(isinstance(item, dict) for item in rays):
         raise ValueError("Select surveyed image rays")
+    uncertainty = selection.get("altitude_uncertainty_deg")
+    if uncertainty is not None and (not finite_number(uncertainty) or not 0 <= uncertainty < 90):
+        raise ValueError("Select an altitude measurement uncertainty from 0° to below 90°")
 
     results = {}
     for item in rays:
-        measurement = measure_ray(item, size, zenith, tolerance)
+        measurement = measure_ray(item, size, zenith, tolerance, uncertainty or 0)
         bearing = measurement["bearing_deg"]
         if bearing in results:
             raise ValueError(f"Ray bearing {bearing}° was selected more than once")
@@ -121,8 +225,11 @@ def measure_selection(root, selection):
     if not AXIS_BEARINGS <= results.keys():
         raise ValueError("The field-of-view axes need 0°, 90°, 180° and 270° sightings")
 
-    axes = {"horizontal": axis_bracket(results[0], results[180]), "vertical": axis_bracket(results[90], results[270])}
-    visible_horizon = [item["horizon_point"] for item in results.values() if item["horizon"] == "visible"]
+    axes = {
+        "horizontal": axis_bracket(results[0], results[180], uncertainty),
+        "vertical": axis_bracket(results[90], results[270], uncertainty),
+    }
+    bound = "visible_span_deg" if uncertainty is None else "visible_span_lower_bound_deg"
     report = {
         "schema": "wanda.fixed-fov/v1", "node_id": node, "optics_setup_id": setup,
         "assembly": selection["assembly"], "survey_method": survey, "provenance": kind,
@@ -130,19 +237,22 @@ def measure_selection(root, selection):
         "image_size_px": size, "zenith_xy_px": zenith, "cross_ray_tolerance_px": tolerance,
         "axes": axes,
         "field_of_view": {
-            "horizontal_deg": axes["horizontal"]["visible_span_deg"],
-            "vertical_deg": axes["vertical"]["visible_span_deg"],
+            "horizontal_deg": axes["horizontal"][bound],
+            "vertical_deg": axes["vertical"][bound],
             "method": "Surveyed visible lower bounds along the horizontal and vertical image axes through zenith",
         },
-        "horizon": {
-            "measured_bearings": len(results), "visible_bearings": len(visible_horizon),
-            "all_eight_sampled_positions_visible": len(visible_horizon) == len(BEARINGS),
-            "radius_range_px": [min(p["radius_px"] for p in visible_horizon), max(p["radius_px"] for p in visible_horizon)]
-            if visible_horizon else None,
-            "min_frame_margin_px": min((p["frame_margin_px"] for p in visible_horizon), default=None),
-        },
+        "horizon": horizon_summary(results),
         "rays": [results[key] for key in sorted(results)],
     }
+    if uncertainty is not None:
+        report["altitude_uncertainty_deg"] = uncertainty
+        if min(report["field_of_view"][axis] for axis in ("horizontal_deg", "vertical_deg")) <= 0:
+            raise ValueError("The altitude uncertainty leaves no positive field-of-view bound")
+    if "projection_trial" in selection:
+        trial = selection["projection_trial"]
+        if not isinstance(trial, dict):
+            raise ValueError("Select a projection trial object")
+        report["projection_trial"] = fit_zenith_projection(trial, size, zenith)
     archived_setup = observation["provenance"].get("optics_setup_id")
     if archived_setup is not None and archived_setup != setup:
         raise ValueError("The survey optics setup differs from the selected observation")
@@ -165,7 +275,8 @@ def main():
     except (OSError, ValueError, KeyError, TypeError, OverflowError, Image.DecompressionBombError) as error:
         parser.exit(1, f"{error}\n")
     print(output, end="")
+    return 2 if report.get("projection_trial", {}).get("state") in ("ambiguous", "outside_error_bounds") else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
