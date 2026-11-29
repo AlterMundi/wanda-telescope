@@ -113,11 +113,23 @@ and the same check in one report. It includes the focus controls advertised
 by the opened driver and the `LensPosition` range if present. Picamera2
 normally expresses this range in dioptres, with zero for infinity. The command
 can read an existing listing offline without `--configure`.
-Reported ranges describe the configuration.
-Use a completed still to establish delivered exposure and gain. The camera
-identifier and raw inventory remain with the private bench record.
+The camera identifier and raw inventory remain with the private bench record.
 [Native camera and mode options](https://www.raspberrypi.com/documentation/accessories/camera-software.html#list-cameras)
 · [Picamera2 sensor modes](https://datasheets.raspberrypi.com/camera/picamera2-manual.pdf)
+
+To check a proposed manual shutter and gain, pass both values with
+`--configure`. Use the exact ID and mode exported above.
+
+```sh
+/usr/bin/python3 -Es -m dev_tools.check_pi_camera --live --configure \
+    --exposure-us 5000000 --gain 1.25
+```
+
+The report compares the requested values with the controls WANDA would send
+for a still. It includes the configured frame-duration ceiling in microseconds
+when available. An exact request outside those limits produces a report and
+exit 2. The check leaves the stream stopped and does not send manual shutter
+or gain controls. Measure the delivered shutter and gain from a completed frame.
 
 ## Confirm exposure with saved-frame metadata
 

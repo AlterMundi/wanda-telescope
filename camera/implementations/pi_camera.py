@@ -574,7 +574,17 @@ class PiCamera(AbstractCamera):
         """Convert ISO value to gain."""
         return iso / 100.0
     
-    def _apply_exposure_controls(self, still_profile=None):
+    def plan_still_controls(self, still_profile):
+        """Report the controls the current still configuration would let WANDA send."""
+        with self._still_lock:
+            controls = self._resolve_exposure_controls(still_profile)
+            return {
+                "configured_frame_ceiling_us": self._frame_ceiling_us,
+                "applicable": still_profile.accepts_controls(controls),
+                "planned_controls": controls,
+            }
+
+    def _resolve_exposure_controls(self, still_profile):
         capabilities = self.camera.camera_controls
         controls = {}
         manual = still_profile is not None or self.exposure_mode == "manual"
@@ -594,10 +604,11 @@ class PiCamera(AbstractCamera):
             if gain_limits is not None:
                 lower, upper = gain_limits
                 controls["AnalogueGain"] = max(lower, min(gain, upper))
-        if still_profile is not None and (
-            controls.get("AeEnable") is not False
-            or not still_profile.matches(controls.get("ExposureTime"), controls.get("AnalogueGain"))
-        ):
+        return controls
+
+    def _apply_exposure_controls(self, still_profile=None):
+        controls = self._resolve_exposure_controls(still_profile)
+        if still_profile is not None and not still_profile.accepts_controls(controls):
             raise PiStillProfileMismatch("profile_unavailable", "The selected still mode cannot apply the capture profile")
         if controls:
             try:

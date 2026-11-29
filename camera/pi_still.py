@@ -64,6 +64,11 @@ class PiStillProfile:
     def requested_controls(self):
         return {"exposure_mode": "manual", **asdict(self)}
 
+    def accepts_controls(self, controls):
+        return controls.get("AeEnable") is False and self.matches(
+            controls.get("ExposureTime"), controls.get("AnalogueGain")
+        )
+
 
 def parse_still_mode(value):
     if value is None:

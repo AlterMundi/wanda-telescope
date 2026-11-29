@@ -13,7 +13,7 @@ from subprocess import DEVNULL, PIPE, Popen, TimeoutExpired
 from tempfile import TemporaryDirectory
 from time import monotonic
 
-from camera.pi_still import configured_still_mode, control_range, parse_still_mode
+from camera.pi_still import PiStillProfile, configured_still_mode, control_range, parse_still_mode
 from utils.observation import manifest_bytes
 from utils.observation_files import read_archive_file
 
@@ -146,7 +146,7 @@ def select_camera(raw, camera_id=None, still_mode=None):
     return report
 
 
-def probe_configuration(selection, *, camera_type=None):
+def probe_configuration(selection, *, camera_type=None, still_profile=None):
     """Configure with the same WANDA driver as capture, then release it without starting the stream."""
     if camera_type is None:
         from camera.implementations.pi_camera import PiCamera
@@ -156,7 +156,12 @@ def probe_configuration(selection, *, camera_type=None):
         backend = camera_type(capture_dir=folder, camera_id=selection["camera_id"], still_mode=mode)
         try:
             try:
+                if still_profile is not None:
+                    # Leave shutter and gain unset while configuring the closed stream.
+                    backend.exposure_mode = "auto"
                 backend.initialize()
+                if still_profile is not None:
+                    backend.configure(backend.create_still_configuration(), strict_controls=True)
             except Exception as error:
                 raise RuntimeError(f"WANDA could not configure the selected camera: {error}") from error
             model = backend.sensor_model
@@ -167,7 +172,7 @@ def probe_configuration(selection, *, camera_type=None):
             ):
                 raise ValueError("WANDA opened a sensor or configured a still mode different from the native selection")
             controls = backend.camera.camera_controls
-            return {
+            report = {
                 "opened_camera_id": backend.opened_camera_id, "sensor": model,
                 "negotiated_still_mode": list(negotiated),
                 "reported_control_ranges": {
@@ -176,6 +181,12 @@ def probe_configuration(selection, *, camera_type=None):
                 "reported_focus_controls": [name for name in FOCUS_CONTROLS if name in controls],
                 "reported_lens_position_range": control_range(controls.get("LensPosition"), allow_zero=True),
             }
+            if still_profile is not None:
+                report["manual_profile"] = {
+                    "requested": still_profile.requested_controls(),
+                    **backend.plan_still_controls(still_profile),
+                }
+            return report
         finally:
             backend.cleanup()
 
@@ -188,6 +199,8 @@ def main():
     parser.add_argument("--camera-id", default=os.environ.get("WANDA_PI_CAMERA_ID"))
     parser.add_argument("--still-mode", default=os.environ.get("WANDA_PI_STILL_MODE"))
     parser.add_argument("--configure", action="store_true", help="Configure the selected WANDA camera and close it without capturing")
+    parser.add_argument("--exposure-us", type=int, help="Check an exact manual exposure in microseconds with --gain and --configure")
+    parser.add_argument("--gain", type=float, help="Check an exact analogue gain with --exposure-us and --configure")
     args = parser.parse_args()
     report = {"schema": "wanda.pi-camera-check/v1"}
     exit_code = 0
@@ -195,6 +208,11 @@ def main():
         mode = parse_still_mode(args.still_mode)
         if args.configure and mode is None:
             raise ValueError("Select the exact still mode before configuring the camera")
+        profile = None
+        if args.exposure_us is not None or args.gain is not None:
+            if not args.configure or args.exposure_us is None or args.gain is None:
+                raise ValueError("Use --exposure-us and --gain together with --configure")
+            profile = PiStillProfile(args.exposure_us, args.gain, exposure_tolerance_us=0, analogue_gain_tolerance=0)
         if args.live:
             inventory = capture_inventory()
             raw = inventory.stdout
@@ -213,7 +231,11 @@ def main():
         selection = select_camera(raw, args.camera_id, mode)
         report["native"] = selection
         if args.configure:
-            report["wanda_configuration"] = probe_configuration(selection)
+            configuration = probe_configuration(selection, still_profile=profile)
+            report["wanda_configuration"] = configuration
+            if profile is not None and not configuration["manual_profile"]["applicable"]:
+                report["error"] = "The selected still mode cannot apply the exact requested exposure and gain"
+                exit_code = 2
     except (OSError, ValueError, RuntimeError, ImportError, KeyError) as error:
         if not args.live:
             parser.exit(1, f"{error}\n")

@@ -165,6 +165,45 @@ def test_live_camera_check_records_native_modes_and_only_advertised_focus_contro
     hardware.close.assert_called_once_with()
 
 
+@pytest.mark.parametrize(("requested_us", "gain", "planned_us", "planned_gain", "expected_status"), [
+    (3_000_000, 1.25, 3_000_000, 1.25, 0),
+    (5_000_000, 1.25, 4_000_000, 1.25, 2),
+    (3_000_000, 9.0, 3_000_000, 8.0, 2),
+])
+def test_camera_check_compares_exact_profile_without_setting_manual_controls(
+    tmp_path, pi, monkeypatch, capsys, requested_us, gain, planned_us, planned_gain, expected_status
+):
+    backend, hardware = pi
+    fake_rpicam(tmp_path, monkeypatch, f"sys.stdout.buffer.write({LISTING!r})\n")
+    # The startup mode and the capture configuration can advertise different limits.
+    startup_config = hardware.create_still_configuration.return_value
+    capture_config = {**startup_config, "controls": {"FrameDurationLimits": (100, 4_000_000)}}
+    hardware.create_still_configuration.side_effect = [startup_config, capture_config]
+    monkeypatch.setitem(sys.modules, "camera.implementations.pi_camera", SimpleNamespace(PiCamera=backend))
+    monkeypatch.setattr(sys, "argv", [
+        "check_pi_camera", "--live", "--configure", "--camera-id", "/fixture/csi-0", "--still-mode", "24:12:12",
+        "--exposure-us", str(requested_us), "--gain", str(gain),
+    ])
+
+    assert check_pi_camera.main() == expected_status
+    report = json.loads(capsys.readouterr().out)
+    config = report["wanda_configuration"]
+    assert config["reported_control_ranges"]["ExposureTime"] == [100, 25_000_000]
+    assert config["manual_profile"] == {
+        "requested": {"exposure_mode": "manual", "exposure_us": requested_us, "analogue_gain": gain,
+                      "exposure_tolerance_us": 0, "analogue_gain_tolerance": 0},
+        "configured_frame_ceiling_us": 4_000_000,
+        "planned_controls": {"AeEnable": False, "ExposureTime": planned_us, "AnalogueGain": planned_gain},
+        "applicable": expected_status == 0,
+    }
+    assert ("error" in report) == (expected_status == 2)
+    for call in hardware.set_controls.call_args_list:
+        assert call.args == ({"AeEnable": True},)
+    hardware.start.assert_not_called()
+    hardware.capture_request.assert_not_called()
+    hardware.close.assert_called_once_with()
+
+
 @pytest.mark.parametrize(("stdout", "status", "expected"), [
     (b"No cameras available!\n", 0, "No native camera inventory"),
     (b"", 7, "Native camera enumeration failed"),
