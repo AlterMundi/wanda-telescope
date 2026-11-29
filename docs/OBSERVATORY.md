@@ -464,19 +464,33 @@ independently verified home before allowing normal motion. Select the test
 rate, measurement uncertainty and reserve for the actual assembly. Repeat
 runs at relevant poses and loads and retain the original traces.
 
+For a measured trial, add `trace_bounds` with a `measurement` description
+of the independent angle, time and speed evidence. Set
+`interval_uncertainty_s` to an upper bound on the error of each sample
+interval. In each run, record `sample_elapsed_s` alongside `positions_deg`,
+starting at zero at the trigger and ending at or after the confirmed stop.
+Set `motion_speed_upper_deg_s` to an independently established upper
+bound on absolute axis speed throughout that interval, including coasting
+and rebound. The pre-trigger approach speed alone is insufficient.
+
 ```sh
 python -m mount.envelope mount/envelope-example.json > /tmp/wanda-clearance.json
 python -m mount.travel_limits mount/envelope-example.json /tmp/wanda-clearance.json mount/stop-trial-example.json
 ```
 
 The reducer ties the stop trial to the exact clearance model and report.
-It checks the observed peaks in both directions and compares the latest
-possible switch trigger plus worst observed excursion with the hard-stop
-and clearance bounds. The candidate operating endpoints leave room for
-command-stop and power-cut travel before the earliest observed switch,
-including angle uncertainty and the selected reserve. A successful screen
+For timestamped traces it adds half the largest possible sample gap times
+the speed bound to the recorded peaks. Every instant between two samples
+is within half that interval of one of them. The report exposes the sampled
+peaks and the additional angular allowance. It rejects traces whose samples
+already contradict the speed bound. The reducer compares the latest possible
+switch trigger plus worst bounded excursion with the hard-stop and clearance
+bounds. The candidate endpoints leave room for command-stop and power-cut
+travel before the earliest observed switch, including angle uncertainty
+and the selected reserve. A successful screen
 returns a candidate rectangle only for the tested conditions. Exit 2 means
 the findings preclude a candidate. Exit 1 means the input is invalid.
+The older simulated example exercises the sampled-only calculation.
 
 On an assembled mount, use `geometry_provenance: "measured"` for the actual
 clearance model and `provenance: "measured"` for the recorded trial. Repeat
@@ -505,7 +519,8 @@ inhibit time was unavailable, use `null` and leave the verification false.
 Use `rest_verified: false` if the retained trace ends before rest is verified.
 
 The same `mount.travel_limits` command adds timing uncertainty to both
-delays and reserves room for the largest fault-to-rest excursion. A missing
+delays and reserves room for the largest bounded fault-to-rest excursion,
+including movement between samples when the trace supplies those bounds. A missing
 cut, a timing failure or an excursion beyond the clearance and stop reserve
 precludes a candidate. Review the new, pinned travel report before using its
 reduced range in the load and bench reviews. A report generated from the

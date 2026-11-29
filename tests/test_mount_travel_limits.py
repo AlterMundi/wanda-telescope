@@ -99,6 +99,66 @@ def test_travel_screen_requires_clearance_from_the_selected_declination_axis():
     assert report["dec_axis_offset_yz_mm"] == offset and report["candidate_ranges_deg"] is not None
 
 
+def timed_traces(trial):
+    trial = deepcopy(trial)
+    trial["trace_bounds"] = {"measurement": "Scripted encoder and independent bound", "interval_uncertainty_s": 0.02}
+    for axis in trial["axes"].values():
+        for side, _ in (("negative", -1), ("positive", 1)):
+            for runs in axis[side]["trials"].values():
+                for run in runs:
+                    points = len(run["positions_deg"])
+                    run["sample_elapsed_s"] = [i * run["seconds_to_rest"] / (points - 1) for i in range(points)]
+                    run["motion_speed_upper_deg_s"] = 5
+    return trial
+
+
+def test_timed_trace_catches_excess_travel_between_samples_that_pass_the_old_screen():
+    trial = deepcopy(TRIAL)
+    cut = trial["axes"]["ra"]["positive"]["trials"]["power_cut"][0]
+    cut["positions_deg"] = [97, 98.8, 98.6]
+    legacy = assess(trial)
+    assert legacy["candidate_ranges_deg"] is not None
+
+    report = assess(timed_traces(trial))
+
+    side = report["axes"]["ra"]["positive"]
+    event = side["events"]["power_cut"]
+    assert event["max_sample_gap_upper_s"] == pytest.approx(0.62)
+    assert event["max_between_samples_deg"] == pytest.approx(1.55)
+    assert event["observed_peak_upper_deg"] == pytest.approx(98.9)
+    assert event["peak_upper_deg"] == pytest.approx(100.45)
+    assert "power_cut: bounded excursion exceeded the available reserve" in side["findings"]
+    assert report["candidate_ranges_deg"] is None
+
+
+def test_rejects_measured_traces_without_a_bound_and_retains_the_allowance_when_present():
+    geometry = json.dumps({**json.loads(ENVELOPE), "geometry_provenance": "measured"}).encode()
+    trial = {**TRIAL, "provenance": "measured"}
+    with pytest.raises(ValueError, match="require time and speed bounds"):
+        assess(trial, geometry=geometry)
+
+    report = assess(timed_traces(trial), geometry=geometry)
+
+    assert report["trace_bounds"]["interval_uncertainty_s"] == 0.02
+    right = report["axes"]["ra"]["positive"]
+    assert right["events"]["limit_switch"]["max_excursion_bound_deg"] == pytest.approx(0.6 + 0.2 + 1.05)
+    assert right["switch_stop_upper_along_deg"] == pytest.approx(96.1 + 0.6 + 0.2 + 1.05)
+    assert report["candidate_ranges_deg"]["ra_range_deg"][1] == pytest.approx(93.7 - 1.55)
+
+
+@pytest.mark.parametrize(("change", "match"), [
+    ({"sample_elapsed_s": [0, 0.2, 0.6]}, "through verified rest"),
+    ({"sample_elapsed_s": [0, 0.1, 0.7], "motion_speed_upper_deg_s": 2}, "samples exceed the selected speed bound"),
+    ({"motion_speed_upper_deg_s": 0.9}, "cover the measured approach"),
+])
+def test_rejects_incomplete_or_inconsistent_stop_trace_bounds(change, match):
+    trial = timed_traces(TRIAL)
+    run = trial["axes"]["ra"]["negative"]["trials"]["command_stop"][0]
+    run.update(change)
+    with pytest.raises(ValueError, match=match):
+        assess(trial)
+
+
 @pytest.fixture
 def watchdog_trial():
     trial = deepcopy(TRIAL)
@@ -131,6 +191,19 @@ def test_watchdog_fault_to_rest_travel_reduces_the_existing_candidate_rectangle(
     assert events["host_power_loss"]["max_excursion_bound_deg"] > events["power_cut"]["max_excursion_bound_deg"]
     assert report["candidate_ranges_deg"]["ra_range_deg"] == pytest.approx([-90.6, 92.6])
     assert report["candidate_ranges_deg"]["dec_range_deg"] == pytest.approx([-82.3, 82.8])
+
+
+def test_watchdog_reserve_includes_the_gap_between_fault_to_rest_samples(watchdog_trial):
+    legacy = assess(watchdog_trial)
+    bounded = assess(timed_traces(watchdog_trial))
+
+    event = bounded["axes"]["ra"]["positive"]["events"]["host_power_loss"]
+    assert event["max_fault_to_rest_upper_s"] == pytest.approx(1.53)
+    assert event["max_between_samples_deg"] == pytest.approx(1.30)
+    assert event["max_excursion_bound_deg"] == pytest.approx(3.80)
+    assert bounded["candidate_ranges_deg"]["ra_range_deg"][1] == pytest.approx(
+        legacy["candidate_ranges_deg"]["ra_range_deg"][1] - event["max_between_samples_deg"],
+    )
 
 
 @pytest.mark.parametrize(("change", "finding"), [

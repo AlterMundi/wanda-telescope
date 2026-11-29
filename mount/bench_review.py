@@ -11,7 +11,7 @@ from mount.onstepx_config_check import comparison
 from mount.onstepx_evidence import (
     MAX_EVIDENCE_BYTES, configuration_identity, numeric_axes, pinned_file, readback, readback_started, utc_time,
 )
-from mount.travel_limits import SIDES as TRAVEL_DIRECTIONS, WATCHDOG_EVENTS
+from mount.travel_limits import SIDES as TRAVEL_DIRECTIONS, WATCHDOG_EVENTS, trace_settings
 from utils.observation import OBSERVATION_ID, manifest_bytes
 from utils.observation_files import read_archive_file
 
@@ -134,6 +134,9 @@ def review_bench(root, selection):
     kind, assembly = selection["provenance"], selection["assembly_id"]
     check_bindings(records, hashes, kind)
     travel = records["travel"]
+    trace = travel.get("trace_bounds")
+    if kind == "measured" or trace is not None:
+        trace_settings(trace)
     windows = travel["candidate_ranges_deg"]
     if (
         travel["continuous_clearance_pass"] is not True
@@ -196,6 +199,7 @@ def review_bench(root, selection):
         "changed_controller_settings": controller["changed_settings"], "axes": areas,
         "checks": checks, "bench_review_pass": all(checks.values()),
         **({"watchdog_stop_bounds": stop_bounds} if stop_bounds else {}),
+        **({"stop_trace_bounds": trace} if trace is not None else {}),
     }
 
 

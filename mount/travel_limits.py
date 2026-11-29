@@ -3,6 +3,7 @@
 import argparse
 from hashlib import sha256
 import json
+from math import isclose
 from pathlib import Path
 
 from mount.equatorial_bench import finite_number
@@ -20,24 +21,62 @@ def number(item, key, *, minimum=None):
     return value
 
 
-def reduce_run(run, sign, angle_error, speed_error):
+def trace_settings(value):
+    if not isinstance(value, dict) or set(value) != {"measurement", "interval_uncertainty_s"}:
+        raise ValueError("Select a stop trace measurement method and interval uncertainty")
+    method = value["measurement"]
+    if not isinstance(method, str) or not method.strip():
+        raise ValueError("Describe how stop trace timing and the motion speed bound were established")
+    number(value, "interval_uncertainty_s", minimum=0)
+    return value
+
+
+def trace_allowance(run, positions, seconds_to_rest, approach_lower, angle_error, settings):
+    elapsed = run.get("sample_elapsed_s")
+    if (
+        not isinstance(elapsed, list) or len(elapsed) != len(positions) or not all(map(finite_number, elapsed))
+        or elapsed[0] != 0 or elapsed[-1] < seconds_to_rest or any(end <= start for start, end in zip(elapsed, elapsed[1:]))
+    ):
+        raise ValueError("Stop samples need increasing elapsed times from trigger through verified rest")
+    speed_upper = number(run, "motion_speed_upper_deg_s", minimum=0)
+    if speed_upper <= 0 or speed_upper < approach_lower:
+        raise ValueError("The stop trace speed bound must be positive and cover the measured approach")
+
+    gaps = [end - start + settings["interval_uncertainty_s"] for start, end in zip(elapsed, elapsed[1:])]
+    for start, end, gap in zip(positions[:-1], positions[1:], gaps, strict=True):
+        travel = abs(end - start)
+        upper = speed_upper * gap + 2 * angle_error
+        if travel > upper and not isclose(travel, upper, rel_tol=1e-12):
+            raise ValueError("Stop samples exceed the selected speed bound after measurement uncertainty")
+    largest_gap = max(gaps)
+    # Every instant between two samples is at most half a gap from one of them.
+    between_samples = speed_upper * (largest_gap / 2)
+    if not finite_number(between_samples):
+        raise ValueError("The between-sample angular allowance must be finite")
+    return between_samples, largest_gap
+
+
+def reduce_run(run, sign, angle_error, speed_error, trace=None):
     positions = run["positions_deg"]
     if not isinstance(positions, list) or len(positions) < 2 or not all(map(finite_number, positions)):
         raise ValueError("A stop run needs measured positions from trigger to rest")
     along = [sign * value for value in positions]
     if not 0 <= along[0] <= 360 or not all(-360 <= value <= 360 for value in along):
         raise ValueError("Use home-relative mechanical angles and the correct side for each trigger")
-    # The trigger is included in the trace. Any return after a farther peak
-    # therefore leaves the worst outward excursion visible in the result.
     peak, reverse = max(along), min(along)
     rest_verified = run["rest_verified"]
     if type(rest_verified) is not bool:
         raise ValueError("Record whether the axis was observed at rest")
+    approach = max(0, number(run, "approach_speed_deg_s", minimum=0) - speed_error)
+    seconds_to_rest = number(run, "seconds_to_rest", minimum=0)
+    allowance, gap = (0, None) if trace is None else trace_allowance(
+        run, positions, seconds_to_rest, approach, angle_error, trace,
+    )
     return {
         "trigger": along[0], "peak": peak, "reverse": reverse,
-        "excursion_bound": max(peak - along[0], along[0] - reverse) + 2 * angle_error,
-        "speed_lower_bound": max(0, number(run, "approach_speed_deg_s", minimum=0) - speed_error),
-        "seconds_to_rest": number(run, "seconds_to_rest", minimum=0),
+        "excursion_bound": max(peak - along[0], along[0] - reverse) + 2 * angle_error + allowance,
+        "speed_lower_bound": approach, "seconds_to_rest": seconds_to_rest,
+        "sample_gap_upper_s": gap, "between_samples_deg": allowance,
         "rest_verified": rest_verified,
     }
 
@@ -90,7 +129,7 @@ def screen_watchdog_runs(items, runs, settings, event):
             "max_fault_to_rest_upper_s": rest_upper}, findings
 
 
-def screen_side(side, sign, outer, opposite_outer, *, angle_error, speed_error, requested_speed, reserve, watchdog=None):
+def screen_side(side, sign, outer, opposite_outer, *, angle_error, speed_error, requested_speed, reserve, watchdog=None, trace=None):
     traces = side["trials"]
     events = EVENTS if watchdog is None else (*EVENTS, *WATCHDOG_EVENTS)
     if not isinstance(traces, dict) or set(traces) != set(events):
@@ -104,17 +143,23 @@ def screen_side(side, sign, outer, opposite_outer, *, angle_error, speed_error, 
         items = traces[event]
         if not isinstance(items, list) or not items or not all(isinstance(item, dict) for item in items):
             raise ValueError(f"Record at least one measured or simulated run for {event}")
-        runs = [reduce_run(item, sign, angle_error, speed_error) for item in items]
+        runs = [reduce_run(item, sign, angle_error, speed_error, trace) for item in items]
         speed = max(run["speed_lower_bound"] for run in runs)
-        max_peak = max(run["peak"] for run in runs) + angle_error
-        opposite_peak = -min(run["reverse"] for run in runs) + angle_error
+        max_peak = max(run["peak"] + run["between_samples_deg"] for run in runs) + angle_error
+        opposite_peak = max(-run["reverse"] + run["between_samples_deg"] for run in runs) + angle_error
         results[event] = {
             "run_count": len(runs), "approach_speed_lower_bound_deg_s": speed,
             "max_excursion_bound_deg": max(run["excursion_bound"] for run in runs),
             "max_seconds_to_rest": max(run["seconds_to_rest"] for run in runs),
-            "observed_peak_upper_deg": max_peak,
-            "observed_reverse_upper_deg": opposite_peak,
+            "observed_peak_upper_deg": max(run["peak"] for run in runs) + angle_error,
+            "observed_reverse_upper_deg": -min(run["reverse"] for run in runs) + angle_error,
         }
+        if trace is not None:
+            results[event].update(
+                max_sample_gap_upper_s=max(run["sample_gap_upper_s"] for run in runs),
+                max_between_samples_deg=max(run["between_samples_deg"] for run in runs),
+                peak_upper_deg=max_peak, reverse_upper_deg=opposite_peak,
+            )
         if event in WATCHDOG_EVENTS:
             timings, findings = screen_watchdog_runs(items, runs, watchdog, event)
             results[event].update(timings)
@@ -127,7 +172,7 @@ def screen_side(side, sign, outer, opposite_outer, *, angle_error, speed_error, 
         if speed < requested_speed:
             problems.append(f"{event}: approach speed did not cover the requested operating rate")
         if max_peak + reserve > outer:
-            problems.append(f"{event}: observed excursion exceeded the available reserve")
+            problems.append(f"{event}: {'bounded' if trace is not None else 'observed'} excursion exceeded the available reserve")
         if opposite_peak + reserve > opposite_outer:
             problems.append(f"{event}: reverse excursion exceeded the opposite reserve")
 
@@ -159,6 +204,9 @@ def screen_limits(envelope_bytes, clearance_bytes, trial_bytes):
         raise ValueError("Select simulated or measured bench evidence")
     if kind == "measured" and (envelope.get("geometry_provenance") != "measured" or clearance.get("geometry_provenance") != "measured"):
         raise ValueError("Measured stopping trials require clearance on measured geometry")
+    trace = trace_settings(trial["trace_bounds"]) if "trace_bounds" in trial else None
+    if kind == "measured" and trace is None:
+        raise ValueError("Measured stopping trials require time and speed bounds between stop samples")
     for key in ("assembly_id", "angle_measurement"):
         if not isinstance(trial[key], str) or not trial[key].strip():
             raise ValueError(f"Record {key}")
@@ -185,7 +233,7 @@ def screen_limits(envelope_bytes, clearance_bytes, trial_bytes):
             outer[sign] = min(sign * end, mechanical - angle_error)
         axes[axis] = {
             name: screen_side(record[name], sign, outer[sign], outer[-sign], angle_error=angle_error,
-                              speed_error=speed_error, requested_speed=speed, reserve=reserve, watchdog=watchdog)
+                              speed_error=speed_error, requested_speed=speed, reserve=reserve, watchdog=watchdog, trace=trace)
             for name, sign in SIDES
         }
         axes[axis].update(operating_speed_deg_s=speed, reserve_deg=reserve,
@@ -202,6 +250,7 @@ def screen_limits(envelope_bytes, clearance_bytes, trial_bytes):
         "axes": axes, "candidate_ranges_deg": {
             f"{axis}_range_deg": [axes[axis][name]["candidate_end_deg"] for name, _ in SIDES] for axis in axes
         } if ready else None,
+        **({"trace_bounds": trace} if trace is not None else {}),
         **({"watchdog": {**watchdog, "events": list(WATCHDOG_EVENTS), "screen_pass": ready}} if watchdog is not None else {}),
     }
 

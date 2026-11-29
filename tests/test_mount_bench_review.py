@@ -17,7 +17,7 @@ from tests.test_mount_holding_trial import simulated_hold
 from tests.test_mount_homing_trial import stamp, trial_fixture
 from tests.test_mount_slew_trace import pose_readback
 from tests.test_mount_static_loads import TRIAL as LOAD_TRIAL
-from tests.test_mount_travel_limits import ENVELOPE, TRIAL as STOP_TRIAL
+from tests.test_mount_travel_limits import ENVELOPE, TRIAL as STOP_TRIAL, timed_traces
 from tests.test_onstepx_configuration import controller_record
 from utils.observation import manifest_bytes
 
@@ -97,6 +97,19 @@ def test_bench_review_pins_one_continuous_candidate_and_controller_readback(tmp_
     assert review["bench_review_pass"] and review["input_provenance"] == "simulated"
     assert review["axes"]["ra"]["calibrated_by_pier_side_deg"]["west"] == pytest.approx([-54.85, 44.85])
     assert review["axes"]["dec"]["calibrated_by_pier_side_deg"]["east"] == pytest.approx([-34.85, 34.85])
+
+
+def test_bench_review_retains_timed_stop_evidence_for_the_selected_geometry(tmp_path, calibration_inputs):
+    calibration, _ = calibration_inputs
+    stop = timed_traces(STOP_TRIAL)
+    selection = assemble(tmp_path, calibration, {"geometry_provenance": "simulated", "continuous_clearance_pass": True},
+                         stop_trial=stop)
+
+    review = review_bench(tmp_path, selection)
+
+    assert review["bench_review_pass"]
+    assert review["stop_trace_bounds"] == stop["trace_bounds"]
+    assert review["axes"]["ra"]["stop_screen_deg"][1] == pytest.approx(92.15)
 
 
 @pytest.mark.parametrize("fault", ["outside_fit", "speed", "different_setup", "missing_side", "holding", "homing"])
