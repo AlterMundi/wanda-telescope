@@ -421,9 +421,13 @@ def qualified_light(tmp_path, pi):
     return config, settings, camera, hardware, light
 
 
-@pytest.mark.parametrize("check_only", (True, False))
-def test_fixed_pi_launcher_binds_the_exact_first_light_device_before_exec(qualified_light, monkeypatch, capsys, check_only):
-    path, settings, _, hardware, _ = qualified_light
+@pytest.mark.parametrize(("check_only", "driver_change"), [
+    (True, None), (False, None), (False, "frame_ceiling"), (False, "gain_ceiling"), (False, "negotiated_mode"),
+])
+def test_fixed_pi_launcher_verifies_the_exact_first_light_device_before_exec(
+    qualified_light, monkeypatch, capsys, check_only, driver_change,
+):
+    path, settings, camera, hardware, light = qualified_light
     runtime = {"system_imports_pass": True, "rpicam_still": "/usr/bin/rpicam-still"}
     monkeypatch.setattr(run_pi_node, "report_runtime", Mock(return_value=runtime))
     raw = b"""Available cameras
@@ -433,6 +437,7 @@ def test_fixed_pi_launcher_binds_the_exact_first_light_device_before_exec(qualif
 """
     native = check_pi_camera.NativeInventory(runtime["rpicam_still"], raw, b"", "exited", 0)
     monkeypatch.setattr(check_pi_camera, "capture_inventory", Mock(return_value=native))
+    monkeypatch.setitem(sys.modules, "camera.implementations.pi_camera", SimpleNamespace(PiCamera=type(camera)))
     monkeypatch.delenv("WANDA_PI_CAMERA_ID", raising=False)
     monkeypatch.delenv("WANDA_PI_STILL_MODE", raising=False)
     monkeypatch.delenv("WANDA_CAMERA_INDEX", raising=False)
@@ -443,13 +448,46 @@ def test_fixed_pi_launcher_binds_the_exact_first_light_device_before_exec(qualif
     execute = Mock()
     monkeypatch.setattr(run_pi_node.os, "execve", execute)
     monkeypatch.setattr(run_pi_node.os, "chdir", Mock())
-    run_pi_node.main()
+
+    frame_ceiling, gain_ceiling = 30_000_000, 8.0
+    if driver_change == "frame_ceiling":
+        frame_ceiling = light["exposure_us"] - 1_000
+        hardware.create_still_configuration.return_value["controls"]["FrameDurationLimits"] = (100, frame_ceiling)
+    elif driver_change == "gain_ceiling":
+        gain_ceiling = 1.125
+        hardware.camera_controls["AnalogueGain"] = (1.0, gain_ceiling, 1.0)
+    elif driver_change == "negotiated_mode":
+        supported = hardware.camera_configuration.return_value
+        incompatible = {**supported, "sensor": {**supported["sensor"], "bit_depth": 10}}
+        hardware.camera_configuration.side_effect = [supported, incompatible]
+    start_count = hardware.start.call_count
+    close_count = hardware.close.call_count
+
+    status = run_pi_node.main()
+
     result = json.loads(capsys.readouterr().out)
-    assert result["preflight_pass"] and result["archive_revision"] == settings["revision"]
+    assert result["preflight_pass"] is (driver_change is None)
+    assert result["archive_revision"] == settings["revision"]
     assert result["listen"] == {"host": "127.0.0.1", "port": 5511}
     assert result["camera"] == {"camera_id": "/fixture/csi-0", "sensor": "stub-sensor", "still_mode": list(MODE),
                                 "listing_sha256": sha256(raw).hexdigest()}
-    if check_only:
+    if driver_change == "negotiated_mode":
+        assert "different from the native selection" in result["error"]
+        assert "wanda_configuration" not in result
+    else:
+        assert result["wanda_configuration"]["negotiated_still_mode"] == list(MODE)
+        profile = result["wanda_configuration"]["manual_profile"]
+        assert profile["configured_frame_ceiling_us"] == frame_ceiling
+        assert profile["applicable"] is (driver_change is None)
+        assert profile["planned_controls"] == {"AeEnable": False, "ExposureTime": min(light["exposure_us"], frame_ceiling),
+                                               "AnalogueGain": min(light["analogue_gain"], gain_ceiling)}
+        if driver_change is not None:
+            assert "cannot apply the protected exposure and gain profile" in result["error"]
+    if driver_change is not None:
+        assert status == 2
+        execute.assert_not_called()
+    elif check_only:
+        assert status == 0
         execute.assert_not_called()
     else:
         binary, argv, environment = execute.call_args.args
@@ -458,7 +496,8 @@ def test_fixed_pi_launcher_binds_the_exact_first_light_device_before_exec(qualif
             "WANDA_LOCAL", "MOCK_MOUNT", "WANDA_PORT", "WANDA_PI_STILL_MODE", "WANDA_PI_CAMERA_ID", "WANDA_OBSERVATORY_CONFIG",
         )} == {"WANDA_LOCAL": "1", "MOCK_MOUNT": "1", "WANDA_PORT": "5511", "WANDA_PI_STILL_MODE": "24:12:12",
                "WANDA_PI_CAMERA_ID": "/fixture/csi-0", "WANDA_OBSERVATORY_CONFIG": str(path)}
-    assert hardware.capture_request.call_count == 2
+    assert hardware.start.call_count == start_count and hardware.capture_request.call_count == 2
+    assert hardware.close.call_count == close_count + 1
     assert not (path.parent / "qualified-journal").exists()
 
 

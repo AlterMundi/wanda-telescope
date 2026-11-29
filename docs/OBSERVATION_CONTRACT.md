@@ -235,12 +235,16 @@ mode. For other configurations set `WANDA_PI_CAMERA_ID` when more than one
 camera is found and set `WANDA_PI_STILL_MODE` if the bench selected a mode.
 When capture is enabled, preflight checks the selected optics and survey,
 the exposure and gain policy against the startup still, and the journal
-directory without creating it. The running node checks the opened camera
-again before admitting any protected capture.
-The preflight reports the selected camera and inventory digest without
-starting a stream. When the native inventory cannot select a camera, the
-report retains its exit code, stdout and stderr. Keep that output private.
-Release other camera users before launch.
+directory without creating it. When a still mode and capture profile are
+selected, both commands briefly open and configure the Pi camera. The report
+includes the mode negotiated by the driver, the configured frame-duration
+ceiling when available, and the controls WANDA would send. A mode mismatch or
+an inapplicable profile prevents launch. This check releases the camera
+without streaming or making an exposure. The running node checks the opened
+camera again, and each protected capture checks its completed frame.
+When the native inventory cannot select a camera, the report retains its exit
+code, stdout and stderr. Keep that output private. Release other camera users
+before either command.
 
 The launcher runs the normal WANDA process on loopback with the selected
 Pi camera and the mock mount for this fixed-camera bench. Use

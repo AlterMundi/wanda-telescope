@@ -11,7 +11,7 @@ from dev_tools.check_pi_runtime import report_runtime
 
 def check_selection(configuration, environment, report):
     from camera.pi_still import parse_still_mode
-    from dev_tools.check_pi_camera import capture_inventory, select_camera
+    from dev_tools.check_pi_camera import capture_inventory, probe_configuration, select_camera
     from utils.observation_files import load_archive
     from web.observatory_node import check_startup_still_mode, select_node_archive, validate_capture_binding
 
@@ -24,8 +24,9 @@ def check_selection(configuration, environment, report):
     report["archive_revision"] = revision
     camera_id = environment.get("WANDA_PI_CAMERA_ID")
     mode = parse_still_mode(environment.get("WANDA_PI_STILL_MODE"))
+    profile = None
     if settings["capturers"]:
-        _, light = validate_capture_binding(settings, observation)
+        profile, light = validate_capture_binding(settings, observation)
         if light is not None:
             imaging = light["optics"]["pi_imaging"]
             selected_mode = (*imaging["sensor_output_size_px"], imaging["sensor_bit_depth"])
@@ -54,13 +55,18 @@ def check_selection(configuration, environment, report):
     provenance = observation["provenance"]
     if provenance["kind"] == "physical" and selected["sensor"].casefold() != provenance.get("sensor", "").casefold():
         raise ValueError("The selected CSI sensor does not match the pinned startup observation")
+    if profile is not None and mode is not None:
+        configured = probe_configuration(selected, still_profile=profile)
+        report["wanda_configuration"] = configured
+        if not configured["manual_profile"]["applicable"]:
+            raise ValueError("The configured Pi still mode cannot apply the protected exposure and gain profile")
     return selected["camera_id"]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("configuration", type=Path, help="Private observatory node configuration")
-    parser.add_argument("--check", action="store_true", help="Run the preflight without starting the camera or server")
+    parser.add_argument("--check", action="store_true", help="Run the preflight without starting a camera stream or server")
     parser.add_argument("--port", type=int, default=os.environ.get("WANDA_PORT", "5055"), help="Backend loopback port")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
@@ -75,7 +81,7 @@ def main():
             raise ValueError("Install the selected OS dependencies and run with the system Python")
         configuration = args.configuration.resolve(strict=True)
         camera_id = check_selection(configuration, environment, report)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
+    except (OSError, ValueError, RuntimeError, ImportError, KeyError, TypeError, AttributeError, OverflowError) as error:
         report.update(preflight_pass=False, error=str(error))
         print(json.dumps(report, indent=2))
         return 2
