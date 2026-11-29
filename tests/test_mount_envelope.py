@@ -89,6 +89,42 @@ class MountEnvelopeTests(TestCase):
         with self.assertRaisesRegex(ValueError, "needs an explicit clearance pair"):
             check_envelope(parameters)
 
+    def test_rejects_incomplete_or_negative_geometry_uncertainty(self):
+        parameters = json.loads(PARAMETERS.read_bytes())
+        for allowances in ({"head": 1}, {"head": -1, "base": 0, "pier": 0, "counterweight": 0}):
+            with self.subTest(allowances=allowances):
+                with self.assertRaisesRegex(ValueError, "geometry uncertainty in millimetres for every envelope part"):
+                    check_envelope({**parameters, "geometry_uncertainty_mm": allowances})
+
+    def test_uncertainty_accounts_for_closer_positions_with_the_same_motion(self):
+        parameters = json.loads(PARAMETERS.read_bytes())
+        parameters.update(ra_range_deg=[-1, 1], dec_range_deg=[-1, 1], sample_step_deg=1)
+        parameters["additional_envelopes"] = [
+            {"id": "clamp", "attachment": "ra", "size_mm": [6, 6, 6], "center_mm": [164, 0, 0]},
+            {"id": "cable-loop", "attachment": "ra", "size_mm": [6, 6, 6], "center_mm": [184, 0, 0]},
+        ]
+        parameters["additional_pairs"] = [["clamp", "cable-loop"]]
+        nominal = check_envelope(parameters)
+        self.assertTrue(nominal["continuous_clearance_pass"])
+        self.assertAlmostEqual(pair_result(nominal, "clamp", "cable-loop")["sample_clearance_mm"], 14)
+
+        allowances = {"head": 0, "base": 0, "pier": 0, "counterweight": 0, "clamp": 2, "cable-loop": 3}
+        adjusted = check_envelope({**parameters, "geometry_uncertainty_mm": allowances})
+        self.assertTrue(adjusted["clearance_pass"])
+        self.assertFalse(adjusted["continuous_clearance_pass"])
+        self.assertEqual(adjusted["continuous_clearance_limiting_pair"], ["clamp", "cable-loop"])
+        self.assertEqual(adjusted["geometry_uncertainty_mm"], allowances)
+        pair = pair_result(adjusted, "clamp", "cable-loop")
+        self.assertEqual(pair["geometry_uncertainty_mm"], 5)
+        self.assertEqual(pair["continuous_lower_bound_mm"], pair["sample_lower_bound_mm"])
+
+        parameters["additional_envelopes"][0]["center_mm"][0] += 2
+        parameters["additional_envelopes"][1]["center_mm"][0] -= 3
+        exact = check_envelope(parameters)
+        actual = pair_result(exact, "clamp", "cable-loop")["sample_clearance_mm"]
+        self.assertAlmostEqual(actual, 9)
+        self.assertLessEqual(pair["continuous_lower_bound_mm"], actual)
+
     def test_exports_a_checked_shaft_and_the_full_counterweight_adjustment_to_step(self):
         parameters = json.loads(COUNTERWEIGHT_TRIAL.read_bytes())
         with TemporaryDirectory() as directory:

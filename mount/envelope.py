@@ -164,6 +164,20 @@ def round_lower_bound(value):
     return round(math.floor(max(0.0, value - REPORT_RESOLUTION_MM) / REPORT_RESOLUTION_MM) * REPORT_RESOLUTION_MM, 3)
 
 
+def clearance_allowances(parameters, parts, pairs):
+    if "geometry_uncertainty_mm" not in parameters:
+        return {pair: 0 for pair in pairs}
+    uncertainty = parameters["geometry_uncertainty_mm"]
+    if (not isinstance(uncertainty, dict) or set(uncertainty) != set(parts)
+            or any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
+                   for value in uncertainty.values())):
+        raise ValueError("Select a finite nonnegative geometry uncertainty in millimetres for every envelope part")
+    allowances = {pair: sum(uncertainty[name] for name in pair) for pair in pairs}
+    if not all(map(math.isfinite, allowances.values())):
+        raise ValueError("Combined geometry uncertainty must remain finite")
+    return allowances
+
+
 def check_envelope(parameters, step_path=None):
     provenance = parameters.get("geometry_provenance", "unspecified")
     if provenance not in ("simulated", "measured", "unspecified"):
@@ -197,6 +211,7 @@ def check_envelope(parameters, step_path=None):
         **weight_parts,
     }
     pairs = add_envelopes(parts, parameters, BASE_PAIRS + (ADJUSTMENT_PAIRS if adjustment is not None else ()))
+    allowances = clearance_allowances(parameters, parts, pairs)
 
     def orient(shape, ra):
         return shape.rotate(Axis.Z, ra).rotate(Axis.X, tilt - 90).translate((0, 0, pivot_z))
@@ -205,7 +220,8 @@ def check_envelope(parameters, step_path=None):
     dec_angles = sample_angles(parameters["dec_range_deg"], parameters["sample_step_deg"])
     results = {pair: sweep_pair(pair, parts, orient, ra_angles, dec_angles) for pair in pairs}
     clearance, closest_pair, (ra, dec) = min((distance, pair, pose) for pair, (distance, pose, _) in results.items())
-    tightest_bound, limiting_pair = min((distance - travel, pair) for pair, (distance, _, travel) in results.items())
+    bounds = {pair: distance - travel - allowances[pair] for pair, (distance, _, travel) in results.items()}
+    tightest_bound, limiting_pair = min((bound, pair) for pair, bound in bounds.items())
     reported_bound = round_lower_bound(tightest_bound)
 
     if step_path:
@@ -238,11 +254,16 @@ def check_envelope(parameters, step_path=None):
         "continuous_clearance_limiting_pair": list(limiting_pair),
         "continuous_clearance_pass": reported_bound >= minimum,
         **({"counterweight_adjustment": adjustment} if adjustment is not None else {}),
+        **({"geometry_uncertainty_mm": parameters["geometry_uncertainty_mm"]}
+           if "geometry_uncertainty_mm" in parameters else {}),
         "pair_results": [
             {"pair": list(pair), "sample_clearance_mm": round(distance, 3),
              "pose_deg": {"ra": pose[0], "dec": pose[1]},
-             "continuous_lower_bound_mm": round_lower_bound(distance - travel)}
-            for pair, (distance, pose, travel) in results.items()
+             "continuous_lower_bound_mm": round_lower_bound(bounds[pair]),
+             **({"geometry_uncertainty_mm": allowances[pair],
+                 "sample_lower_bound_mm": round_lower_bound(distance - allowances[pair])}
+                if "geometry_uncertainty_mm" in parameters else {})}
+            for pair, (distance, pose, _) in results.items()
         ],
     }
 

@@ -74,3 +74,14 @@ def test_no_candidate_from_a_failed_or_mismatched_clearance_sweep():
         screen_limits(ENVELOPE, clearance, b"{}")
     with pytest.raises(ValueError, match="measured geometry"):
         assess({**TRIAL, "provenance": "measured"})
+
+
+def test_travel_screen_requires_the_allowances_from_the_selected_geometry():
+    allowances = {"head": 2, "base": 0, "pier": 1, "counterweight": 1}
+    geometry = json.dumps({**json.loads(ENVELOPE), "geometry_uncertainty_mm": allowances}).encode()
+    clearance = {"envelope_sha256": sha256(geometry).hexdigest(), "continuous_clearance_pass": True}
+    trial = json.dumps(TRIAL).encode()
+    with pytest.raises(ValueError, match="selected geometry uncertainty"):
+        screen_limits(geometry, json.dumps(clearance).encode(), trial)
+    clearance["geometry_uncertainty_mm"] = allowances
+    assert screen_limits(geometry, json.dumps(clearance).encode(), trial)["candidate_ranges_deg"] is not None

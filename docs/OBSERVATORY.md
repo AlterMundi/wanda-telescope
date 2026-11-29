@@ -187,10 +187,28 @@ both axis contributions for the head and uses RA alone for the
 counterweight. Subtracting those travel bounds from the minimum sampled
 distances gives the reported continuous lower bound.
 
+Use the optional `geometry_uncertainty_mm` object to account for measured
+variation around each envelope. Give one nonnegative value for every named
+part, including the base, pier, head, counterweight and any added envelope.
+Each value bounds how far any possible occupied point can lie outside its
+nominal solid at a given pose. Cover dimension and datum measurement,
+assembly play, deflection and cable position where applicable. A zero
+records a part whose selected solid already contains the full variation.
+Keep the measurements or estimates behind these values with the bench record.
+
+The reducer subtracts both parts' allowances and the inter-pose travel bound
+from each nominal gap. For each pair, `sample_lower_bound_mm` isolates the
+allowance at the closest sampled pose. `continuous_lower_bound_mm` also
+includes inter-pose travel. When the sample lower bound falls below the
+requirement, refining the grid alone cannot certify the selected geometry
+and allowances. The travel screen uses the continuous clearance result and
+checks that the report retains the input allowances. The STEP shows the
+nominal solids at the closest nominal sampled pose.
+
 The command exits 0 when the lower bound meets the requested clearance.
 Exit 1 means a sampled pose is below the requirement. Exit 2 means the
-samples pass and the bound is inconclusive. Use a smaller sample interval
-to tighten an inconclusive bound or find an interference. Reproduce both
+nominal samples pass and the continuous bound falls short. Use a smaller
+sample interval to tighten the inter-pose bound or find an interference. Reproduce both
 cases with `python -m unittest tests.test_mount_envelope` in the CAD environment.
 In JSON, `clearance_pass` reports the sampled result and
 `continuous_clearance_pass` reports the full-range result.

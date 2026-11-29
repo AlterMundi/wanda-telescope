@@ -102,6 +102,8 @@ def screen_limits(envelope_bytes, clearance_bytes, trial_bytes):
     geometry_sha = sha256(envelope_bytes).hexdigest()
     if clearance.get("envelope_sha256") != geometry_sha:
         raise ValueError("The clearance report must refer to the exact geometry revision")
+    if envelope.get("geometry_uncertainty_mm") != clearance.get("geometry_uncertainty_mm"):
+        raise ValueError("The clearance report must retain the selected geometry uncertainty")
     kind = trial["provenance"]
     if kind not in ("simulated", "measured"):
         raise ValueError("Select simulated or measured bench evidence")
