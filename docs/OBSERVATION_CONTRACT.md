@@ -297,10 +297,14 @@ The proxy uses the same selected loopback port. The browser control requires
 both the archive read grant and the separate capture grant.
 
 The browser retains the exact request ID and observed revision for the
-current Home session in the tab. After a timeout, disconnect or reload,
-**Check status** queries that request without triggering another exposure.
-If the journal reports no matching admission, **Retry same request** keeps
-the original ID and revision. The receipt identifies the saved capture.
+current Home session in the tab. **Check status** queries that request while
+the original submission is open and after a timeout, disconnect or reload.
+The query can report an exposure in progress and never starts a still. A
+browser proxy timeout leaves the capture unconfirmed until the journal
+reports the result. A status query made after the submission has ended can
+offer **Retry same request** if the journal reports no matching admission.
+The retry keeps the original ID and revision. The receipt identifies the
+saved capture.
 The node owner's existing archive selection determines what WANDA web and
 Holodeck display. For recovery outside that tab or after a Home session
 change, retain the request ID and observed revision and use the original

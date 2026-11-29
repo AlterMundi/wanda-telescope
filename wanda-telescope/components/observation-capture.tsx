@@ -4,13 +4,19 @@ import { useEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { captureSession, readCaptureCommand, requestCapture, type CaptureCommand, type CaptureOutcome } from "@/lib/capture-protocol"
 
+const idle = { submitting: false, checking: false }
+
+function finished(outcome?: CaptureOutcome) {
+  return outcome?.kind === "completed" || outcome?.kind === "terminal"
+}
+
 export function ObservationCapture({ node, revision }: { node: string; revision: string }) {
   const [session, setSession] = useState<string>()
   const [command, setCommand] = useState<CaptureCommand>()
   const [outcome, setOutcome] = useState<CaptureOutcome>()
-  const [active, setActive] = useState<"submitting" | "checking">()
+  const operations = useRef(idle)
+  const [active, setActive] = useState(idle)
   const [tabOnly, setTabOnly] = useState(false)
-  const running = useRef(false)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -30,27 +36,36 @@ export function ObservationCapture({ node, revision }: { node: string; revision:
 
   if (!session) return null
   const storageKey = `wanda-capture:${node}:${session}`
-  const terminal = outcome?.kind === "completed" || outcome?.kind === "terminal"
+  const stale = outcome?.kind === "stale"
+  const terminal = finished(outcome)
 
   async function act(selected: CaptureCommand, submit: boolean) {
-    if (!session || running.current) return
-    running.current = true
-    setActive(submit ? "submitting" : "checking")
+    if (!session) return
+    const { submitting, checking } = operations.current
+    if (checking || (submit && submitting)) return
+    const operation = submit ? "submitting" : "checking"
+    operations.current = { ...operations.current, [operation]: true }
+    setActive(operations.current)
+    if (submit) setOutcome(undefined)
+
     const result = await requestCapture(selected, session, submit)
-    if (result.kind === "stale") {
+    const next: CaptureOutcome = submitting && result.kind === "missing"
+      ? { kind: "pending", message: "The request may still be starting. Check its status again." }
+      : result
+    if (next.kind === "stale") {
       try {
         sessionStorage.removeItem(storageKey)
       } catch {
         setTabOnly(true)
       }
     }
-    setOutcome(result)
-    setActive(undefined)
-    running.current = false
+    setOutcome(previous => finished(previous) || (previous?.kind === "stale" && !finished(next)) ? previous : next)
+    operations.current = { ...operations.current, [operation]: false }
+    setActive(operations.current)
   }
 
   function start() {
-    if (running.current) return
+    if (operations.current.submitting || operations.current.checking) return
     const selected = { node_id: node, request_id: crypto.randomUUID(), observed_revision: revision }
     try {
       sessionStorage.setItem(storageKey, JSON.stringify(selected))
@@ -68,26 +83,28 @@ export function ObservationCapture({ node, revision }: { node: string; revision:
         The node saves each still privately. The archive updates when its owner selects a capture.
       </p>
       <div className="mt-4 flex flex-wrap gap-2">
-        {(!command || terminal) && <Button onClick={start} disabled={!!active} className="min-h-11 text-base">
+        {(!command || terminal) && <Button onClick={start} disabled={active.submitting || active.checking} className="min-h-11 text-base">
           Capture still
         </Button>}
-        {command && !terminal && outcome?.kind !== "stale" && <>
-          <Button variant="outline" disabled={!!active} onClick={() => void act(command, false)} className="min-h-11 text-base">
+        {command && !terminal && !stale && <>
+          <Button variant="outline" disabled={active.checking} onClick={() => void act(command, false)} className="min-h-11 text-base">
             Check status
           </Button>
-          {outcome?.kind === "missing" && <Button variant="outline" disabled={!!active}
+          {outcome?.kind === "missing" && !active.submitting && <Button variant="outline" disabled={active.checking}
             onClick={() => void act(command, true)} className="min-h-11 text-base">Retry same request</Button>}
         </>}
       </div>
       <div role="status" aria-live="polite" className="mt-3 space-y-2 break-words text-sm">
         {tabOnly && <p>Keep this page open to retain the request ID.</p>}
-        {active ? <p>{active === "submitting" ? "Submitting capture…" : "Checking capture status…"}</p> :
-          outcome?.kind === "completed" ? <>
-            <p className="font-medium text-foreground">Capture saved</p>
-            <p>Capture ID <span className="break-all font-mono">{outcome.receipt.capture}</span></p>
-            <p>Observation revision <span className="break-all font-mono">{outcome.receipt.revision}</span></p>
-          </> : outcome ? <p>{outcome.message}</p> :
-          command && <p>Check the retained request before taking another still.</p>}
+        {outcome?.kind === "completed" ? <>
+          <p className="font-medium text-foreground">Capture saved</p>
+          <p>Capture ID <span className="break-all font-mono">{outcome.receipt.capture}</span></p>
+          <p>Observation revision <span className="break-all font-mono">{outcome.receipt.revision}</span></p>
+        </> : <>
+          {!terminal && !stale && active.checking && <p>Checking capture status…</p>}
+          {outcome ? <p>{outcome.message}</p> : active.submitting ? <p>Submitting capture…</p> :
+            command && <p>Check the retained request before taking another still.</p>}
+        </>}
         {command && <details className="text-muted-foreground">
           <summary className="cursor-pointer">Request details</summary>
           <p className="mt-2">Request ID <span className="break-all font-mono">{command.request_id}</span></p>
