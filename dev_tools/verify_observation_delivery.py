@@ -15,7 +15,7 @@ from warnings import catch_warnings, simplefilter
 
 from PIL import Image
 
-from dev_tools.export_pi_observation import load_object, measured_field_of_view
+from dev_tools.export_pi_observation import load_object, measured_field_of_view, optics_profile, verify_pi_observation_still
 from utils.observation import CAPTURE_REQUEST_ID, OBSERVATION_ID, OBSERVATION_REVISION_HEADER, SHA256_HEX, manifest_bytes
 from utils.observation_files import (
     MAX_MANIFEST_BYTES, read_archive_file, validate_archive_jpeg, validate_archive_manifest,
@@ -236,6 +236,19 @@ def verify_archive_delivery(reader, *, node, revision, provenance, image_limit=D
                                  image_limit=image_limit).observation
 
 
+def verify_pi_delivery(jpeg, archive):
+    observation = archive.observation
+    path = jpeg.resolve(strict=True)
+    if path.stat().st_size != len(archive.jpeg):
+        raise ValueError("The local Pi still has a different byte count from the delivered JPEG")
+    digest = verify_pi_observation_still(path, observation, archive.jpeg)
+    optics = optics_profile(observation)
+    if optics is None or optics["pi_imaging"]["sensor_model"].casefold() != observation["provenance"]["sensor"].casefold():
+        raise ValueError("The delivered Pi still needs the matching same-frame sensor, mode, crop and transform")
+    return {"source_record_sha256": digest, "completed_at_utc": observation["completed_at_utc"],
+            "exposure_us": observation["exposure_us"], "analogue_gain": observation["analogue_gain"]}
+
+
 def stage_archive_bundle(output, archive):
     parent = output.parent.resolve(strict=True)
     if not parent.is_dir() or parent.stat().st_mode & 0o077:
@@ -293,11 +306,12 @@ def verify_holodeck_projection(observation, revision, projection, original):
         "exposureUs": observation["exposure_us"], "analogueGain": observation["analogue_gain"],
         "width": image["width_px"], "height": image["height_px"], "sha256": image["sha256"],
     }
+    if utc(projection["capturedAt"]) != utc(observation["completed_at_utc"]):
+        raise ValueError("The Holodeck completion time does not preserve the original UTC timestamp")
     if (
-        projection["phase"] not in ("latest", "offline") or type(projection.get("simulated")) is not bool
-        or utc(projection["capturedAt"]) != utc(observation["completed_at_utc"])
+        projection["phase"] not in ("latest", "offline")
         or not same_json_value(projection["orientation"], observation["orientation"])
-        or any(key not in projection or projection[key] != value for key, value in expected.items())
+        or any(key not in projection or not same_json_value(projection[key], value) for key, value in expected.items())
     ):
         raise ValueError("The Holodeck projection differs from the archived WANDA observation")
     validate_archive_jpeg(original, image)
@@ -319,6 +333,7 @@ def main():
     parser.add_argument("--node-id", required=True)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--provenance", choices=("simulated", "physical"), required=True)
+    parser.add_argument("--pi-still", type=Path, help="Original Pi JPEG beside its private same-frame evidence")
     parser.add_argument("--session-file", type=Path, help="Private local file with the authorized Home session value")
     parser.add_argument("--max-image-bytes", type=int, default=DEFAULT_IMAGE_LIMIT)
     parser.add_argument("--stage-bundle", type=Path, help="Prepare a new private offline bundle at this path")
@@ -337,6 +352,8 @@ def main():
         parser.error("For a receiving check, select the Holodeck base, room and session file together")
     if args.max_image_bytes < 1:
         parser.error("Select a positive media bound")
+    if args.pi_still is not None and args.provenance != "physical":
+        parser.error("The local Pi evidence check requires a physical observation")
     if ((args.capture_request_id is None) != (args.capture_observed_revision is None)
             or args.capture_request_id is not None and (
                 not CAPTURE_REQUEST_ID.fullmatch(args.capture_request_id)
@@ -362,6 +379,8 @@ def main():
             "image_sha256": media["sha256"], "width_px": media["width_px"], "height_px": media["height_px"],
             "authorized_wanda_read_verified": True, "anonymous_wanda_reads_denied": True,
         }
+        if args.pi_still is not None:
+            report["pi_still"] = verify_pi_delivery(args.pi_still, archive)
         if args.capture_request_id is not None:
             report["capture_command"] = verify_capture_delivery(
                 reader, selected, args.revision, args.capture_request_id, args.capture_observed_revision,

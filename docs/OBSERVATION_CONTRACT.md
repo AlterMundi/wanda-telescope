@@ -352,7 +352,8 @@ session value. Keep the credential, report and live media outside Git.
 
 ```sh
 python -m dev_tools.verify_observation_delivery "$WANDA_ARCHIVE_HTTPS" \
-  --node-id "$NODE_ID" --revision "$REVISION" --provenance physical
+  --node-id "$NODE_ID" --revision "$REVISION" --provenance physical \
+  --pi-still "$PRIVATE_ORIGINAL_JPEG"
 ```
 
 The command checks that status, manifest and the original JPEG require
@@ -362,6 +363,12 @@ selection changes during this acceptance check, confirm the new revision
 before running it again. Use `--provenance simulated` for a fixture.
 Physical first light requires the sensor, lens, clock source, same-frame
 exposure and gain, and measured field of view.
+On the owning node, use `--pi-still` to also verify the delivered frame
+against the original JPEG and its adjacent `.wanda-frame-*.jpg.json`.
+The report pins that record and checks its times, exposure, gain, sensor
+mode, crop and transform. The original and its sidecar stay on the node.
+For a completed remote capture, select `capture.jpg` from the original
+private journal workspace for that request.
 
 To check a configured Holodeck receiver, use its selected HTTPS base and
 the ID of the existing observatory room. The authorized operator enters the
@@ -397,7 +404,9 @@ python -m dev_tools.verify_observation_delivery "$WANDA_ARCHIVE_HTTPS" \
 
 Both forms compare the selected capture and revision, UTC completion,
 exposure and gain, orientation, simulation flag and clock, dimensions and
-exact JPEG digest. For the offline form, verify the room's access behavior
+exact JPEG digest. Keep the original `completed_at_utc` value as `capturedAt`
+in the room projection. A JavaScript `Date` round-trip drops precision when
+the Pi records microseconds. For the offline form, verify the room's access behavior
 when collecting the projection and JPEG. The current Holodeck fixture can
 exercise both forms with simulated data. A physical run requires the room's
 authorized receiving adapter and the admitted Pi observation.

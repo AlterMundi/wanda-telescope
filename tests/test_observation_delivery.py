@@ -5,14 +5,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
+import numpy as np
 import pytest
 
+from camera.pi_still import save_still_evidence
 from dev_tools import verify_observation_delivery as delivery
 from dev_tools.export_pi_observation import export_pi_observation
+from tests.test_fixed_fov import IMAGING, OPTICS
 from tests.test_observation_archive import BUNDLE
 from tests.test_observation_capture import SimulatedCamera, recorder
 from tests.test_observatory_node import save_frame
-from utils.observation import OBSERVATORY_PREFIX
+from utils.observation import OBSERVATORY_PREFIX, manifest_bytes
 from utils.observation_files import load_archive
 from web.observation_access import ObservationAccess
 from web.observation_archive import create_archive_app
@@ -201,6 +204,60 @@ def test_physical_delivery_requires_measured_optics_even_with_a_verified_jpeg(tm
         else:
             with pytest.raises(ValueError, match="field of view"):
                 delivery.verify_archive_delivery(reader, **selected)
+
+
+@pytest.mark.parametrize(("changed", "error"), [
+    (None, None),
+    ("sidecar", "does not match the original Pi still"),
+    ("manifest_controls", "does not match the original Pi still"),
+    ("receiver_rounds", "does not preserve the original UTC timestamp"),
+])
+def test_delivery_matches_original_pi_evidence_and_keeps_submillisecond_time(tmp_path, connect, monkeypatch, capsys, changed, error):
+    original = tmp_path / "night.jpg"
+    received = "2026-01-02T00:00:01.234567Z"
+    save_still_evidence(original, np.zeros((8, 10, 3), dtype=np.uint8), {"ExposureTime": 100_000, "AnalogueGain": 1.25},
+                        received, {}, imaging=IMAGING)
+    bundle = tmp_path / "archive"
+    export_pi_observation(original, bundle, node_id="wanda-timing-fixture", source={
+        **OPTICS, "field_of_view": {"horizontal_deg": 178, "vertical_deg": 179, "method": "Scripted angular fixture"},
+    })
+    if changed == "manifest_controls":
+        path = bundle / "latest.json"
+        manifest = json.loads(path.read_bytes())
+        manifest["exposure_us"] += 10_000
+        path.write_bytes(manifest_bytes(manifest))
+    observation, selected, _ = connect(bundle)
+    sidecar = tmp_path / ".wanda-frame-night.jpg.json"
+    record_digest = sha256(sidecar.read_bytes()).hexdigest()
+    if changed == "sidecar":
+        sidecar.write_bytes(sidecar.read_bytes() + b"\n")
+    image = observation["image"]
+    projection = {
+        "nodeId": observation["node_id"], "captureId": observation["capture_id"], "revision": selected["revision"],
+        "simulated": False, "clock": observation["provenance"]["clock"],
+        "capturedAt": "2026-01-02T00:00:01.234Z" if changed == "receiver_rounds" else received,
+        "exposureUs": observation["exposure_us"], "analogueGain": observation["analogue_gain"],
+        "width": image["width_px"], "height": image["height_px"], "sha256": image["sha256"],
+        "orientation": observation["orientation"], "phase": "latest",
+    }
+    projection_file, eyepiece, target = (tmp_path / name for name in ("projection.json", "eyepiece.jpg", "received"))
+    projection_file.write_bytes(manifest_bytes(projection))
+    eyepiece.write_bytes((bundle / image["path"]).read_bytes())
+    stage_cli(monkeypatch, target, selected, "--pi-still", str(original), "--holodeck-projection", str(projection_file),
+              "--holodeck-jpeg", str(eyepiece))
+    if error is not None:
+        with pytest.raises(SystemExit) as refused:
+            delivery.main()
+        assert refused.value.code == 1 and error in capsys.readouterr().err
+        assert not target.exists()
+        return
+
+    assert delivery.main() == 0
+    proof = json.loads(capsys.readouterr().out)
+    assert proof["pi_still"] == {"source_record_sha256": record_digest, "completed_at_utc": received,
+                                 "exposure_us": 100_000, "analogue_gain": 1.25}
+    assert proof["holodeck"]["original_sha256"] == sha256(original.read_bytes()).hexdigest()
+    assert (target / "latest.json").read_bytes() == (bundle / "latest.json").read_bytes()
 
 
 def test_holodeck_projection_and_original_jpeg_must_match_the_same_observation(connect):

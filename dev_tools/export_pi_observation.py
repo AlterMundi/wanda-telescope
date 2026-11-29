@@ -218,6 +218,23 @@ def read_verified_pi_still(jpeg):
     return local_record, record, image, image_bytes
 
 
+def verify_pi_observation_still(jpeg, observation, archived):
+    """Match a physical observation to the original JPEG and its same-request record."""
+    evidence, record, _, original = read_verified_pi_still(jpeg)
+    digest = sha256(evidence).hexdigest()
+    started, completed = select_times(record)
+    provenance = observation["provenance"]
+    if (
+        provenance["kind"] != "physical" or provenance.get("controls") != "same-frame-libcamera"
+        or provenance.get("source_record_sha256") != digest or observation["capture_id"] != "pi-" + digest
+        or original != archived or (observation["started_at_utc"], observation["completed_at_utc"]) != (started, completed)
+        or provenance.get("clock") != ("libcamera-and-node-utc" if started else "node-receipt-utc")
+        or any(observation.get(key) != record.get(key) for key in ("exposure_us", "analogue_gain", "pi_imaging"))
+    ):
+        raise ValueError("The observation does not match the original Pi still and its capture evidence")
+    return digest
+
+
 def export_pi_observation(jpeg, output, *, node_id, session_id=None, source, still_profile=None, expected_optics=None):
     """Write one archival observation, with latest.json as the commit marker."""
     for label, key in (("node", node_id), ("session", session_id)):

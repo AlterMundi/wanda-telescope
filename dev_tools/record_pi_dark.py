@@ -11,7 +11,9 @@ from PIL import Image
 
 from camera.pi_still import PiStillProfile
 from dev_tools.check_pi_first_light import jpeg_diagnostics
-from dev_tools.export_pi_observation import load_object, optics_profile, read_verified_pi_still, select_times
+from dev_tools.export_pi_observation import (
+    load_object, optics_profile, read_verified_pi_still, select_times, verify_pi_observation_still,
+)
 from dev_tools.run_pi_first_light import REPORT_NAME as LIGHT_REPORT, open_pi_camera
 from utils.observation import OBSERVATION_ID, SHA256_HEX, manifest_bytes
 from utils.observation_files import load_archive, read_archive_file
@@ -47,19 +49,12 @@ def read_verified_light(run, capture_id, *, report_sha256=None):
         raise ValueError("The selected light needs its original session still and pinned observation bundle")
     _, light, archived = load_archive(run / frame["bundle"], node, revision)
     original = run / session / (name[1] + ".jpg")
-    evidence, record, _, original_bytes = read_verified_pi_still(original)
-    evidence_digest = sha256(evidence).hexdigest()
     if (
         light["capture_id"] != capture_id or light["session_id"] != session
-        or light["provenance"]["kind"] != "physical" or light["provenance"]["controls"] != "same-frame-libcamera"
-        or light["provenance"]["sensor"].casefold() != sensor.casefold()
-        or capture_id != "pi-" + evidence_digest
-        or light["provenance"]["source_record_sha256"] != evidence_digest
-        or original_bytes != archived
-        or any(light[key] != record.get(key) for key in ("exposure_us", "analogue_gain", "pi_imaging"))
-        or (light["started_at_utc"], light["completed_at_utc"]) != select_times(record)
+        or light["provenance"].get("sensor", "").casefold() != sensor.casefold()
     ):
-        raise ValueError("The light archive does not match the original session still and its capture evidence")
+        raise ValueError("The light archive does not match the selected session, capture or sensor")
+    verify_pi_observation_still(original, light, archived)
     profile = optics_profile(light)
     if profile is None or profile["pi_imaging"]["sensor_model"].casefold() != sensor.casefold():
         raise ValueError("The selected light needs complete same-frame sensor mode, crop and transform")
