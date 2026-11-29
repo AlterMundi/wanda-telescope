@@ -1,0 +1,176 @@
+from contextlib import closing
+from dataclasses import replace
+
+import pytest
+
+import config
+from dev_tools.onstepx_command_fixture import JournaledOnStepXFixture
+from dev_tools.tracking_window import TrackingSample, TrackingWindow
+from dev_tools.wanda_observation import MOUNT_COMMANDS, MOUNT_STATUS, NODE_ID, create_fixture
+from mount.bench_review import review_bench
+from mount.equatorial_bench import AxisPose
+from mount.motion_journal import MotionConflict
+from mount.onstepx_motion import OnStepXMotion
+from tests.test_motion_journal import ACTOR, command
+from tests.test_mount_axis_calibration import trial as calibration_inputs
+from tests.test_mount_bench_review import selection
+from tests.test_onstepx_command_fixture import FixturePort, HOME
+from tests.test_onstepx_motion import FIRMWARE, TARGET
+from utils.observation import manifest_bytes
+from web.observation_access import ObservationAccess
+
+
+class BenchClock:
+    def __init__(self):
+        self.now = 0
+        self.reading = TrackingSample(0, "east", AxisPose(0, 0), True, True, True)
+
+    def step(self, seconds, **sample):
+        self.now += seconds
+        self.reading = replace(self.reading, sampled_at=self.now, **sample)
+
+
+def guarded(bench, clock):
+    return TrackingWindow(
+        bench, read_sample=lambda: clock.reading, clock=lambda: clock.now,
+        duration_s=3, max_sample_age_s=0.5, max_check_gap_s=0.5, max_stop_s=1.5,
+        uncertainty_deg={"ra": 0.1, "dec": 0.1},
+    )
+
+
+@pytest.fixture
+def mounted(tmp_path, selection):
+    bench = manifest_bytes(review_bench(tmp_path, selection))
+    clock = BenchClock()
+    guard = guarded(bench, clock)
+    port = FixturePort()
+    cuts = []
+
+    def inhibit(reason):
+        cuts.append(reason)
+        return True
+
+    controller = OnStepXMotion(port, FIRMWARE, timeout=0.05)
+    with closing(JournaledOnStepXFixture(
+        controller, tmp_path / "journal", node_id=NODE_ID, targets={"fixed-field": TARGET},
+        bench_revision=guard.bench_revision, permit=lambda *_: True, tracking=guard, inhibit=inhibit,
+    )) as mount:
+        mount.confirm_local_home(lambda _: True)
+        yield mount, clock, port, cuts
+
+
+def rejected(mount, request, reason):
+    with pytest.raises(MotionConflict) as error:
+        mount.command(ACTOR, request)
+    assert error.value.code == reason
+
+
+def test_missing_margin_prevents_tracking_start(mounted):
+    mount, clock, port, cuts = mounted
+    clock.step(0.1, pose=AxisPose(39.0, 0))
+    rejected(mount, command(mount, "outside-margin", "track"), "MOTION_REFUSED")
+    assert port.sent[-1] == b":GXTD#" and b":Te#" not in port.sent and not cuts
+
+
+@pytest.mark.parametrize(("failure", "reason"), [
+    ("deadline", "TRACKING_WINDOW_EXPIRED"),
+    ("open_limit", "TRACKING_INTERLOCK_OPEN"),
+    ("lost_reference", "TRACKING_INTERLOCK_OPEN"),
+    ("changed_side", "TRACKING_INTERLOCK_OPEN"),
+    ("stale", "TRACKING_FEEDBACK_STALE"),
+    ("monitor_gap", "TRACKING_MONITOR_GAP"),
+    ("outside_margin", "TRACKING_TRAVEL_MARGIN"),
+])
+def test_local_tick_stops_without_http_and_requires_local_recovery(mounted, failure, reason):
+    mount, clock, port, cuts = mounted
+    request = command(mount, "tracked-once", "track")
+    ack, created = mount.command(ACTOR, request)
+    assert created
+    for _ in range(2):
+        clock.step(0.25)
+        mount.poll_tracking()
+    if failure == "deadline":
+        for _ in range(10):
+            assert mount.command(ACTOR, request) == (ack, False)
+            clock.step(0.25)
+            mount.poll_tracking()
+    elif failure == "monitor_gap":
+        clock.step(1)
+        mount.poll_tracking()
+    elif failure == "stale":
+        for _ in range(3):
+            clock.now += 0.25
+            mount.poll_tracking()
+    else:
+        feedback = {
+            "open_limit": {"limits_clear": False}, "lost_reference": {"reference_valid": False},
+            "changed_side": {"pier_side": "west"}, "outside_margin": {"pose": AxisPose(0, -29.8)},
+        }[failure]
+        clock.step(0.25, **feedback)
+        mount.poll_tracking()
+    status = mount.status()
+    assert status["tracking_event"] == {"reason": reason, "controller_idle_reported": True, "inhibit_confirmed": None}
+    assert not status["tracking_window_active"] and status["recovery_required"]
+    assert mount.command(ACTOR, request) == (ack, False)
+    rejected(mount, command(mount, "blocked-new-start", "track"), "MOTION_RECOVERY_REQUIRED")
+    assert port.sent.count(b":Te#") == port.sent.count(b":Td#") == 1 and cuts == []
+
+
+def test_lost_serial_stop_triggers_independent_inhibit_once(mounted):
+    mount, clock, port, cuts = mounted
+    mount.command(ACTOR, command(mount, "track-before-timeout", "track"))
+    port.responses[b":Td#"] = b""
+    clock.step(0.25, limits_clear=False)
+    mount.poll_tracking()
+    status = mount.status()
+    assert status["tracking_event"] == {
+        "reason": "TRACKING_INTERLOCK_OPEN", "controller_idle_reported": False, "inhibit_confirmed": True,
+    }
+    mount.poll_tracking()
+    assert cuts == ["TRACKING_INTERLOCK_OPEN"] and port.sent.count(b":Td#") == 1
+    with pytest.raises(MotionConflict):
+        mount.confirm_local_home(lambda _: True)
+
+
+def test_lost_tracking_start_preserves_the_uncertain_admission_and_inhibits(mounted):
+    mount, _, port, cuts = mounted
+    port.responses[b":Te#"] = b""
+    request = command(mount, "one-lost-tracking-start", "track")
+    for _ in range(2):
+        rejected(mount, request, "MOTION_OUTCOME_UNCERTAIN")
+    assert cuts == ["MOTION_OUTCOME_UNCERTAIN"] and port.sent.count(b":Te#") == 1
+    outcome = mount.command_status(NODE_ID, ACTOR, request["operation_id"])
+    assert outcome["state"] == "outcome_uncertain" and outcome["receipt"] is None
+
+
+def test_http_tracking_permission_does_not_extend_the_local_window(tmp_path, mounted, monkeypatch):
+    monkeypatch.setattr(config, "LOCAL_MODE", True)
+    monkeypatch.setenv("MOCK_MOUNT", "1")
+    mount, clock, port, cuts = mounted
+    captures = tmp_path / "captures"
+    captures.mkdir()
+
+    def authorize(request, _node, operation):
+        actor = request.headers.get("X-Fixture-Actor")
+        return ObservationAccess(actor, actor == ACTOR or actor == "reader" and operation == "read")
+
+    wanda, app = create_fixture(captures, authorize=authorize, motion=mount)
+    client = app.test_client()
+    actor, reader = ({"X-Fixture-Actor": name} for name in (ACTOR, "reader"))
+    start = command(mount, "http-tracking-window", "track")
+    try:
+        assert client.post(MOUNT_COMMANDS, json=start, headers=reader).status_code == 403
+        assert client.post(MOUNT_COMMANDS, json=start, headers=actor).status_code == 201
+        for _ in range(12):
+            assert client.post(MOUNT_COMMANDS, json=start, headers=actor).status_code == 200
+            clock.step(0.25)
+            mount.poll_tracking()
+        status = client.get(MOUNT_STATUS, headers=reader).get_json()["data"]
+        assert status["tracking_event"]["reason"] == "TRACKING_WINDOW_EXPIRED"
+        assert port.sent.count(b":Te#") == port.sent.count(b":Td#") == 1 and not cuts
+        port.responses[b":GU#"] = HOME
+        mount.confirm_local_home(lambda _: True)
+        new_start = command(mount, "new-local-recovery-start", "track")
+        assert client.post(MOUNT_COMMANDS, json=new_start, headers=actor).status_code == 201
+    finally:
+        wanda.cleanup()

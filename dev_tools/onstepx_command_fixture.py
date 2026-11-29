@@ -8,6 +8,7 @@ from threading import Lock
 from uuid import uuid4
 
 from dev_tools.probe_onstepx import FIRMWARE_REFERENCE, stationary_gem_status
+from dev_tools.tracking_window import TrackingWindow
 from mount.motion_journal import MotionConflict, MotionJournal, retained_receipt, retained_status
 from mount.onstepx_motion import ControllerRefused, ControllerUncertain, GoToTarget, OnStepXMotion
 from utils.observation import OBSERVATION_ID, SHA256_HEX, manifest_bytes
@@ -18,7 +19,7 @@ class JournaledOnStepXFixture:
 
     has_command_journal = True
 
-    def __init__(self, controller, directory, *, node_id, targets, bench_revision, permit):
+    def __init__(self, controller, directory, *, node_id, targets, bench_revision, permit, tracking=None, inhibit=None):
         if (
             type(controller) is not OnStepXMotion or not callable(permit)
             or not isinstance(node_id, str) or not OBSERVATION_ID.fullmatch(node_id)
@@ -29,13 +30,21 @@ class JournaledOnStepXFixture:
             )
         ):
             raise ValueError("Select the serial fixture, node, pinned bench revision, targets and local permit")
+        if (tracking is not None or inhibit is not None) and (
+            type(tracking) is not TrackingWindow or tracking.bench_revision != bench_revision or not callable(inhibit)
+        ):
+            raise ValueError("Select the tracking window for this bench and its independent simulated inhibit")
         self.node_id = node_id
         self._controller = controller
         self._targets = dict(targets)
         self._permit = permit
+        self._tracking = tracking
+        self._inhibit = inhibit
+        self._tracking_event = None
         self._calibration = sha256(manifest_bytes({
             "protocol_reference": FIRMWARE_REFERENCE, "bench_revision": bench_revision,
             "targets": {key: asdict(value) for key, value in self._targets.items()},
+            **({"tracking_window": tracking.configuration()} if tracking is not None else {}),
         })).hexdigest()
         self._lock = Lock()
         self._instance = uuid4().hex
@@ -47,7 +56,37 @@ class JournaledOnStepXFixture:
 
     def close(self):
         with self._lock:
+            if self._tracking is not None and self._tracking.active:
+                self._stop_tracking("TRACKING_OWNER_CLOSED")
             self._journal.close()
+
+    def _record_tracking_stop(self, reason, idle):
+        self._tracking.cancel()
+        inhibited = None
+        if not idle:
+            try:
+                inhibited = self._inhibit(reason) is True
+            except Exception:
+                inhibited = False
+        self._tracking_event = {"reason": reason, "controller_idle_reported": idle, "inhibit_confirmed": inhibited}
+        self._fence(reason)
+
+    def _stop_tracking(self, reason):
+        try:
+            ack = self._controller.stop()
+        except ControllerUncertain:
+            self._record_tracking_stop(reason, False)
+        else:
+            self._last_readback = ack["controller_status"]
+            self._record_tracking_stop(reason, ack["controller_idle_reported"])
+
+    def poll_tracking(self):
+        """Tick the optional local monitor independently of the HTTP caller."""
+        with self._lock:
+            if self._tracking is not None and self._tracking.active:
+                reason = self._fault or self._tracking.poll()
+                if reason:
+                    self._stop_tracking(reason)
 
     def _fence(self, code):
         self._armed = False
@@ -77,6 +116,8 @@ class JournaledOnStepXFixture:
                 "targets": sorted(self._targets), "controller_status": readback,
                 "locally_armed": self._armed, "recovery_required": self._journal.has_pending() or self._fault is not None,
                 "fault": self._fault,
+                **({"tracking_window_active": self._tracking.active, "tracking_event": self._tracking_event}
+                   if self._tracking is not None else {}),
             }
 
     def confirm_local_home(self, verify):
@@ -84,7 +125,8 @@ class JournaledOnStepXFixture:
         with self._lock:
             readback = self._readback()
             if (
-                readback is None or not readback["at_home"] or readback["park"] != "unparked"
+                (self._tracking is not None and self._tracking.active)
+                or readback is None or not readback["at_home"] or readback["park"] != "unparked"
                 or not stationary_gem_status(readback["status_reply"]) or verify(readback) is not True
             ):
                 raise MotionConflict("MOTION_RECOVERY_REQUIRED", "Local rest, limits and independent home need confirmation")
@@ -104,7 +146,10 @@ class JournaledOnStepXFixture:
         if operation == "slew":
             return self._controller.goto(target, permits=lambda candidate, side: self._permit(command, candidate, side))
         if operation == "track":
-            return self._controller.start_sidereal(permits=lambda side: self._permit(command, None, side))
+            return self._controller.start_sidereal(
+                permits=lambda side: self._permit(command, None, side),
+                final_permit=self._tracking.arm if self._tracking is not None else None,
+            )
         return self._controller.stop()
 
     def command(self, actor, command):
@@ -123,6 +168,8 @@ class JournaledOnStepXFixture:
                 raise MotionConflict("MOTION_TRANSPORT_UNAVAILABLE", "Local controller observation is required")
             if operation != "stop" and (not self._armed or self._journal.has_pending()):
                 raise MotionConflict("MOTION_RECOVERY_REQUIRED", "A local home and permit are required")
+            if operation != "stop" and self._tracking is not None and self._tracking.active:
+                raise MotionConflict("MOTION_REFUSED", "Stop the active tracking window before issuing more motion")
             instance, _, sequence = command["control_revision"].partition(":")
             if (instance != self._instance or int(sequence) > self._revision
                     or (operation != "stop" and int(sequence) != self._revision)):
@@ -133,6 +180,11 @@ class JournaledOnStepXFixture:
             self._journal.admit(key, fingerprint)
             try:
                 ack = self._apply(command, target)
+                if operation == "stop" and self._tracking is not None and self._tracking.active:
+                    if ack["controller_idle_reported"]:
+                        self._tracking.cancel()
+                    else:
+                        self._record_tracking_stop("TRACKING_STOP_UNVERIFIED", False)
                 self._last_readback = ack["controller_status"]
                 self._revision += 1
                 receipt = {
@@ -142,6 +194,8 @@ class JournaledOnStepXFixture:
                 }
                 self._journal.remember_acceptance(key, receipt)
             except ControllerRefused as error:
+                if operation == "track" and self._tracking is not None:
+                    self._tracking.cancel()
                 try:
                     self._journal.discard_known_refusal(key)
                 except sqlite3.Error:
@@ -149,6 +203,9 @@ class JournaledOnStepXFixture:
                     raise
                 raise MotionConflict("MOTION_REFUSED", str(error)) from error
             except Exception as error:
-                self._fence("MOTION_OUTCOME_UNCERTAIN")
+                if self._tracking is not None and self._tracking.active:
+                    self._stop_tracking("MOTION_OUTCOME_UNCERTAIN")
+                else:
+                    self._fence("MOTION_OUTCOME_UNCERTAIN")
                 raise MotionConflict("MOTION_OUTCOME_UNCERTAIN", "The admitted motion needs local recovery") from error
             return receipt, True

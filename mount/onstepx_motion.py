@@ -155,15 +155,17 @@ class OnStepXMotion:
                 raise ControllerUncertain(f"GoTo returned code {code}; verify the hardware state locally")
             return {**self._acknowledgement("slew", code), "target": {"ra": ra, "dec": dec, "pier_side": arrival}}
 
-    def start_sidereal(self, *, permits):
+    def start_sidereal(self, *, permits, final_permit=None):
         """Ask a ready controller for sidereal tracking after a local permit."""
-        if not callable(permits):
+        if not callable(permits) or (final_permit is not None and not callable(final_permit)):
             raise ValueError("Supply an operation-specific local permit")
         with self._exchange():
             before = self._ready()
             if permits(before["pier_side"]) is not True or self._ready() != before:
                 raise ControllerRefused("The tracking path requires the current local permit and state")
             self._check_tracking_offsets()
+            if final_permit is not None and final_permit(before["pier_side"]) is not True:
+                raise ControllerRefused("The tracking path exceeded the current independent motion window")
             self._write(b":TQ#")
             code = self._digit(b":Te#", b"01")
             if code != "1":

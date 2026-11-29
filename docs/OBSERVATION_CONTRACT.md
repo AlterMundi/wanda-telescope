@@ -621,6 +621,28 @@ before WANDA closes the old command as `closed_unverified` and allows new motion
 Run `python -m pytest -q tests/test_onstepx_command_fixture.py` to exercise the
 protected HTTP, lost-reply and process-loss paths.
 
+For a bounded tracking rehearsal, construct `TrackingWindow` with the exact
+simulated bench report, an independent position and interlock sample reader,
+and a local monotonic clock. Pass it to `JournaledOnStepXFixture` as `tracking`
+together with an emulated, separate `inhibit` callback. The calibration
+revision pins the tracking settings along with the bench revision. Provide
+already collected samples through a nonblocking local reader. The fixture's
+local loop calls `poll_tracking()` at its selected maximum check interval.
+HTTP status reads and retries preserve the original tracking deadline.
+
+The window reserves room for both axes to move at the screened speed caps
+during feedback age, the next monitor interval and the stop budget. It rejects
+stale data, changes in pier side, a missing reference, open interlocks and
+insufficient travel margin. At expiry or a detected fault, the fixture asks
+the controller to stop. If the controller cannot report idle, the fixture
+calls the separate inhibit and records its confirmation separately. A new
+command requires local home recovery after an automatic stop. Run
+`python -m pytest -q tests/test_onstepx_tracking_window.py` for the rehearsal.
+
+The local tick can detect a missed check when it next runs. Physical acceptance
+needs a watchdog and drive inhibit that operate through process loss, and
+measured timing from fault detection to rest under load.
+
 Physical operation requires a controller binding qualified on the bench,
 independent outcome and position measurements, surveyed limits, local interlocks
 and motor power cut, and calibrated pier-side and sky-coordinate routing.
