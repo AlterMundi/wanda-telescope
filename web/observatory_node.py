@@ -35,6 +35,8 @@ def read_first_light_binding(reference, *, observation, revision, coverage=None,
             raise ValueError("The startup revision must match the original first-light frame with only the selected survey applied")
     if "first_light_clock_state" in light and light["first_light_clock_state"] != "verified":
         raise ValueError("The selected first-light run did not pass its requested clock check")
+    if "first_light_gain_within_tolerance" in light and light["first_light_gain_within_tolerance"] is not True:
+        raise ValueError("The selected first-light frame did not verify the requested analogue gain")
     return light
 
 

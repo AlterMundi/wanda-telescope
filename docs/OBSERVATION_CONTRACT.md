@@ -188,7 +188,8 @@ and `first_light.capture_id` to the selected frame. Use that frame's
 verified observation as the startup bundle and revision. It needs a
 measured field of view and complete same-frame imaging metadata. The node
 rechecks the original still and its evidence, the opened libcamera ID and
-the startup still mode before admitting remote capture. The selected
+the startup still mode before admitting remote capture. If the first-light
+run recorded a gain tolerance, the frame's measured gain must pass it. The selected
 frame's measured exposure and gain become the remote targets. Set
 `capture_profile` with those same targets and the bench-verified
 tolerances, or omit it for an exact match.

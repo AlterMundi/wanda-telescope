@@ -95,7 +95,8 @@ def test_two_stills_use_the_real_session_camera_pipeline_and_export_exact_bytes(
         manifest = (archive / "latest.json").read_bytes()
         assert sha256(manifest).hexdigest() == frame["manifest_sha256"]
         assert json.loads(manifest)["node_id"] == NODE
-        assert frame["exposure_within_tolerance"] and frame["analogue_gain"] == GAIN
+        assert frame["exposure_within_tolerance"] and frame["analogue_gain_within_tolerance"]
+        assert frame["analogue_gain"] == GAIN
         assert frame["started_at_utc"] < frame["completed_at_utc"]
         assert (archive / frame["image"]["path"]).read_bytes() == (output / f"first-light/image_{number:04d}.jpg").read_bytes()
     _, hardware = pi
@@ -182,8 +183,31 @@ def test_missing_readback_or_large_exposure_clamp_keeps_actual_observations(tmp_
 
     assert not report["session_verified"] and len(report["frames"]) == 2
     assert report["frames"][0]["analogue_gain"] is None
+    assert report["frames"][0]["analogue_gain_within_tolerance"] is None
     assert report["frames"][1]["exposure_us"] == SHUTTER // 2
     assert report["frames"][1]["exposure_within_tolerance"] is False
+
+
+@pytest.mark.parametrize(("measured", "tolerance", "verified"), [
+    (1.245, None, True), (1.0, None, False), (1.125, 0.125, True), (1.245, 0, False),
+])
+def test_first_light_checks_measured_gain_and_keeps_a_mismatched_still(tmp_path, pi, measured, tolerance, verified):
+    _, hardware = pi
+    requests = list(hardware.capture_request.side_effect)
+    requests[1].get_metadata.return_value["AnalogueGain"] = measured
+    hardware.capture_request.side_effect = requests
+
+    directory, report = run(tmp_path, pi, gain_tolerance=tolerance)
+
+    assert report["session_verified"] is verified
+    assert report["analogue_gain_tolerance"] == (GAIN * 0.01 if tolerance is None else tolerance)
+    assert len(report["frames"]) == 2 and report["frames"][0]["analogue_gain_within_tolerance"] is True
+    frame = report["frames"][1]
+    assert frame["analogue_gain"] == measured and frame["analogue_gain_within_tolerance"] is verified
+    assert frame["exposure_within_tolerance"] is True
+    assert bool(report["issues"]) is not verified
+    inspected = select_light(directory, frame["capture_id"])
+    assert inspected["first_light_gain_within_tolerance"] is verified
 
 
 def test_cli_refuses_to_overwrite_existing_run(tmp_path, monkeypatch):
@@ -310,6 +334,19 @@ def test_recovers_the_observation_offline_after_the_capture_process_exits(interr
     assert selected["manifest_sha256"] == frame["manifest_sha256"] and not selected["session_verified"]
     assert first_light.recover_first_light(interrupted) == report and report_path.read_bytes() == raw
     open_camera.assert_not_called()
+
+
+def test_recovers_earlier_admission_without_inventing_a_gain_check(interrupted):
+    admission_path = interrupted / first_light.ADMISSION
+    admission = json.loads(admission_path.read_bytes())
+    del admission["report"]["analogue_gain_tolerance"]
+    admission_path.write_bytes(manifest_bytes(admission))
+
+    report = first_light.recover_first_light(interrupted)
+
+    frame, = report["frames"]
+    assert frame["analogue_gain"] == GAIN and frame["analogue_gain_within_tolerance"] is None
+    assert "first_light_gain_within_tolerance" not in select_light(interrupted, frame["capture_id"])
 
 
 def test_interrupted_clock_check_cannot_be_completed_in_a_later_recovery(tmp_path, monkeypatch):

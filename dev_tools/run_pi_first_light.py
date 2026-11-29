@@ -24,6 +24,7 @@ from utils.observation_files import read_archive_file, sync_path
 
 
 FRAME_COUNT = 2
+DEFAULT_RELATIVE_GAIN_TOLERANCE = 0.01
 REPORT_NAME = "first-light-report.json"
 ADMISSION = ".wanda-first-light-admission.json"
 COVERAGE = ".wanda-first-light-coverage.json"
@@ -144,6 +145,18 @@ def record_session(directory, session_id, expected_sensor, exposure_us, gain, re
                 report["issues"].append(f"Camera cleanup failed: {error}")
 
 
+def assess_analogue_gain(report, measured):
+    if "analogue_gain_tolerance" not in report:
+        return None  # Earlier runs did not select a gain tolerance.
+    target = report["requested_analogue_gain"]
+    tolerance = report["analogue_gain_tolerance"]
+    if positive_gain(target) is None or type(tolerance) not in (int, float) or not 0 <= tolerance < target:
+        raise ValueError("Select a nonnegative analogue gain tolerance smaller than the requested gain")
+    if positive_gain(measured) is None:
+        return None
+    return target - tolerance <= measured <= target + tolerance
+
+
 def verify_frames(directory, *, node_id, session_id, source, exposure_us, report, recovering=False):
     archives = directory / "observations"
     archives.mkdir(mode=0o700, exist_ok=True)
@@ -162,16 +175,18 @@ def verify_frames(directory, *, node_id, session_id, source, exposure_us, report
             report["issues"].append(f"{image.name}: {error}")
             continue
         measured = observation["exposure_us"]
+        measured_gain = observation["analogue_gain"]
         tolerance = max(1_000, exposure_us // 100)
         report["frames"].append({
             "bundle": str(bundle.relative_to(directory)),
             "manifest_sha256": revision,
             "capture_id": observation["capture_id"],
             "started_at_utc": observation["started_at_utc"], "completed_at_utc": observation["completed_at_utc"],
-            "exposure_us": measured, "analogue_gain": observation["analogue_gain"], "image": observation["image"],
+            "exposure_us": measured, "analogue_gain": measured_gain, "image": observation["image"],
             "pi_imaging": observation.get("pi_imaging"),
             "coverage_report_sha256": observation["provenance"].get("coverage_report_sha256"),
             "exposure_within_tolerance": None if measured is None else abs(measured - exposure_us) <= tolerance,
+            "analogue_gain_within_tolerance": assess_analogue_gain(report, measured_gain),
         })
 
 
@@ -199,8 +214,10 @@ def finalize(directory, report):
     for frame in frames:
         if frame["exposure_us"] is None or frame["analogue_gain"] is None:
             report["issues"].append(f'{frame["capture_id"]}: same-frame exposure or gain unavailable')
-        elif not frame["exposure_within_tolerance"]:
+        if frame["exposure_within_tolerance"] is False:
             report["issues"].append(f'{frame["capture_id"]}: measured exposure differs from the selected exposure')
+        if frame["analogue_gain_within_tolerance"] is False:
+            report["issues"].append(f'{frame["capture_id"]}: measured analogue gain differs from the selected gain')
     clock = report.get("clock_check")
     if clock is not None:
         clock["state"] = assess_clock(clock, frames)
@@ -298,6 +315,7 @@ def recover_first_light(directory):
             or positive_gain(report["requested_analogue_gain"]) is None
         ):
             raise ValueError("Select an interrupted run with its original camera admission and settings")
+        assess_analogue_gain(report, None)
         verify_retained_inventory(directory, report)
         report.update(frames=[], session=None, recovered_from_interrupted_run=True, admission_sha256=sha256(raw).hexdigest(),
                       issues=["The capture process ended without committing its session report"])
@@ -308,7 +326,7 @@ def recover_first_light(directory):
 
 def run_first_light(directory, *, source, node_id, session_id, exposure_us, gain,
                     camera_factory=open_pi_camera, native_selection=None, native_listing=None,
-                    probe_native=False, camera_id=None, still_mode=None, max_clock_shift_ms=None):
+                    probe_native=False, camera_id=None, still_mode=None, max_clock_shift_ms=None, gain_tolerance=None):
     provenance = select_provenance(source)
     field_of_view, _ = selected_coverage(source)
     if provenance["kind"] != "physical" or type(source.get("mirrored", False)) is not bool:
@@ -319,6 +337,11 @@ def run_first_light(directory, *, source, node_id, session_id, exposure_us, gain
         raise ValueError("The session ID conflicts with the first-light output names")
     if positive_integer(exposure_us) is None or positive_gain(gain) is None:
         raise ValueError("Select a positive exposure in microseconds and finite analogue gain")
+    gain_settings = {
+        "requested_analogue_gain": gain,
+        "analogue_gain_tolerance": gain * DEFAULT_RELATIVE_GAIN_TOLERANCE if gain_tolerance is None else gain_tolerance,
+    }
+    assess_analogue_gain(gain_settings, None)
     if max_clock_shift_ms is not None and positive_integer(max_clock_shift_ms) is None:
         raise ValueError("Select a positive maximum clock offset change in milliseconds")
     if probe_native and (native_selection is not None or native_listing is not None or still_mode is None):
@@ -337,7 +360,7 @@ def run_first_light(directory, *, source, node_id, session_id, exposure_us, gain
         "schema": "wanda.pi-first-light-run/v1", "node_id": node_id, "session_id": session_id,
         "source": provenance, "field_of_view": field_of_view, "tracking_enabled": False,
         "opened_sensor_model": None, "opened_camera_id": None, "run_started_at_utc": utc_now(),
-        "requested_exposure_us": exposure_us, "requested_analogue_gain": gain,
+        "requested_exposure_us": exposure_us, **gain_settings,
         "frames": [], "session": None, "issues": [],
     }
     with hold_run(directory, new=True):
@@ -382,6 +405,7 @@ def main():
     parser.add_argument("--session-id")
     parser.add_argument("--exposure-us", type=int)
     parser.add_argument("--gain", type=float)
+    parser.add_argument("--gain-tolerance", type=float, help="Maximum absolute analogue gain error (default 1%% of --gain)")
     parser.add_argument("--max-clock-shift-ms", type=int,
                         help="Check local synchronization and bound the change in UTC offset during capture")
     native = parser.add_mutually_exclusive_group()
@@ -394,6 +418,7 @@ def main():
     if args.recover:
         if args.probe_native or any(value is not None for value in (
             *new_capture_args, args.session_id, args.rpicam_listing, args.camera_id, args.still_mode, args.max_clock_shift_ms,
+            args.gain_tolerance,
         )):
             parser.error("Recovery uses the run's retained settings")
         try:
@@ -421,7 +446,7 @@ def main():
         report = run_first_light(args.directory, source=source, node_id=args.node_id, session_id=args.session_id or "first-light",
                                 exposure_us=args.exposure_us, gain=args.gain, native_selection=selection, native_listing=raw,
                                 probe_native=args.probe_native, camera_id=camera_id, still_mode=mode,
-                                max_clock_shift_ms=args.max_clock_shift_ms)
+                                max_clock_shift_ms=args.max_clock_shift_ms, gain_tolerance=args.gain_tolerance)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     print(args.directory.resolve() / REPORT_NAME)

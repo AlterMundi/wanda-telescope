@@ -14,7 +14,7 @@ from dev_tools.check_pi_first_light import jpeg_diagnostics
 from dev_tools.export_pi_observation import (
     load_object, optics_profile, read_verified_pi_still, select_times, verify_pi_observation_still,
 )
-from dev_tools.run_pi_first_light import REPORT_NAME as LIGHT_REPORT, open_pi_camera
+from dev_tools.run_pi_first_light import REPORT_NAME as LIGHT_REPORT, assess_analogue_gain, open_pi_camera
 from utils.observation import OBSERVATION_ID, SHA256_HEX, manifest_bytes
 from utils.observation_files import load_archive, read_archive_file
 
@@ -67,6 +67,8 @@ def read_verified_light(run, capture_id, *, report_sha256=None):
     }
     if "clock_check" in report:
         result["first_light_clock_state"] = report["clock_check"]["state"]
+    if "analogue_gain_tolerance" in report:
+        result["first_light_gain_within_tolerance"] = assess_analogue_gain(report, light["analogue_gain"])
     return result, light, archived
 
 
