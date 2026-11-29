@@ -1,6 +1,7 @@
 from hashlib import sha256
 from io import BytesIO
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -12,6 +13,7 @@ from tests.test_observation_archive import BUNDLE
 from tests.test_observation_capture import SimulatedCamera, recorder
 from tests.test_observatory_node import save_frame
 from utils.observation import OBSERVATORY_PREFIX
+from utils.observation_files import load_archive
 from web.observation_access import ObservationAccess
 from web.observation_archive import create_archive_app
 from web.observation_capture import CAPTURE_AVAILABILITY_PATH, CAPTURE_PATH, CaptureJournal
@@ -72,6 +74,76 @@ def test_verified_read_pairs_private_denials_with_revision_pinned_authorized_byt
         assert anonymous[:2] == authorized[:2] == ("GET", "/api/observatory/v1/" + resource)
         assert "Cookie" not in anonymous[2] and authorized[2]["Cookie"] == "__Host-home=" + SESSION
         assert authorized[2].get("Wanda-Observation-Revision") == (None if index == 0 else selected["revision"])
+
+
+def stage_cli(monkeypatch, target, selected, *extra):
+    session_file = target.parent / "session.txt"
+    session_file.write_text(SESSION)
+    session_file.chmod(0o600)
+    monkeypatch.setattr("sys.argv", [
+        "verify_observation_delivery", ROOT, "--node-id", selected["node"], "--revision", selected["revision"],
+        "--provenance", selected["provenance"], "--session-file", str(session_file), "--stage-bundle", str(target), *extra,
+    ])
+
+
+def test_stage_bundle_keeps_exact_authorized_bytes_and_never_replaces_a_bundle(tmp_path, connect, monkeypatch, capsys):
+    observation, selected, requests = connect(BUNDLE)
+    target = tmp_path / "receiver"
+    stage_cli(monkeypatch, target, selected)
+    assert delivery.main() == 0
+    assert json.loads(capsys.readouterr().out)["bundle_staged"] is True
+    assert target.stat().st_mode & 0o777 == 0o700
+    manifest, restored, jpeg = load_archive(target, selected["node"], selected["revision"])
+    assert manifest == (BUNDLE / "latest.json").read_bytes()
+    assert restored == observation and jpeg == (BUNDLE / observation["image"]["path"]).read_bytes()
+    assert {path.relative_to(target).as_posix() for path in target.rglob("*") if path.is_file()} == {
+        "latest.json", "status.json", observation["image"]["path"],
+    }
+    state = json.loads((target / "status.json").read_bytes())
+    assert state["availability"] == "archived" and state["observation_revision"] == selected["revision"]
+    assert state["latest_capture_id"] == restored["capture_id"] and state["mode"] == "fixture"
+    assert len(requests) == 6
+
+    with pytest.raises(SystemExit) as refused:
+        delivery.main()
+    assert refused.value.code == 1
+    assert load_archive(target, selected["node"], selected["revision"]) == (manifest, restored, jpeg)
+
+
+def test_stage_bundle_leaves_no_output_after_a_later_requested_check_fails(tmp_path, connect, monkeypatch):
+    _, selected, _ = connect(BUNDLE)
+    target, projection, jpeg = (tmp_path / filename for filename in ("receiver", "projection.json", "other.jpg"))
+    projection.write_text('{"phase":"live"}')
+    jpeg.write_bytes(b"another image")
+    stage_cli(monkeypatch, target, selected, "--holodeck-projection", str(projection), "--holodeck-jpeg", str(jpeg))
+    with pytest.raises(SystemExit) as refused:
+        delivery.main()
+    assert refused.value.code == 1
+    assert not target.exists()
+
+
+def test_stage_bundle_requires_a_private_directory_and_cleans_up_a_failed_write(tmp_path, connect, monkeypatch):
+    _, selected, _ = connect(BUNDLE)
+    reader = delivery.ArchiveReader(ROOT, SESSION)
+    archive = delivery.read_verified_archive(reader, **selected)
+    target = tmp_path / "receiver"
+    tmp_path.chmod(0o755)
+    with pytest.raises(ValueError, match="existing private directory"):
+        delivery.stage_archive_bundle(target, archive)
+    assert not target.exists()
+
+    tmp_path.chmod(0o700)
+    original_write = Path.write_bytes
+
+    def write(path, data):
+        if path.name == ".latest.json.tmp":
+            raise OSError("write interrupted")
+        return original_write(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", write)
+    with pytest.raises(OSError, match="write interrupted"):
+        delivery.stage_archive_bundle(target, archive)
+    assert not target.exists()
 
 
 @pytest.mark.parametrize(("case", "error"), [

@@ -372,6 +372,29 @@ when collecting the projection and JPEG. The current Holodeck fixture can
 exercise both forms with simulated data. A physical run requires the room's
 authorized receiving adapter and the admitted Pi observation.
 
+### Stage the selected observation for a receiving owner
+
+An operator with the existing WANDA read grant can prepare an offline
+bundle from the same selected archive. Choose a new destination inside an
+existing owner-only directory outside the source tree.
+
+```sh
+python -m dev_tools.verify_observation_delivery "$WANDA_ARCHIVE_HTTPS" \
+  --node-id "$NODE_ID" --revision "$REVISION" --provenance physical \
+  --stage-bundle "$PRIVATE_HANDOFF_DIR/$REVISION"
+```
+
+The command keeps the verified `latest.json` and original JPEG byte for
+byte and writes the authorized archive state as `status.json`. The bundle
+contains no session, grants, preview, or thumbnail. It becomes readable
+by archive readers once the manifest appears. An existing destination is
+never replaced. If the owner changes the archive revision during the read,
+or if a requested verification fails, the command leaves no new bundle.
+Use `--provenance simulated` when exercising a receiver with a fixture.
+The receiver can validate the manifest digest and JPEG against the selected
+node and revision. Importing via the owning room's private authority and
+verifying the admitted reader still use the receiving check above.
+
 ### Verify the remote command that produced a selected still
 
 After the node owner selects the completed still, use the same WANDA web

@@ -8,6 +8,8 @@ from hashlib import sha256
 from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
 import re
+from shutil import rmtree
+from typing import NamedTuple
 from urllib.parse import urlencode, urlsplit
 from warnings import catch_warnings, simplefilter
 
@@ -26,6 +28,13 @@ DEFAULT_IMAGE_LIMIT = 32 * 1024 * 1024
 MAX_ROOM_BYTES = 256 * 1024
 HOLODECK_SESSION = re.compile(r"[a-f0-9]{40}")
 CAPTURE_SESSION_HEADER = "Wanda-Capture-Session"
+
+
+class VerifiedArchive(NamedTuple):
+    observation: dict
+    status: dict
+    manifest: bytes
+    jpeg: bytes
 
 
 def receiving_base(url, *, allow_root=False):
@@ -171,7 +180,7 @@ def utc(value):
     return timestamp
 
 
-def verify_archive_delivery(reader, *, node, revision, provenance, image_limit=DEFAULT_IMAGE_LIMIT):
+def read_verified_archive(reader, *, node, revision, provenance, image_limit=DEFAULT_IMAGE_LIMIT):
     if not OBSERVATION_ID.fullmatch(node) or not SHA256_HEX.fullmatch(revision):
         raise ValueError("Select an exact node ID and observation revision")
     mode = {"physical": "recorded", "simulated": "fixture"}[provenance]
@@ -219,7 +228,30 @@ def verify_archive_delivery(reader, *, node, revision, provenance, image_limit=D
     if header != revision:
         raise ValueError("The archive media response changed revision")
     validate_archive_jpeg(jpeg, image)
-    return observation
+    return VerifiedArchive(observation, status, manifest, jpeg)
+
+
+def verify_archive_delivery(reader, *, node, revision, provenance, image_limit=DEFAULT_IMAGE_LIMIT):
+    return read_verified_archive(reader, node=node, revision=revision, provenance=provenance,
+                                 image_limit=image_limit).observation
+
+
+def stage_archive_bundle(output, archive):
+    parent = output.parent.resolve(strict=True)
+    if not parent.is_dir() or parent.stat().st_mode & 0o077:
+        raise ValueError("The bundle destination must be inside an existing private directory")
+    output = parent / output.name
+    output.mkdir(mode=0o700, exist_ok=False)
+    try:
+        (output / "media").mkdir(mode=0o700)
+        (output / archive.observation["image"]["path"]).write_bytes(archive.jpeg)
+        (output / "status.json").write_bytes(manifest_bytes(archive.status))
+        staged_manifest = output / ".latest.json.tmp"
+        staged_manifest.write_bytes(archive.manifest)
+        staged_manifest.rename(output / "latest.json")
+    except BaseException:
+        rmtree(output)
+        raise
 
 
 def verify_capture_delivery(reader, observation, revision, request_id, observed_revision):
@@ -289,6 +321,7 @@ def main():
     parser.add_argument("--provenance", choices=("simulated", "physical"), required=True)
     parser.add_argument("--session-file", type=Path, help="Private local file with the authorized Home session value")
     parser.add_argument("--max-image-bytes", type=int, default=DEFAULT_IMAGE_LIMIT)
+    parser.add_argument("--stage-bundle", type=Path, help="Prepare a new private offline bundle at this path")
     parser.add_argument("--capture-request-id", help="Original request ID of the selected remote capture")
     parser.add_argument("--capture-observed-revision", help="Archive revision sent with the original capture request")
     parser.add_argument("--holodeck-projection", type=Path, help="wandaObservatory object from the authorized room read")
@@ -319,8 +352,9 @@ def main():
         else:
             session = read_private_session_file(args.session_file, 64).decode("ascii").strip()
         reader = ArchiveReader(args.archive_url, session)
-        selected = verify_archive_delivery(reader, node=args.node_id, revision=args.revision,
-                                           provenance=args.provenance, image_limit=args.max_image_bytes)
+        archive = read_verified_archive(reader, node=args.node_id, revision=args.revision,
+                                        provenance=args.provenance, image_limit=args.max_image_bytes)
+        selected = archive.observation
         media = selected["image"]
         report = {
             "schema": "wanda.observation-delivery/v1", "node_id": selected["node_id"],
@@ -342,6 +376,9 @@ def main():
             sessions = load_object(read_private_session_file(args.holodeck_session_file, 1024), "Holodeck sessions")
             receiver = HolodeckReader(args.holodeck_base, sessions)
             report["holodeck"] = receiver.verify(selected, args.revision, args.holodeck_room)
+        if args.stage_bundle is not None:
+            stage_archive_bundle(args.stage_bundle, archive)
+            report["bundle_staged"] = True
     except GetPassWarning:
         parser.exit(1, "Use an interactive terminal or a private --session-file.\n")
     except (OSError, ValueError, TypeError, KeyError, EOFError, HTTPException, Image.DecompressionBombError) as error:
