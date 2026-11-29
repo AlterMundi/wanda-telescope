@@ -170,6 +170,19 @@ def watchdog_inhibit_readback(record, trigger, rest, time_error):
             "ordered_between_fault_and_rest": when - trigger >= error and rest - when >= error}
 
 
+def trigger_speed_readback(record, caps):
+    if not isinstance(record, dict) or set(record) != {"deg_s", "uncertainty_deg_s", "measurement"}:
+        raise ValueError("Record both independent speed measurements at the trigger and their uncertainty")
+    speed = numeric_axes(record["deg_s"], AXES, "trigger speed")
+    uncertainty = numeric_axes(record["uncertainty_deg_s"], AXES, "trigger speed uncertainty")
+    if min(uncertainty.values()) < 0 or not isinstance(record["measurement"], str) or not record["measurement"].strip():
+        raise ValueError("Select a trigger speed measurement method and nonnegative uncertainty")
+    lower = {axis: max(0, abs(speed[axis]) - uncertainty[axis]) for axis in AXES}
+    if any(lower[axis] > caps[axis] for axis in AXES):
+        raise ValueError("The measured trigger speed exceeds the selected approach cap")
+    return {**record, "absolute_lower_deg_s": lower}
+
+
 def interruption_report(trial, samples, travel, *, rate, angle_error, time_error):
     stop = trial["interruption"]
     event = stop.get("event") if isinstance(stop, dict) else None
@@ -177,7 +190,7 @@ def interruption_report(trial, samples, travel, *, rate, angle_error, time_error
     fields = {"event", "trigger_sample_index", "rest_verified", "speed_cap_deg_s", "speed_cap_source"}
     if watchdog_event:
         fields.add("watchdog_inhibit")
-    if not isinstance(stop, dict) or set(stop) != fields:
+    if not isinstance(stop, dict) or set(stop) - {"trigger_speed"} != fields:
         raise ValueError("Record the interrupted slew's event, trigger sample, independent rest and stop speed bounds")
     trigger = stop["trigger_sample_index"]
     if (
@@ -187,6 +200,7 @@ def interruption_report(trial, samples, travel, *, rate, angle_error, time_error
     ):
         raise ValueError("Select an interrupted slew with samples before the trigger and through rest")
     stop_rates = numeric_axes(stop["speed_cap_deg_s"], AXES, "independent stop speed bounds")
+    trigger_speed = trigger_speed_readback(stop["trigger_speed"], rate) if "trigger_speed" in stop else None
     trigger_at, rest_at = samples[trigger][0], samples[-1][0]
     elapsed = rest_at - trigger_at + 2 * time_error
     inhibit = None
@@ -261,6 +275,7 @@ def interruption_report(trial, samples, travel, *, rate, angle_error, time_error
         "seconds_to_rest_upper_s": elapsed, "axes": axes, "checks": checks,
         "stop_trial_pass": stop["rest_verified"] and all(checks.values()),
         **({"watchdog_inhibit": inhibit} if inhibit is not None else {}),
+        **({"trigger_speed": trigger_speed} if trigger_speed is not None else {}),
     }
 
 

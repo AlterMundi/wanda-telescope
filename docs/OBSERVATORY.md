@@ -548,6 +548,14 @@ each named record a `path` and `sha256`.
 | `configuration`, `baseline_readback`, `current_readback` | The original configuration comparison, its exact current readback, and a newer stationary readback. |
 | `homing`, `calibration` | The power and home trial and the axis calibration bound to that configuration and travel. |
 
+For a measured watchdog operating window, add `watchdog_slews` with entries
+for `owner_stall` and `host_power_loss`. Each entry selects the original
+slew `trial` and its target `calibration` by `path` and `sha256`. The target
+may differ between trials. The fitted axes, input readbacks and bound
+controller configuration must match the bench calibration. Run the faults
+in separate slews and collect the final stationary readback after both trial
+readback brackets. Simulated reviews can use the same evidence selection.
+
 ```sh
 python -m mount.bench_review "$BENCH_SELECTION" > "$BENCH_REVIEW"
 ```
@@ -563,6 +571,9 @@ failed check and its bounds, and exit 1 indicates invalid or mismatched
 evidence. Verify the actual payload, cables and interlocks at the bench.
 Qualify each slew path and measure GoTo accuracy and sidereal tracking with
 the trials below before enabling physical remote motion.
+When `watchdog_slews` is selected, the bench review reruns both original
+traces. It checks the selected pier sides and requires evidence that both
+axes reached the proposed operating speeds at each fault trigger.
 
 ### Calibrate stationary instrument axes on each allowed pier side
 
@@ -780,6 +791,10 @@ samples, `time_uncertainty_s` for the inhibit timestamp, `verified`, and a
 `measurement` description of the independent drive inhibit monitor. Keep
 that monitor and the angle recorder powered during the fault. If the cut
 could not be timed, retain `null` for `elapsed_s` and `false` for `verified`.
+For bench selection, also record `interruption.trigger_speed` with signed
+`deg_s`, `uncertainty_deg_s` for both axes, and `measurement` identifying
+the independent speed readout synchronized to the fault marker. The lower
+bound on each absolute speed must cover the speed proposed for operation.
 
 The report checks that the inhibit was independently observed between the
 fault and confirmed rest, accounting for the timestamp uncertainties. It

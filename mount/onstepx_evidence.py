@@ -33,10 +33,10 @@ def utc_time(value):
     return recorded
 
 
-def pinned_file(root, path, digest):
+def pinned_file(root, path, digest, *, limit=MAX_EVIDENCE_BYTES):
     if not isinstance(path, str) or not path or not isinstance(digest, str) or not SHA256_HEX.fullmatch(digest):
         raise ValueError("Select a private evidence file and its exact SHA-256")
-    raw = read_archive_file((root / path).resolve(strict=True), MAX_EVIDENCE_BYTES)
+    raw = read_archive_file((root / path).resolve(strict=True), limit)
     if sha256(raw).hexdigest() != digest:
         raise ValueError("The private evidence file does not match its selected SHA-256")
     return raw

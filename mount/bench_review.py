@@ -1,6 +1,7 @@
 """Review one WANDA mount assembly and its requested mechanical operating window."""
 
 import argparse
+from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from mount.onstepx_config_check import comparison
 from mount.onstepx_evidence import (
     MAX_EVIDENCE_BYTES, configuration_identity, numeric_axes, pinned_file, readback, readback_started, utc_time,
 )
+from mount.slew_trace import MAX_TRACE_BYTES, screen_slew
 from mount.travel_limits import SIDES as TRAVEL_DIRECTIONS, WATCHDOG_EVENTS, trace_settings
 from utils.observation import OBSERVATION_ID, manifest_bytes
 from utils.observation_files import read_archive_file
@@ -27,6 +29,7 @@ SCHEMAS = {
     "calibration": "wanda.mount-axis-calibration/v1",
 }
 RECORDS = {*SCHEMAS, "envelope", "clearance", "baseline_readback", "current_readback"}
+CALIBRATION_TARGET_FIELDS = {"target", "candidate_mechanical_deg", "unresolved_target_axes", "selection_sha256"}
 
 
 def mechanical_range(value, description):
@@ -129,6 +132,68 @@ def watchdog_stop_bounds(travel):
     return bounds
 
 
+def calibration_basis(record):
+    return {key: value for key, value in record.items() if key not in CALIBRATION_TARGET_FIELDS}
+
+
+def review_watchdog_slews(root, selection, raw, records, speeds):
+    if "watchdog_slews" not in selection:
+        if selection["provenance"] == "measured" and "watchdog" in records["travel"]:
+            raise ValueError("Select both recorded two-axis watchdog faults for the measured operating window")
+        return {}
+    selected = selection["watchdog_slews"]
+    if not isinstance(selected, dict) or set(selected) != set(WATCHDOG_EVENTS) or "watchdog" not in records["travel"]:
+        raise ValueError("Select both two-axis watchdog faults and their screened travel")
+
+    calibration = calibration_basis(records["calibration"])
+    current = records["current_readback"]
+    current_start = readback_started(current, utc_time(current["read_at_utc"]))
+    results = {}
+    motion_intervals = []
+    for event in WATCHDOG_EVENTS:
+        entry = selected[event]
+        if not isinstance(entry, dict) or set(entry) != {"trial", "calibration"}:
+            raise ValueError(f"Select the pinned {event} trace and target calibration")
+        trace_ref, axis_ref = entry["trial"], entry["calibration"]
+        trace = pinned_file(root, trace_ref["path"], trace_ref["sha256"], limit=MAX_TRACE_BYTES)
+        axes = pinned_file(root, axis_ref["path"], axis_ref["sha256"])
+        if calibration_basis(load_object(axes, "Target calibration")) != calibration:
+            raise ValueError(f"The {event} target must use the selected calibration and controller configuration")
+
+        trial = load_object(trace, "Watchdog slew trace")
+        interruption = trial.get("interruption")
+        if not isinstance(interruption, dict) or interruption.get("event") != event:
+            raise ValueError(f"The selected trace must record {event}")
+        trace_root = (root / trace_ref["path"]).resolve(strict=True).parent
+        reviewed = screen_slew(trial, raw["travel"], axes, root=trace_root)
+        bracket = reviewed["configuration_bracket"]
+        after = utc_time(bracket["readback_intervals_utc"]["after"][1])
+        if after >= current_start:
+            raise ValueError(f"Collect the final stationary readback after the selected {event} trace and readbacks")
+        time_error = timedelta(seconds=trial["time_uncertainty_s"])
+        motion = (utc_time(bracket["started_at_utc"]) - time_error, utc_time(bracket["ended_at_utc"]) + time_error)
+        motion_intervals.append(motion)
+
+        stop = reviewed["interruption"]
+        if "trigger_speed" not in stop:
+            raise ValueError(f"Select independent speed measurements on both axes at the {event} trigger")
+        speeds_reached = stop["trigger_speed"]["absolute_lower_deg_s"]
+        sides_covered = all(side in selection["pier_sides"] for side in (
+            reviewed["start_pier_side"], reviewed["finish"]["observed"]["pier_side"],
+        ))
+        results[event] = {
+            "trial_sha256": trace_ref["sha256"], "axis_report_sha256": axis_ref["sha256"],
+            "motion_interval_utc": [time.isoformat() for time in motion],
+            "after_readback_at_utc": after.isoformat(), "interruption": stop,
+            "uses_selected_pier_sides": sides_covered,
+            "covers_requested_speeds": all(speeds_reached[axis] >= speeds[axis] for axis in AXES),
+        }
+    earlier, later = sorted(motion_intervals)
+    if earlier[1] >= later[0]:
+        raise ValueError("Record the watchdog faults in separate slews with disjoint motion intervals")
+    return results
+
+
 def review_bench(root, selection):
     raw, records, hashes = selected_inputs(root, selection)
     kind, assembly = selection["provenance"], selection["assembly_id"]
@@ -186,6 +251,7 @@ def review_bench(root, selection):
         }
 
     controller = controller_comparison(raw, records, hashes, kind, assembly)
+    watchdog_slews = review_watchdog_slews(root, selection, raw, records, speeds)
     checks = {
         "holding": records["holding"]["holding_trial_pass"] is True,
         "homing_and_power_recovery": records["homing"]["homing_pass"] is True,
@@ -193,6 +259,11 @@ def review_bench(root, selection):
         "requested_ranges_fit": all(area["home_inside"] and area["inside_all_calibrated_ranges"] for area in areas.values()),
         "requested_speeds_fit": all(area["within_stop_screen_speed"] for area in areas.values()),
     }
+    if watchdog_slews:
+        checks["two_axis_watchdog_stops"] = all(
+            result["interruption"]["stop_trial_pass"] and result["covers_requested_speeds"]
+            and result["uses_selected_pier_sides"] for result in watchdog_slews.values()
+        )
     return {
         "schema": "wanda.mount-bench-review/v1", "input_provenance": kind, "assembly_id": assembly,
         "reports_sha256": hashes, "checked_current_readback_at_utc": controller["read_at_utc"],
@@ -200,6 +271,7 @@ def review_bench(root, selection):
         "checks": checks, "bench_review_pass": all(checks.values()),
         **({"watchdog_stop_bounds": stop_bounds} if stop_bounds else {}),
         **({"stop_trace_bounds": trace} if trace is not None else {}),
+        **({"watchdog_slews": watchdog_slews} if watchdog_slews else {}),
     }
 
 
