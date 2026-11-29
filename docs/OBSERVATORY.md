@@ -451,6 +451,40 @@ The result is expressed in mechanical home coordinates. Establish the
 coordinate and pier-side mapping on the actual controller before applying
 the candidate to an astronomical GoTo path.
 
+### Review one assembly's proposed operating window
+
+After reducing the stop, load, hold, home and axis trials, review their exact
+outputs together. Collect a stationary OnStepX `--configuration` readback
+after the last home trial. Keep the baseline readback used by the original
+configuration comparison and axis calibration.
+
+Use a private `wanda.mount-bench-review-selection/v1` JSON file. Set
+`assembly_id` and `provenance` (`measured` or `simulated`). List the
+`pier_sides` the window must cover. Set home-relative `operating_ranges_deg`
+and `speed_cap_deg_s`, each with `ra` and `dec` entries. In `reports`, give
+each named record a `path` and `sha256`.
+
+| Records | Inputs |
+| --- | --- |
+| `envelope`, `clearance`, `travel` | The geometry configuration, swept-clearance report, and operating bounds from command stop, limit switch and power cut. |
+| `loads`, `holding` | The static load report restricted to that travel and the restrained powered holding report. |
+| `configuration`, `baseline_readback`, `current_readback` | The original configuration comparison, its exact current readback, and a newer stationary readback. |
+| `homing`, `calibration` | The power and home trial and the axis calibration bound to that configuration and travel. |
+
+```sh
+python -m mount.bench_review "$BENCH_SELECTION" > "$BENCH_REVIEW"
+```
+
+The report pins the evidence, shows any changed controller settings, and
+compares the requested ranges with the overlap between the stop bounds and
+the calibrated span on each selected pier side, after applying angular
+uncertainty. Each commanded speed cap must have independent coverage in the
+selected stops. Exit 0 means those bench checks passed. Exit 2 retains a
+failed check and its bounds, and exit 1 indicates invalid or mismatched
+evidence. Verify the actual payload, cables and interlocks at the bench.
+Qualify each slew path and measure GoTo accuracy and sidereal tracking with
+the trials below before enabling physical remote motion.
+
 ### Calibrate stationary instrument axes on each allowed pier side
 
 At already qualified stationary poses, measure the two signed mechanical
