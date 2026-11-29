@@ -157,7 +157,7 @@ the following fields in the node's private JSON configuration.
 | `readers`, `capturers` | Arrays of exact human references selected by the node owner from the existing Home authority. The two grants are independent. Set `capturers` to `[]` for archive reads only. |
 | `journal`, `source` | With capture enabled, the private journal directory and the physical source information used for the baseline, as a JSON object. Use the opened Pi sensor's advertised model as `source.sensor`. |
 | `capture_profile` | The manual controls and tolerances selected from the measured first-light run. Use this optional policy for repeatable remote stills. |
-| `first_light` | Optional binding of the startup observation and protected capture to an exact physical first-light frame. |
+| `first_light` | Optional binding of the startup observation and protected capture to an exact physical first-light frame. A requested clock check must have passed for that run. |
 
 This example requests five seconds at 1.25× analogue gain. Replace the
 controls and tolerances with the qualified values for the installed sensor

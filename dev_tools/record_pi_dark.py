@@ -70,6 +70,8 @@ def select_light(run, capture_id, *, report_sha256=None, inspect_jpeg=False, reg
         "camera_id": camera_id, "sensor": sensor, "optics": profile,
         "exposure_us": light["exposure_us"], "analogue_gain": light["analogue_gain"],
     }
+    if "clock_check" in report:
+        result["first_light_clock_state"] = report["clock_check"]["state"]
     if inspect_jpeg:
         with Image.open(BytesIO(archived), formats=["JPEG"]) as decoded:
             result["jpeg_diagnostics"] = jpeg_diagnostics(decoded, region)

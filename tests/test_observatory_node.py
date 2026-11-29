@@ -465,6 +465,7 @@ def test_remote_still_matches_the_exact_first_light_frame(qualified_light, home,
     ("camera_id", "opened Pi camera ID"),
     ("implicit_mode", "exact still mode"),
     ("shifted_setpoint", "measured first-light exposure and gain"),
+    ("unverified_clock", "did not pass its requested clock check"),
 ])
 def test_incompatible_first_light_binding_does_not_open_a_remote_capture_journal(qualified_light, case, message):
     path, settings, camera, hardware, light = qualified_light
@@ -477,6 +478,13 @@ def test_incompatible_first_light_binding_does_not_open_a_remote_capture_journal
         hardware.camera.id = "/fixture/identical-sensor-other-port"
     elif case == "implicit_mode":
         camera.selected_still_mode = None
+    elif case == "unverified_clock":
+        report_path = path.parent / "run" / REPORT_NAME
+        report = json.loads(report_path.read_bytes())
+        report["clock_check"] = {"state": "sync_unverified"}
+        raw = manifest_bytes(report)
+        report_path.write_bytes(raw)
+        settings["first_light"]["report_sha256"] = sha256(raw).hexdigest()
     else:
         settings["capture_profile"] = {"exposure_us": light["exposure_us"] + 100, "analogue_gain": light["analogue_gain"],
                                        "exposure_tolerance_us": 1_000, "analogue_gain_tolerance": 0.02}

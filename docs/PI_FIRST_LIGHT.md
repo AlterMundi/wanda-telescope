@@ -235,6 +235,21 @@ before capture and preserves its diagnostic output. A run started from a
 saved listing keeps the original listing bytes. Recovery checks the retained
 inventory against the original admission when those files are present.
 
+Add `--max-clock-shift-ms` with a positive bound selected for the observing
+run. WANDA reads `NTPSynchronized` from `timedatectl` and pairs the system
+UTC clock with `CLOCK_BOOTTIME` before and after capture. The private report
+records both readings and the range of possible net changes in UTC offset,
+including the time to take each reading. It also checks that the saved frame
+start and receipt timestamps fall inside the sampled interval.
+
+A failed or incomplete clock check keeps the frames and makes the checked
+session exit 2. Recovery without the closing sample cannot pass the check.
+The two samples indicate kernel synchronization at both ends and bound the
+net change in clock offset. Absolute UTC accuracy and transient changes
+between the samples still require independent timing evidence.
+[systemd clock status](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.timedate1.html#Properties)
+· [Linux clock definitions](https://man7.org/linux/man-pages/man2/clock_gettime.2.html)
+
 The command opens the Pi camera, verifies its advertised sensor, runs two
 stills through WANDA's session controller with tracking off, and releases the
 camera. It keeps the original JPEGs and same-request evidence in `first-light/`

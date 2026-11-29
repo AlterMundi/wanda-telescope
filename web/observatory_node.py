@@ -24,6 +24,8 @@ def selected_first_light(reference, *, node, revision, camera, optics, field_of_
     light = select_light(reference["run"], reference["capture_id"], report_sha256=reference["report_sha256"])
     if light["node_id"] != node or light["manifest_sha256"] != revision or light["optics"] != optics or field_of_view is None:
         raise ValueError("The first-light frame must match the startup observation and its measured field of view")
+    if "first_light_clock_state" in light and light["first_light_clock_state"] != "verified":
+        raise ValueError("The selected first-light run did not pass its requested clock check")
     if getattr(camera, "opened_camera_id", None) != light["camera_id"]:
         raise ValueError("The opened Pi camera ID does not match the selected first-light camera")
     imaging = optics["pi_imaging"]

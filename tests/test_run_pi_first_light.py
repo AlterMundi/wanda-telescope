@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -99,6 +100,46 @@ def test_two_stills_use_the_real_session_camera_pipeline_and_export_exact_bytes(
     _, hardware = pi
     assert hardware.capture_request.call_count == 2
     hardware.close.assert_called_once_with()
+
+
+def clock_sample(realtime_ns, boottime_ns, synchronized=True):
+    return {"boottime_before_ns": boottime_ns, "realtime_ns": realtime_ns,
+            "boottime_after_ns": boottime_ns + 100, "ntp_synchronized": synchronized}
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("steady", "verified"), ("stepped", "offset_change_exceeds_bound"), ("no_sync", "sync_unverified"),
+    ("no_bracket", "missing_bracket"), ("outside", "frame_times_unverified"), ("missing_start", "frame_times_unverified"),
+])
+def test_first_light_brackets_frame_utc_and_keeps_stills_on_clock_failure(tmp_path, pi, monkeypatch, case, expected):
+    class ReceiptClock(datetime):
+        @classmethod
+        def now(cls, tz):
+            epoch = datetime.fromtimestamp(EPOCH_NS // 1_000_000_000, timezone.utc)
+            return (epoch + timedelta(milliseconds=300)).astimezone(tz)
+
+    monkeypatch.setattr("camera.pi_still.datetime", ReceiptClock)
+    initial_ns = EPOCH_NS - 1_000
+    elapsed_ns = 250_000_000 if case == "outside" else 400_000_000
+    change_ns = 5_000_000 if case == "stepped" else 0
+    begin = clock_sample(initial_ns, 100_000)
+    end = clock_sample(initial_ns + elapsed_ns + change_ns, 100_000 + elapsed_ns, synchronized=case != "no_sync")
+    sample = Mock(side_effect=[begin, None if case == "no_bracket" else end])
+    monkeypatch.setattr(first_light, "sample_clock", sample)
+    if case == "missing_start":
+        _, hardware = pi
+        frames = list(hardware.capture_request.side_effect)
+        frames[0].get_metadata.return_value.pop("FrameWallClock")
+        hardware.capture_request.side_effect = frames
+
+    directory, report = run(tmp_path, pi, max_clock_shift_ms=1)
+    check = report["clock_check"]
+    assert check["state"] == expected and report["session_verified"] is (case == "steady")
+    assert len(report["frames"]) == 2 and report["session"]["images_captured"] == 2
+    assert sample.call_args_list == [call(before_capture=True), call(before_capture=False)]
+    if case != "no_bracket":
+        assert check["offset_change_ns"] == {"minimum": change_ns - 100, "maximum": change_ns + 100}
+    assert json.loads((directory / first_light.ADMISSION).read_bytes())["report"]["clock_check"]["after"] is None
 
 
 def test_mismatched_sensor_closes_hardware_without_capturing(tmp_path, pi):
@@ -207,8 +248,8 @@ import sys
 
 import pytest
 
-from dev_tools.run_pi_first_light import run_first_light
-from tests.test_run_pi_first_light import GAIN, MODE, NODE, SHUTTER, SOURCE, pi
+from dev_tools import run_pi_first_light as first_light
+from tests.test_run_pi_first_light import EPOCH_NS, GAIN, MODE, NODE, SHUTTER, SOURCE, clock_sample, pi
 
 backend, hardware = pi.__wrapped__(pytest.MonkeyPatch())
 frames = iter(hardware.capture_request.side_effect)
@@ -220,8 +261,13 @@ def first_then_exit(**options):
 
 hardware.capture_request.side_effect = first_then_exit
 source = json.loads(Path(sys.argv[2]).read_bytes()) if len(sys.argv) > 2 else SOURCE
-run_first_light(Path(sys.argv[1]), source=source, node_id=NODE, session_id='first-light', exposure_us=SHUTTER,
-                gain=GAIN, camera_factory=lambda directory: backend(str(directory), still_mode=MODE))
+maximum = None
+if len(sys.argv) > 3:
+    maximum = 1
+    first_light.sample_clock = lambda **_: clock_sample(EPOCH_NS - 1_000, 100_000)
+first_light.run_first_light(Path(sys.argv[1]), source=source, node_id=NODE, session_id='first-light', exposure_us=SHUTTER,
+                            gain=GAIN, max_clock_shift_ms=maximum,
+                            camera_factory=lambda directory: backend(str(directory), still_mode=MODE))
 """
 
 
@@ -263,6 +309,18 @@ def test_recovers_the_observation_offline_after_the_capture_process_exits(interr
     assert selected["manifest_sha256"] == frame["manifest_sha256"] and not selected["session_verified"]
     assert first_light.recover_first_light(interrupted) == report and report_path.read_bytes() == raw
     open_camera.assert_not_called()
+
+
+def test_interrupted_clock_check_cannot_be_completed_in_a_later_recovery(tmp_path, monkeypatch):
+    directory, source = tmp_path / "interrupted", tmp_path / "source.json"
+    source.write_bytes(manifest_bytes(SOURCE))
+    interrupt_capture(directory, source, "check-clock")
+    probe = Mock(side_effect=AssertionError("A late clock probe cannot bracket an interrupted exposure"))
+    monkeypatch.setattr(first_light, "sample_clock", probe)
+    recovered = first_light.recover_first_light(directory)
+    assert len(recovered["frames"]) == 1 and not recovered["session_verified"]
+    assert recovered["clock_check"]["state"] == "missing_bracket" and recovered["clock_check"]["after"] is None
+    probe.assert_not_called()
 
 
 @pytest.mark.parametrize("change", ["changed_jpeg", "wrong_sensor", "wrong_request", "missing_sidecar"])
