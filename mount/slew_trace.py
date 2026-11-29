@@ -12,14 +12,14 @@ from dev_tools.probe_onstepx import stationary_gem_status
 from mount.axis_calibration import SIDES, target_axis, wrapped_delta
 from mount.equatorial_bench import finite_number
 from mount.onstepx_evidence import configuration_identity, numeric_axes, pinned_file, readback, readback_started, utc_time
-from mount.travel_limits import trace_settings
+from mount.travel_limits import WATCHDOG_EVENTS, trace_settings
 from utils.observation import manifest_bytes
 from utils.observation_files import read_archive_file
 
 
 AXES = ("ra", "dec")
 MAX_TRACE_BYTES = 4 * 1024 * 1024
-INTERRUPTION_EVENTS = ("command_stop", "power_cut")
+INTERRUPTION_EVENTS = ("command_stop", "power_cut", *WATCHDOG_EVENTS)
 
 
 def selected_reports(trial, travel_bytes, calibration_bytes):
@@ -149,20 +149,52 @@ def axis_path(samples, axis, travel, *, rate, angle_error, time_error, stop_limi
     }
 
 
+def watchdog_inhibit_readback(record, trigger, rest, time_error):
+    if not isinstance(record, dict) or set(record) != {"elapsed_s", "time_uncertainty_s", "verified", "measurement"}:
+        raise ValueError("Record the independent drive inhibit, its time uncertainty and measurement method")
+    when, uncertainty = record["elapsed_s"], record["time_uncertainty_s"]
+    if (
+        type(record["verified"]) is not bool or (record["verified"] and when is None)
+        or not finite_number(uncertainty) or uncertainty < 0
+        or not isinstance(record["measurement"], str) or not record["measurement"].strip()
+        or (when is not None and (not finite_number(when) or not trigger <= when <= rest))
+    ):
+        raise ValueError("Use the independent inhibit time on the shared fault-to-rest clock")
+    if when is None:
+        return {**record, "seconds_to_inhibit_upper_s": None, "ordered_between_fault_and_rest": False}
+    error = uncertainty + time_error
+    bound = when - trigger + error
+    if not finite_number(bound):
+        raise ValueError("The fault-to-inhibit time bound must remain finite")
+    return {**record, "seconds_to_inhibit_upper_s": bound,
+            "ordered_between_fault_and_rest": when - trigger >= error and rest - when >= error}
+
+
 def interruption_report(trial, samples, travel, *, rate, angle_error, time_error):
     stop = trial["interruption"]
+    event = stop.get("event") if isinstance(stop, dict) else None
+    watchdog_event = event in WATCHDOG_EVENTS
     fields = {"event", "trigger_sample_index", "rest_verified", "speed_cap_deg_s", "speed_cap_source"}
+    if watchdog_event:
+        fields.add("watchdog_inhibit")
     if not isinstance(stop, dict) or set(stop) != fields:
         raise ValueError("Record the interrupted slew's event, trigger sample, independent rest and stop speed bounds")
-    event, trigger = stop["event"], stop["trigger_sample_index"]
+    trigger = stop["trigger_sample_index"]
     if (
         event not in INTERRUPTION_EVENTS or trial["finish"]["state"] not in ("aborted", "fault")
         or type(trigger) is not int or not 0 < trigger < len(samples) - 1 or type(stop["rest_verified"]) is not bool
         or not isinstance(stop["speed_cap_source"], str) or not stop["speed_cap_source"].strip()
     ):
-        raise ValueError("Select an interrupted command stop or power cut with samples before the trigger and through rest")
+        raise ValueError("Select an interrupted slew with samples before the trigger and through rest")
     stop_rates = numeric_axes(stop["speed_cap_deg_s"], AXES, "independent stop speed bounds")
-    elapsed = samples[-1][0] - samples[trigger][0] + 2 * time_error
+    trigger_at, rest_at = samples[trigger][0], samples[-1][0]
+    elapsed = rest_at - trigger_at + 2 * time_error
+    inhibit = None
+    watchdog = travel.get("watchdog")
+    if watchdog_event:
+        if not isinstance(watchdog, dict) or watchdog.get("screen_pass") is not True:
+            raise ValueError("Select passing watchdog travel evidence for the interrupted slew")
+        inhibit = watchdog_inhibit_readback(stop["watchdog_inhibit"], trigger_at, rest_at, time_error)
     trace = travel.get("trace_bounds")
     stop_clock_error = trace_settings(trace)["interval_uncertainty_s"] if trace is not None else 0
     axes = {}
@@ -179,6 +211,11 @@ def interruption_report(trial, samples, travel, *, rate, angle_error, time_error
         limits = [-outer[0] + reserve, outer[1] - reserve]
         budgets = [item["max_excursion_bound_deg"] for item in events]
         durations = [item["max_seconds_to_rest"] for item in events]
+        if watchdog_event:
+            if any(item.get("independent_inhibit_verified") is not True for item in events):
+                raise ValueError(f"The selected {axis} watchdog stop reports must verify independent drive inhibit")
+            durations = [watchdog["max_rest_delay_s"], *(item["max_fault_to_rest_upper_s"] for item in events)]
+        rest_error = 0 if watchdog_event else stop_clock_error
         if not all(finite_number(value) and value >= 0 for value in (*budgets, *durations)):
             raise ValueError(f"The selected {axis} event must give finite nonnegative travel and rest bounds")
         before = axis_path(samples[:trigger + 1], axis, travel, rate=rate[axis], angle_error=angle_error[axis], time_error=time_error)
@@ -197,19 +234,33 @@ def interruption_report(trial, samples, travel, *, rate, angle_error, time_error
             "stop_within_reserved_geometry": not after["inconsistent_intervals"] and not after["outside_or_unresolved_intervals"],
             "stop_path_bound_deg": path, "stop_limits_deg": limits,
             "stop_excursion_upper_deg": excursion, "bench_excursion_bound_deg": min(budgets),
-            "bench_rest_bound_s": min(durations) + stop_clock_error,
+            "bench_rest_bound_s": min(durations) + rest_error,
             "excursion_within_bench_bound": excursion is not None and excursion <= min(budgets),
-            "rest_within_bench_bound": elapsed <= min(durations) + stop_clock_error,
+            "rest_within_bench_bound": elapsed <= min(durations) + rest_error,
         }
+        if inhibit is not None:
+            limits_s = [watchdog["max_inhibit_delay_s"], *(item["max_fault_to_inhibit_upper_s"] for item in events)]
+            if not all(finite_number(value) and value >= 0 for value in limits_s):
+                raise ValueError(f"The selected {axis} watchdog stop reports must give known inhibit time bounds")
+            measured = inhibit["seconds_to_inhibit_upper_s"]
+            axes[axis].update(bench_inhibit_bound_s=min(limits_s),
+                              inhibit_within_bench_bound=measured is not None and measured <= min(limits_s))
     checks = {key: all(axis[key] for axis in axes.values()) for key in (
         "motion_seen_before_trigger", "before_trigger_within_operating_range", "stop_within_reserved_geometry",
         "excursion_within_bench_bound", "rest_within_bench_bound",
     )}
+    if inhibit is not None:
+        checks.update(
+            independent_inhibit_verified=inhibit["verified"],
+            inhibit_order_verified=inhibit["ordered_between_fault_and_rest"],
+            inhibit_within_bench_bound=all(axis["inhibit_within_bench_bound"] for axis in axes.values()),
+        )
     return {
         "event": event, "trigger_sample_index": trigger, "rest_verified": stop["rest_verified"],
         "stop_speed_cap_deg_s": stop_rates, "stop_speed_cap_source": stop["speed_cap_source"],
         "seconds_to_rest_upper_s": elapsed, "axes": axes, "checks": checks,
         "stop_trial_pass": stop["rest_verified"] and all(checks.values()),
+        **({"watchdog_inhibit": inhibit} if inhibit is not None else {}),
     }
 
 

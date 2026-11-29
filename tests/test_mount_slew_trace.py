@@ -10,6 +10,7 @@ from mount.onstepx_config_check import comparison
 from mount.slew_trace import screen_slew
 from tests.test_mount_axis_calibration import angles_for, trial as calibration_inputs
 from tests.test_mount_homing_trial import stamp
+from tests.test_mount_travel_limits import assess, timed_traces, watchdog_trial
 from tests.test_onstepx_configuration import controller_record
 from utils.observation import manifest_bytes
 
@@ -212,6 +213,84 @@ def test_interrupted_slew_refuses_an_unqualified_stop(trace, failure):
         assert not stopped["rest_verified"]
     else:
         assert not stopped["checks"][flag]
+
+
+@pytest.fixture
+def watchdog_slew(tmp_path, trace, calibration_inputs, watchdog_trial):
+    trial, _, _ = interrupted_trace(trace)
+    travel = manifest_bytes(assess(timed_traces(watchdog_trial)))
+    selection, _ = calibration_inputs
+    selection.update(travel_report_sha256=sha256(travel).hexdigest(),
+                     target={"pier_side": "west", "instrument_deg": angles_for("west", 22, -18)})
+    axes = manifest_bytes(calibrate(tmp_path, selection, travel))
+    trial["axis_report_sha256"] = sha256(axes).hexdigest()
+    trial["finish"]["state"] = "fault"
+    trial["samples"] = [sample(0, 90.3, 8.0), sample(0.5, 90.65, 7.7), sample(1.0, 90.95, 7.6), sample(1.55, 91.4, 7.5)]
+    trial["interruption"].update(event="host_power_loss", watchdog_inhibit={
+        "elapsed_s": 1.03, "time_uncertainty_s": 0.02, "verified": True,
+        "measurement": "Scripted independent drive enable monitor sharing the encoder clock",
+    })
+    return trial, travel, axes
+
+
+@pytest.mark.parametrize(("event", "inhibit_bound"), (("owner_stall", 0.68), ("host_power_loss", 0.83)))
+def test_watchdog_interruption_checks_independent_inhibit_and_rest_on_both_axes(watchdog_slew, event, inhibit_bound):
+    trial, travel, axes = watchdog_slew
+    trial["interruption"]["event"] = event
+    result = screen_slew(trial, travel, axes)
+
+    stopped = result["interruption"]
+    assert stopped["stop_trial_pass"] and not result["slew_trial_pass"]
+    assert stopped["watchdog_inhibit"]["seconds_to_inhibit_upper_s"] == pytest.approx(0.56)
+    assert stopped["seconds_to_rest_upper_s"] == pytest.approx(1.07)
+    assert stopped["checks"]["inhibit_order_verified"]
+    for bounds in stopped["axes"].values():
+        assert bounds["bench_inhibit_bound_s"] == pytest.approx(inhibit_bound)
+        assert bounds["bench_rest_bound_s"] == pytest.approx(1.53)
+
+
+@pytest.mark.parametrize(("change", "check"), [
+    ({"elapsed_s": None, "verified": False}, "independent_inhibit_verified"),
+    ({"elapsed_s": 1.36}, "inhibit_within_bench_bound"),
+    ({"elapsed_s": 0.51}, "inhibit_order_verified"),
+])
+def test_a_stopped_mount_alone_cannot_verify_the_watchdog(watchdog_slew, change, check):
+    trial, travel, axes = watchdog_slew
+    trial["interruption"]["watchdog_inhibit"].update(change)
+
+    stopped = screen_slew(trial, travel, axes)["interruption"]
+
+    assert stopped["rest_verified"] and stopped["checks"]["stop_within_reserved_geometry"]
+    assert stopped["checks"]["rest_within_bench_bound"]
+    assert not stopped["checks"][check] and not stopped["stop_trial_pass"]
+
+
+def test_watchdog_interruption_needs_passing_pinned_watchdog_travel(watchdog_slew):
+    trial, travel, axes = watchdog_slew
+    travel_report = json.loads(travel)
+    travel_report["watchdog"]["screen_pass"] = False
+    changed = manifest_bytes(travel_report)
+    axes = manifest_bytes({**json.loads(axes), "travel_report_sha256": sha256(changed).hexdigest()})
+    trial["axis_report_sha256"] = sha256(axes).hexdigest()
+
+    with pytest.raises(ValueError, match="passing watchdog travel evidence"):
+        screen_slew(trial, changed, axes)
+
+
+def test_watchdog_interruption_honors_the_stricter_axis_and_direction(watchdog_slew):
+    trial, travel, axes = watchdog_slew
+    report = json.loads(travel)
+    event = report["axes"]["dec"]["negative"]["events"]["host_power_loss"]
+    event["max_fault_to_inhibit_upper_s"] = 0.50
+    changed = manifest_bytes(report)
+    axes = manifest_bytes({**json.loads(axes), "travel_report_sha256": sha256(changed).hexdigest()})
+    trial["axis_report_sha256"] = sha256(axes).hexdigest()
+
+    stopped = screen_slew(trial, changed, axes)["interruption"]
+
+    assert stopped["axes"]["ra"]["inhibit_within_bench_bound"]
+    assert stopped["axes"]["dec"]["bench_inhibit_bound_s"] == 0.50
+    assert not stopped["axes"]["dec"]["inhibit_within_bench_bound"] and not stopped["stop_trial_pass"]
 
 
 def test_flags_an_outside_sample_and_impossible_speed_change(trace):

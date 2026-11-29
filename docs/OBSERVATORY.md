@@ -773,6 +773,20 @@ per axis for the excursion from the trigger and time to rest. For an
 interruption trial, exit 0 means these checks and independent rest passed.
 `slew_trial_pass` stays false because the maneuver did not reach completion.
 
+To rehearse an interruption from `owner_stall` or `host_power_loss`, select
+travel evidence that passed the watchdog stop screen. Add `watchdog_inhibit`
+inside `interruption`. Record `elapsed_s` on the same clock as the axis
+samples, `time_uncertainty_s` for the inhibit timestamp, `verified`, and a
+`measurement` description of the independent drive inhibit monitor. Keep
+that monitor and the angle recorder powered during the fault. If the cut
+could not be timed, retain `null` for `elapsed_s` and `false` for `verified`.
+
+The report checks that the inhibit was independently observed between the
+fault and confirmed rest, accounting for the timestamp uncertainties. It
+applies the stricter tested fault-to-inhibit and fault-to-rest bounds from
+both directions of each axis, with the selected watchdog limits. A stop can
+stay within mechanical clearance and still fail the watchdog check.
+
 ### Reduce a narrow-field test offline
 
 Run Astrometry.net `solve-field` with local indexes on the exact JPEG in each
