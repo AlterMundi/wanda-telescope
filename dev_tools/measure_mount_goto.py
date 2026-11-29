@@ -13,10 +13,11 @@ from dev_tools.export_pi_observation import load_object
 from dev_tools.measure_mount_astrometry import (
     MAX_SELECTION_BYTES, exposure_midpoint, frame_optics, object_list, pointing_error, solve_frame,
 )
-from dev_tools.probe_onstepx import checked_coordinates, stationary_gem_status
+from dev_tools.probe_onstepx import FIRMWARE_REFERENCE, checked_coordinates, stationary_gem_status
 from mount.axis_calibration import SIDES
 from mount.equatorial_bench import finite_number
 from mount.onstepx_evidence import configuration_identity, pinned_file, readback, readback_started, utc_time
+from mount.onstepx_motion import GoToTarget
 from utils.observation import OBSERVATION_ID, manifest_bytes
 from utils.observation_files import read_archive_file
 
@@ -64,13 +65,68 @@ def settled_trial(root, selection, assembly_id, kind, allowed_sides):
     ):
         raise ValueError("The settled readback must confirm the selected configuration, pier side and interval")
     coordinates = observation["reported_coordinates"]
-    return slew, finished, side, checked_coordinates(coordinates["ra"], coordinates["declination"])
+    return slew, finished, side, checked_coordinates(coordinates["ra"], coordinates["declination"]), configuration["firmware"]
 
 
-def assess_pointing(root, item, selection, limits):
+def remote_bench(root, selection):
+    ref = selection["motion_bench"]
+    report = load_object(pinned_file(root, ref["path"], ref["sha256"]), "GoTo motion bench")
+    if (
+        selection["provenance"] != "simulated" or report.get("schema") != "wanda.mount-bench-review/v1"
+        or report.get("input_provenance") != "simulated" or report.get("bench_review_pass") is not True
+        or report.get("assembly_id") != selection["assembly_id"]
+    ):
+        raise ValueError("The protected GoTo fixture needs the passing simulated bench review for this assembly")
+    return ref["sha256"], report["reports_sha256"]
+
+
+def verify_go_to_receipt(root, item, selection, slew, firmware, bench):
+    bench_revision, reports = bench
+    bracket = slew["configuration_bracket"]
+    if (slew["travel_report_sha256"], bracket["configuration_report_sha256"]) != (reports["travel"], reports["configuration"]):
+        raise ValueError("The remote GoTo and measured slew must use the same travel and controller configuration reports")
+    ref = item["motion_status"]
+    response = load_object(pinned_file(root, ref["path"], ref["sha256"]), "Retained remote GoTo status")
+    status = response.get("data")
+    identity = {"node_id": selection["node_id"], "operation_id": item["command_id"], "operation": "slew"}
+    if (response.get("success") is not True or not isinstance(status, dict) or status.get("schema") != "wanda.motion-command-status/v1"
+            or status.get("state") != "accepted" or any(status.get(key) != value for key, value in identity.items())):
+        raise ValueError("Select the retained accepted status of this exact remote GoTo")
+    command = ref["command"]
+    if not isinstance(command, dict) or any(command.get(key) != value for key, value in identity.items()):
+        raise ValueError("Select the original command of this exact remote GoTo")
+    command_digest = sha256(manifest_bytes(command)).hexdigest()
+    receipt = status.get("receipt")
+    expected = {**identity, "schema": "wanda.serial-motion-fixture-receipt/v1", "state": "accepted",
+                "provenance": "simulated", "bench_revision": bench_revision, "command_sha256": command_digest}
+    if not isinstance(receipt, dict) or any(receipt.get(key) != value for key, value in expected.items()):
+        raise ValueError("The GoTo receipt must pin the original command and exact bench review")
+
+    target = GoToTarget(**ref["native_target"])
+    ack = receipt.get("wire_ack")
+    if (
+        not isinstance(ack, dict) or ack.get("schema") != "wanda.onstepx-motion-ack/v1"
+        or ack.get("protocol_reference") != FIRMWARE_REFERENCE
+        or ack.get("operation") != "slew" or ack.get("reply") != "0" or ack.get("firmware") != firmware
+        or ack.get("target") != {"ra": target.ra, "dec": target.dec, "pier_side": target.pier_side}
+        or ack.get("start_pier_side") != slew["start_pier_side"] or target.pier_side != slew["finish"]["expected_pier_side"]
+    ):
+        raise ValueError("The wire acknowledgement must confirm the native GoTo target, firmware and pier sides")
+
+    started, replied = map(utc_time, receipt["wire_interval_utc"])
+    if not (
+        utc_time(item["commanded_at_utc"]) <= started <= utc_time(bracket["started_at_utc"])
+        and started <= replied <= utc_time(bracket["readback_intervals_utc"]["after"][0])
+    ):
+        raise ValueError("The GoTo exchange must follow the command, begin before measured motion and finish before settled readback")
+    return {"status_sha256": ref["sha256"], "command_sha256": command_digest, "wire_interval_utc": receipt["wire_interval_utc"],
+            "native_target": ack["target"]}
+
+
+def assess_pointing(root, item, selection, limits, bench):
     from astropy.coordinates import SkyCoord
 
-    slew, read_finished, side, reported = settled_trial(
+    slew, read_finished, side, reported, firmware = settled_trial(
         root, item, selection["assembly_id"], selection["provenance"], selection["allowed_pier_sides"],
     )
     frame = solve_frame(root, item, selection["node_id"], selection["provenance"])
@@ -95,6 +151,7 @@ def assess_pointing(root, item, selection, limits):
         raise ValueError("The saved frame must follow the full recorded exposure")
     delay = (exposure_started - read_finished).total_seconds()
     error_bound = float(pointing["pointing_error_arcsec"]) + uncertainty
+    motion = verify_go_to_receipt(root, item, selection, slew, firmware, bench) if bench is not None else None
     return target, frame, {
         **pointing, "command_id": item["command_id"], "pier_side": side,
         "commanded_at_utc": item["commanded_at_utc"], "observed_settled_at_utc": bracket["ended_at_utc"],
@@ -104,6 +161,7 @@ def assess_pointing(root, item, selection, limits):
         "controller_reported_coordinates": reported, "observed_command_to_settle_s": (settled - commanded).total_seconds(),
         "exposure_delay_after_readback_s": delay, "target_margin_px": margin,
         "solution_uncertainty_arcsec": uncertainty, "pointing_error_upper_arcsec": error_bound,
+        **({"remote_motion": motion} if motion is not None else {}),
         "checks": {
             "settled_slew_inside_travel": (slew["slew_trial_pass"] is True and bracket["endpoints_match"] is True
                                           and slew["finish"]["observed"]["state"] == "settled"
@@ -134,12 +192,16 @@ def measure_goto(root, selection):
         raise ValueError("Select finite pointing, timing, target separation and image margin limits")
 
     trials = object_list(selection["pointings"], "GoTo pointings")
+    remote = "motion_bench" in selection
+    if any(("motion_status" in item) != remote for item in trials):
+        raise ValueError("Select the motion bench and one retained remote status per GoTo together")
+    bench = remote_bench(root, selection) if remote else None
     command_ids = [item["command_id"] for item in trials]
     if not command_ids or any(not isinstance(value, str) or not OBSERVATION_ID.fullmatch(value) for value in command_ids):
         raise ValueError("Select recorded GoTo commands by ID")
     if len(set(command_ids)) != len(command_ids):
         raise ValueError("Select distinct GoTo command IDs")
-    targets, frames, points = zip(*(assess_pointing(root, item, selection, limits) for item in trials))
+    targets, frames, points = zip(*(assess_pointing(root, item, selection, limits, bench) for item in trials))
     for key in ("capture_id", "slew_report_sha256", "settled_readback_sha256"):
         if len({point[key] for point in points}) != len(points):
             raise ValueError("Each GoTo needs a distinct slew, settled readback and exposure")
@@ -164,6 +226,7 @@ def measure_goto(root, selection):
         "schema": "wanda.mount-goto-report/v1", "provenance": kind, "node_id": identifiers[0],
         "assembly_id": identifiers[1], "limits": limits, "observed_pier_sides": observed_sides,
         "minimum_target_separation_deg": closest, "pointings": list(points),
+        **({"motion_bench_sha256": bench[0]} if bench is not None else {}),
         "worst_pointing_error_upper_arcsec": max(point["pointing_error_upper_arcsec"] for point in points),
         "longest_observed_command_to_settle_s": max(point["observed_command_to_settle_s"] for point in points),
         "checks": checks, "goto_trial_pass": all(checks.values()),

@@ -804,6 +804,27 @@ separation between selected targets, and coverage of each selected pier
 side. Keep the original command and path logs to review events between
 the selected measurements.
 
+To check a protected serial rehearsal, add `motion_bench` with the `path`
+and `sha256` of the pinned simulated bench review used by the fixture. For
+each pointing, add `motion_status` with the following fields.
+
+- `path` and `sha256` select the full JSON response from the submitting
+  actor's authenticated `GET /api/observatory/v1/mount/commands?operation_id=ID`.
+- `command` is the original request object with the same operation ID as
+  `command_id`.
+- `native_target` is the operator's selected OnStepX target with `ra`, `dec`
+  and `pier_side`. Retain the conversion to the separately selected ICRS
+  coordinates in the trial log.
+
+The reducer matches the retained acceptance to the original request and
+the same bench, travel and controller configuration records. It checks the
+firmware, native destination and pier sides, and the observed UTC interval
+of the wire exchange against the trace and settled readback. The response
+records wire acceptance. The independent trace and exposure establish the
+observed motion and pointing. Use the existing actor-scoped route to check
+authorization when collecting the response. This check supports the
+simulated serial fixture.
+
 Exit 0 means all selected measurements met the limits. Exit 2 preserves
 the report for a failed or inconclusive series. Exit 1 identifies
 inconsistent or mismatched evidence. The reducer is offline and measures

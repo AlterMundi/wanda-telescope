@@ -1,4 +1,6 @@
+from contextlib import closing
 from copy import deepcopy
+from dataclasses import asdict
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -7,8 +9,10 @@ import sys
 
 import pytest
 
+from dev_tools import onstepx_command_fixture
 from dev_tools.measure_mount_goto import measure_goto
 from mount.axis_calibration import calibrate
+from mount.onstepx_motion import GoToTarget, OnStepXMotion
 from mount.slew_trace import screen_slew
 from tests.test_mount_astrometry import EPOCH_NS, NODE, frame
 from tests.test_mount_axis_calibration import angles_for
@@ -16,6 +20,9 @@ from tests.test_mount_homing_trial import stamp
 from tests.test_mount_slew_trace import (
     bound_trace, calibration_inputs, keep, pose_readback, sample, trace,
 )
+from tests.test_motion_journal import ACTOR, command
+from tests.test_onstepx_command_fixture import FixturePort, HOME
+from tests.test_onstepx_motion import FIRMWARE
 from utils.observation import manifest_bytes
 
 
@@ -66,6 +73,82 @@ def run_goto(root, trial):
         [sys.executable, "-m", "dev_tools.measure_mount_goto", str(path)], capture_output=True, text=True, timeout=15,
     )
     return result, sha256(raw).hexdigest()
+
+
+@pytest.fixture
+def remote_trial(tmp_path, goto_trial, monkeypatch):
+    from astropy.coordinates import Angle
+
+    first_slew = json.loads((tmp_path / goto_trial["pointings"][0]["slew_report"]).read_bytes())
+    bench = keep(tmp_path, "motion-bench.json", manifest_bytes({
+        "schema": "wanda.mount-bench-review/v1", "input_provenance": "simulated", "bench_review_pass": True,
+        "assembly_id": goto_trial["assembly_id"], "reports_sha256": {"travel": first_slew["travel_report_sha256"],
+            "configuration": first_slew["configuration_bracket"]["configuration_report_sha256"]},
+    }))
+    goto_trial["motion_bench"] = {"path": bench["readback"], "sha256": bench["sha256"]}
+    for index, point in enumerate(goto_trial["pointings"]):
+        slew = json.loads((tmp_path / point["slew_report"]).read_bytes())
+        side = slew["finish"]["expected_pier_side"]
+        ra = Angle(point["target_icrs_deg"][0], unit="deg").to_string(unit="hourangle", sep=":", precision=4, pad=True)
+        target = GoToTarget(ra, "+00*00:00.000", side)
+        port = FixturePort(HOME if slew["start_pier_side"] == "east" else HOME.replace(b"T320", b"W320"))
+        port.responses.update({
+            f":Sr{target.ra}#".encode(): b"1", f":Sd{target.dec}#".encode(): b"1",
+            b":GrH#": f"{target.ra}#".encode(), b":GdH#": f"{target.dec}#".encode(),
+            b":MD#": b"0" if side == "east" else b"1",
+        })
+        times = iter((stamp(index * 200 + 59), stamp(index * 200 + 61)))
+        monkeypatch.setattr(onstepx_command_fixture, "utc_now", lambda: next(times))
+        with closing(onstepx_command_fixture.JournaledOnStepXFixture(
+            OnStepXMotion(port, FIRMWARE, timeout=0.05), tmp_path / f"motion-{index}",
+            node_id=NODE, targets={"selected-field": target}, bench_revision=bench["sha256"], permit=lambda *_: True,
+        )) as mount:
+            mount.confirm_local_home(lambda _: True)
+            payload = command(mount, point["command_id"], "slew", node_id=NODE, target={"id": "selected-field"})
+            receipt, created = mount.command(ACTOR, payload)
+            assert created and port.sent.count(b":MS#") == 1
+            status = mount.command_status(NODE, ACTOR, point["command_id"])
+            assert status["receipt"] == receipt and mount.command_status(NODE, "another-actor", point["command_id"]) is None
+        record = keep(tmp_path, f"goto-{index}-status.json", manifest_bytes({"success": True, "data": status}))
+        point["motion_status"] = {"path": record["readback"], "sha256": record["sha256"],
+                                  "command": payload, "native_target": asdict(target)}
+    return goto_trial
+
+
+def test_cli_joins_the_retained_serial_commands_to_the_measured_slews_and_images(tmp_path, remote_trial):
+    run, _ = run_goto(tmp_path, remote_trial)
+    assert run.returncode == 0, run.stderr
+    report = json.loads(run.stdout)
+    assert report["goto_trial_pass"] and report["provenance"] == "simulated"
+    assert report["motion_bench_sha256"] == remote_trial["motion_bench"]["sha256"]
+    for source, pointing in zip(remote_trial["pointings"], report["pointings"], strict=True):
+        bound = pointing["remote_motion"]
+        assert bound["status_sha256"] == source["motion_status"]["sha256"]
+        assert bound["command_sha256"] == sha256(manifest_bytes(source["motion_status"]["command"])).hexdigest()
+        assert bound["native_target"] == source["motion_status"]["native_target"]
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    ("request", "pin the original command"), ("target", "native GoTo target"),
+    ("time", "begin before measured motion"), ("operation", "exact remote GoTo"),
+])
+def test_go_to_receipt_cannot_be_reused_for_another_command_or_slew(tmp_path, remote_trial, change, message):
+    ref = remote_trial["pointings"][0]["motion_status"]
+    path = tmp_path / ref["path"]
+    status = json.loads(path.read_bytes())
+    if change == "request":
+        ref["command"]["control_revision"] = "0" * 32 + ":2"
+    elif change == "target":
+        status["data"]["receipt"]["wire_ack"]["target"]["ra"] = "04:00:00.0000"
+    elif change == "time":
+        status["data"]["receipt"]["wire_interval_utc"] = [stamp(61), stamp(62)]
+    else:
+        status = json.loads((tmp_path / remote_trial["pointings"][1]["motion_status"]["path"]).read_bytes())
+    raw = manifest_bytes(status)
+    path.write_bytes(raw)
+    ref["sha256"] = sha256(raw).hexdigest()
+    with pytest.raises(ValueError, match=message):
+        measure_goto(tmp_path, remote_trial)
 
 
 def test_cli_qualifies_five_pinned_slews_with_covered_pier_sides(tmp_path, goto_trial):

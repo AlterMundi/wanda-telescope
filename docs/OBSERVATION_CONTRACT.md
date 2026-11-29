@@ -691,7 +691,10 @@ Select a target ID returned by `GET /mount` and send a slew with
 revisions. WANDA checks the selected native coordinates, destination pier side
 and local permit before submitting the GoTo. The status and acceptance receipts
 carry `provenance: "simulated"`. A wire acknowledgement records the controller's
-immediate response. Final pointing and drift require independent measurement.
+immediate response. The retained receipt pins the canonical command SHA-256,
+bench revision and UTC interval of the wire exchange. A GoTo acknowledgement
+records the starting pier side and native target. [Compare the retained receipt with the recorded slew and exposure](OBSERVATORY.md#check-a-goto-series-with-images-taken-after-settling).
+Final pointing and drift require independent measurement.
 
 If a reply is lost or the process ends before saving acceptance, the admitted
 operation remains uncertain across restart. Repeating it never resends the

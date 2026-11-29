@@ -1,6 +1,7 @@
 """Exercise protected WANDA motion admission over an emulated OnStepX port."""
 
 from dataclasses import asdict
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import sqlite3
@@ -13,6 +14,10 @@ from dev_tools.tracking_window import TrackingWindow
 from mount.motion_journal import MotionConflict, MotionJournal, retained_receipt, retained_status
 from mount.onstepx_motion import ControllerRefused, ControllerUncertain, GoToTarget, OnStepXMotion
 from utils.observation import OBSERVATION_ID, SHA256_HEX, manifest_bytes
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
 
 
 class JournaledOnStepXFixture:
@@ -41,6 +46,7 @@ class JournaledOnStepXFixture:
         self.node_id = node_id
         self._controller = controller
         self._targets = dict(targets)
+        self._bench_revision = bench_revision
         self._permit = permit
         self._tracking = tracking
         self._inhibit = inhibit
@@ -232,9 +238,12 @@ class JournaledOnStepXFixture:
             target = self._targets.get(command["target"]["id"]) if operation == "slew" else None
             if operation == "slew" and target is None:
                 raise MotionConflict("MOTION_REFUSED", "Select a locally vetted target ID")
+            command_digest = sha256(manifest_bytes(command)).hexdigest()
             self._journal.admit(key, fingerprint)
             try:
+                started = utc_now()
                 ack = self._apply(command, target)
+                replied = utc_now()
                 if operation == "stop" and self._active_motion is not None:
                     self._finish_guard_stop(ack["controller_idle_reported"])
                 self._last_readback = ack["controller_status"]
@@ -242,6 +251,8 @@ class JournaledOnStepXFixture:
                 receipt = {
                     "schema": "wanda.serial-motion-fixture-receipt/v1", "provenance": "simulated",
                     "node_id": self.node_id, "operation_id": operation_id, "operation": operation, "state": "accepted",
+                    "command_sha256": command_digest, "bench_revision": self._bench_revision,
+                    "wire_interval_utc": [started, replied],
                     "wire_ack": ack,
                 }
                 self._journal.remember_acceptance(key, receipt)

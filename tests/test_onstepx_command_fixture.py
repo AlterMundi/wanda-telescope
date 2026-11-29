@@ -1,4 +1,5 @@
 from contextlib import closing
+from hashlib import sha256
 from http.client import HTTPConnection
 import json
 import subprocess
@@ -17,6 +18,8 @@ from mount.motion_journal import MotionConflict
 from mount.onstepx_motion import OnStepXMotion
 from tests.test_motion_journal import ACTOR, command
 from tests.test_onstepx_motion import FIRMWARE, MotionPort, READY, REPLIES, SLEWING, TARGET, TRACKING
+from mount.onstepx_evidence import utc_time
+from utils.observation import manifest_bytes
 from web import observation_home
 from web.observation_access import ObservationAccess
 
@@ -102,6 +105,11 @@ def test_http_serial_fixture_requires_scope_local_permit_and_one_target(tmp_path
             assert permit_calls == [("slew", TARGET, "east"), ("slew", TARGET, "east")]
             assert accepted["data"]["provenance"] == "simulated"
             assert accepted["data"]["wire_ack"]["controller_status"]["goto_active"]
+            assert accepted["data"]["wire_ack"]["start_pier_side"] == "east"
+            assert accepted["data"]["command_sha256"] == sha256(manifest_bytes(request)).hexdigest()
+            assert accepted["data"]["bench_revision"] == "1" * 64
+            started, replied = map(utc_time, accepted["data"]["wire_interval_utc"])
+            assert started <= replied
             wire = port.sent.copy()
             assert call(MOUNT_COMMANDS, body=request) == (200, accepted)
 

@@ -156,7 +156,8 @@ class OnStepXMotion:
             code = self._digit(b":MS#", b"0123456789")
             if code != "0":
                 raise ControllerUncertain(f"GoTo returned code {code}; verify the hardware state locally")
-            return {**self._acknowledgement("slew", code), "target": {"ra": ra, "dec": dec, "pier_side": arrival}}
+            return {**self._acknowledgement("slew", code), "start_pier_side": before["pier_side"],
+                    "target": {"ra": ra, "dec": dec, "pier_side": arrival}}
 
     def start_sidereal(self, *, permits, final_permit=None):
         """Ask a ready controller for sidereal tracking after a local permit."""
