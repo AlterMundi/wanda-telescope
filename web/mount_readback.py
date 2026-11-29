@@ -55,7 +55,8 @@ def register_mount_readback(app, node_id, settings):
             started = utc_time(snapshot["read_started_at_utc"])
             finished = utc_time(snapshot["read_at_utc"])
             now = datetime.now(timezone.utc)
-            if not started <= finished <= now or (now - started).total_seconds() > max_age:
+            valid_for = max_age - (now - started).total_seconds()
+            if not started <= finished <= now or valid_for <= 0:
                 raise ValueError("The snapshot is outside the selected age bound")
             mount = decode_mount_status(snapshot["mount"]["status_reply"])
             if mount["geometry"] != "gem" or manifest_bytes(mount) != manifest_bytes(snapshot["mount"]):
@@ -71,5 +72,6 @@ def register_mount_readback(app, node_id, settings):
             "assembly_id": assembly, "provenance": kind, "command_enabled": False,
             "readback_sha256": sha256(raw).hexdigest(), "read_started_at_utc": snapshot["read_started_at_utc"],
             "read_at_utc": snapshot["read_at_utc"], "firmware": firmware,
+            "valid_for_seconds": valid_for,
             "mount": mount, "reported_coordinates": reported,
         })

@@ -256,7 +256,9 @@ to write or refresh the sample.
 
 The response includes the controller's reported coordinates, tracking,
 GoTo, home, park, pier side and error state, with the capture interval
-and SHA-256 of the exact snapshot. It reports `command_enabled: false`.
+and SHA-256 of the exact snapshot. `valid_for_seconds` is the time left
+before the oldest part of the sample reaches the configured age bound.
+The response reports `command_enabled: false`.
 An absent, stale, future-dated or mismatched snapshot yields
 `503 MOUNT_READBACK_UNAVAILABLE`. The node's configured Home route
 can carry the readback along with the other protected APIs. No mount
@@ -271,7 +273,8 @@ port or to `WANDA_PORT` when using the owning node binding above. The page
 requests `/observation-data` on its own origin so the normal
 camera API and its backend address are independent of the archive.
 
-The proxy accepts only archive status, the exact manifest and the JPEG.
+The proxy accepts archive status, the exact manifest, the JPEG and the
+optional read-only mount sample at `/observation-data/mount/readback`.
 It forwards the existing Home session cookie to the fixed loopback
 archive. The browser checks the selected manifest revision and the JPEG's
 SHA-256 before displaying the image. Use the selected HTTPS Home entry or
@@ -280,6 +283,11 @@ displayed as such. The page renders archive metadata with simulation marked
 explicitly and offers a download of the verified JPEG. For a matching horizon
 survey, **Horizon samples** overlays the measured zenith and visible points
 on the exact image and reports outside and unconfirmed bearings.
+**Mount readback** shows the latest fetched controller coordinates and mount
+state with the sample's UTC interval. It labels simulated data. The browser
+deducts the full request duration from the sample's remaining life and
+removes the displayed state when it expires. **Check mount** requests a new
+sample. The browser sends no periodic requests or movement commands.
 When the coverage report has a checked projection and a matching fixed pose,
 `orientation.zenith_projection` carries the model code (`ARC` or `ZEA`),
 azimuth sign, image bearing of true north, pixel scale and maximum held-out

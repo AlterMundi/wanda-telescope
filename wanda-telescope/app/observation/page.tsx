@@ -5,6 +5,7 @@ import { useEffect, useState } from "react"
 
 import { Button } from "@/components/ui/button"
 import { ObservationCapture } from "@/components/observation-capture"
+import { ObservationMount } from "@/components/observation-mount"
 import { loadArchivedObservation } from "@/lib/archived-observation"
 
 type Archive = Awaited<ReturnType<typeof loadArchivedObservation>>
@@ -162,6 +163,7 @@ function ObservationDetails({ archive, imageUrl }: { archive: Archive; imageUrl:
             </dl>
           </details>
         </section>
+        <ObservationMount key={archive.node} node={archive.node} />
       </div>
     </div>
   )

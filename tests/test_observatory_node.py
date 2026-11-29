@@ -217,6 +217,7 @@ def test_mount_readback_needs_a_current_grant_and_reloads_new_observations(mount
     assert state["readback_sha256"] == sha256(snapshot.read_bytes()).hexdigest()
     assert state["provenance"] == "simulated" and state["assembly_id"] == "fixture-assembly"
     assert not state["mount"]["tracking"] and state["command_enabled"] is False
+    assert 0 < state["valid_for_seconds"] <= 60
     assert state["reported_coordinates"] == readback["reported_coordinates"]
     replies = {**STATIONARY_REPLIES, b":GU#": b"NpET320#"}
     next_readback = read_controller(TestPort(replies), timeout=1, simulated=True, status_bracket=True)

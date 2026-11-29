@@ -7,7 +7,8 @@ const revisionHeader = "Wanda-Observation-Revision"
 export async function GET(request: Request, { params }: { params: Promise<{ resource: string[] }> }) {
   const { resource } = await params
   const [first, second] = resource
-  if (!(resource.length === 1 && manifests.has(first)) &&
+  const mountReadback = resource.length === 2 && first === "mount" && second === "readback"
+  if (!mountReadback && !(resource.length === 1 && manifests.has(first)) &&
       !(resource.length === 2 && first === "media" && mediaName.test(second))) {
     return new Response(null, { status: 404, headers: privateHeaders })
   }
@@ -22,9 +23,11 @@ export async function GET(request: Request, { params }: { params: Promise<{ reso
   const cookies = homeSessionCookies(request)
   if (cookies.length > 1) return new Response(null, { status: 401, headers: privateHeaders })
   if (cookies.length === 1) headers.set("Cookie", cookies[0])
-  for (const name of ["Range", "If-Range", "If-None-Match", revisionHeader]) {
-    const value = request.headers.get(name)
-    if (value) headers.set(name, value)
+  if (!mountReadback) {
+    for (const name of ["Range", "If-Range", "If-None-Match", revisionHeader]) {
+      const value = request.headers.get(name)
+      if (value) headers.set(name, value)
+    }
   }
 
   try {
@@ -38,7 +41,9 @@ export async function GET(request: Request, { params }: { params: Promise<{ reso
       if (value) responseHeaders.set(name, value)
     }
     const servedRevision = upstream.headers.get(revisionHeader)
-    if (servedRevision && (upstream.ok || upstream.status === 304)) responseHeaders.set(revisionHeader, servedRevision)
+    if (!mountReadback && servedRevision && (upstream.ok || upstream.status === 304)) {
+      responseHeaders.set(revisionHeader, servedRevision)
+    }
     return new Response(upstream.body, { status: upstream.status, headers: responseHeaders })
   } catch {
     return new Response(null, { status: 503, headers: privateHeaders })
