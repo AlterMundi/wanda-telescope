@@ -1,6 +1,8 @@
 from hashlib import sha256
 import json
 from pathlib import Path
+from shutil import copytree
+import subprocess
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -10,8 +12,10 @@ import pytest
 
 from camera.pi_still import PiStillModeMismatch
 from dev_tools import run_pi_first_light as first_light
+from dev_tools.record_pi_dark import select_light
 from tests.test_pi_still_evidence import simulated_dng, stub_pi_camera
 from utils.observation import manifest_bytes
+from utils.observation_files import load_archive
 
 
 SOURCE = {
@@ -193,3 +197,136 @@ def test_changed_completed_mode_never_writes_or_retries_the_still(tmp_path, pi):
     assert not output.exists()
     hardware.capture_request.assert_called_once()
     requests[0].release.assert_called_once()
+
+
+INTERRUPTED_RUN = """
+import json
+import os
+from pathlib import Path
+import sys
+
+import pytest
+
+from dev_tools.run_pi_first_light import run_first_light
+from tests.test_run_pi_first_light import GAIN, MODE, NODE, SHUTTER, SOURCE, pi
+
+backend, hardware = pi.__wrapped__(pytest.MonkeyPatch())
+frames = iter(hardware.capture_request.side_effect)
+
+def first_then_exit(**options):
+    if hardware.capture_request.call_count == 2:
+        os._exit(73)
+    return next(frames)
+
+hardware.capture_request.side_effect = first_then_exit
+source = json.loads(Path(sys.argv[2]).read_bytes()) if len(sys.argv) > 2 else SOURCE
+run_first_light(Path(sys.argv[1]), source=source, node_id=NODE, session_id='first-light', exposure_us=SHUTTER,
+                gain=GAIN, camera_factory=lambda directory: backend(str(directory), still_mode=MODE))
+"""
+
+
+def interrupt_capture(directory, *arguments):
+    result = subprocess.run([sys.executable, "-c", INTERRUPTED_RUN, str(directory), *map(str, arguments)],
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 73, result.stderr
+    assert (directory / first_light.ADMISSION).is_file()
+    assert not (directory / first_light.REPORT_NAME).exists()
+    assert not (directory / "first-light/image_0002.jpg").exists()
+
+
+@pytest.fixture
+def interrupted(tmp_path):
+    directory = tmp_path / "interrupted"
+    interrupt_capture(directory)
+    return directory
+
+
+def test_recovers_the_observation_offline_after_the_capture_process_exits(interrupted, monkeypatch):
+    open_camera = Mock(side_effect=AssertionError("Offline recovery must not import the driver or open a camera"))
+    monkeypatch.setattr(first_light, "open_pi_camera", open_camera)
+    monkeypatch.setattr(sys, "argv", ["run", str(interrupted), "--recover"])
+    assert first_light.main() == 2
+    report_path = interrupted / first_light.REPORT_NAME
+    raw = report_path.read_bytes()
+    report = json.loads(raw)
+    assert report["recovered_from_interrupted_run"] and not report["session_verified"] and report["session"] is None
+    assert report["run_finished_at_utc"] is None and report["recovered_at_utc"]
+    assert report["opened_camera_id"] == "/fixture/csi-0" and report["selected_still_mode"] == list(MODE)
+    assert report["admission_sha256"] == sha256((interrupted / first_light.ADMISSION).read_bytes()).hexdigest()
+    frame, = report["frames"]
+    assert frame["exposure_us"] == SHUTTER and frame["analogue_gain"] == GAIN
+    manifest, observation, jpeg = load_archive(interrupted / frame["bundle"], NODE, frame["manifest_sha256"])
+    assert observation["field_of_view"] == SOURCE["field_of_view"]
+    assert observation["capture_id"] == frame["capture_id"] and sha256(manifest).hexdigest() == frame["manifest_sha256"]
+    assert jpeg == (interrupted / "first-light/image_0001.jpg").read_bytes()
+    selected = select_light(interrupted, frame["capture_id"], report_sha256=sha256(raw).hexdigest())
+    assert selected["manifest_sha256"] == frame["manifest_sha256"] and not selected["session_verified"]
+    assert first_light.recover_first_light(interrupted) == report and report_path.read_bytes() == raw
+    open_camera.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["changed_jpeg", "wrong_sensor", "wrong_request", "missing_sidecar"])
+def test_interrupted_recovery_requires_the_exact_saved_pair(interrupted, change):
+    jpeg = interrupted / "first-light/image_0001.jpg"
+    sidecar = jpeg.with_name(".wanda-frame-image_0001.jpg.json")
+    if change == "changed_jpeg":
+        jpeg.write_bytes(jpeg.read_bytes() + b"other")
+    elif change == "missing_sidecar":
+        sidecar.unlink()
+    else:
+        record = json.loads(sidecar.read_bytes())
+        if change == "wrong_sensor":
+            record["pi_imaging"]["sensor_model"] = "foreign sensor"
+        else:
+            record["requested"]["exposure_us"] *= 2
+        sidecar.write_bytes(manifest_bytes(record))
+    report = first_light.recover_first_light(interrupted)
+    assert not report["frames"] and not report["session_verified"]
+    assert any("image_0001.jpg" in issue for issue in report["issues"])
+    assert not (interrupted / "observations/image_0001").exists()
+
+
+def test_recovery_refuses_the_active_writer_and_reuses_a_committed_bundle(interrupted):
+    with first_light.hold_run(interrupted):
+        with pytest.raises(ValueError, match="still owns this run"):
+            first_light.recover_first_light(interrupted)
+    image = interrupted / "first-light/image_0001.jpg"
+    bundle = interrupted / "observations/image_0001"
+    bundle.parent.mkdir()
+    observation, revision = first_light.export_verified_frame(image, bundle, node_id=NODE, session_id="first-light", source=SOURCE)
+    retained = (bundle / "latest.json").stat().st_ino
+    report = first_light.recover_first_light(interrupted)
+    assert report["frames"][0]["capture_id"] == observation["capture_id"]
+    assert report["frames"][0]["manifest_sha256"] == revision
+    assert (bundle / "latest.json").stat().st_ino == retained
+
+
+def test_recovery_preserves_the_exact_survey_after_copying_the_run(tmp_path):
+    directory = tmp_path / "original-run"
+    coverage = {
+        "schema": "wanda.fixed-fov/v1", "node_id": NODE, "provenance": "physical", "optics_setup_id": "first-light-optics",
+        "manifest_sha256": "1" * 64, "image_sha256": "2" * 64, "field_of_view": SOURCE["field_of_view"],
+        "optics_profile": {
+            "pi_imaging": {"sensor_model": SOURCE["sensor"], "sensor_output_size_px": list(MODE[:2]),
+                           "sensor_bit_depth": MODE[2], "scaler_crop_px": [0, 0, 96, 48],
+                           "transform": {"hflip": False, "vflip": False, "transpose": False}},
+            "image_size_px": list(MODE[:2]), "lens": SOURCE["lens"], "mirrored": False,
+        },
+    }
+    raw = manifest_bytes(coverage)
+    survey, source = tmp_path / "external-survey.json", tmp_path / "source-info.json"
+    survey.write_bytes(raw)
+    source.write_bytes(manifest_bytes({
+        **SOURCE, "optics_setup_id": coverage["optics_setup_id"],
+        "coverage_report": {"path": str(survey), "sha256": sha256(raw).hexdigest()},
+    }))
+    interrupt_capture(directory, source)
+    copied = tmp_path / "copied-run"
+    copytree(directory, copied)
+    survey.unlink()
+    assert (copied / first_light.COVERAGE).read_bytes() == raw
+    report = first_light.recover_first_light(copied)
+    frame, = report["frames"]
+    assert frame["coverage_report_sha256"] == sha256(raw).hexdigest()
+    assert report["field_of_view"] == SOURCE["field_of_view"]
+    assert not (directory / first_light.REPORT_NAME).exists()

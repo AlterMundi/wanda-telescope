@@ -217,6 +217,27 @@ To repeat the selected exposure remotely on the same camera and image mode,
 use the [first-light binding](OBSERVATION_CONTRACT.md#bind-the-archive-to-a-running-wanda-node)
 in the private node configuration.
 
+### Recover a still from an interrupted run
+
+After the capture process exits, keep the entire private run directory.
+WANDA saves the opened camera, requested settings, and selected optical
+evidence before the first exposure. After each still, it flushes the image
+and same-request evidence to disk. A run keeps a copy of the exact coverage
+survey when one was selected.
+
+```sh
+/usr/bin/python3 -Es -m dev_tools.run_pi_first_light "$FIRST_LIGHT_RUN" --recover
+```
+
+The same command works with a private copy of the run on a workstation with
+the WANDA Python tools. Recovery uses the saved settings and leaves the camera
+closed. It verifies each surviving JPEG against the same-frame sidecar, checks
+the admitted sensor and settings, and verifies any selected coverage survey.
+It preserves a previously committed matching bundle. The recovered report
+marks the session incomplete and retains the actual timestamps and metadata
+of each verified still. Exit 2 reports this incomplete session even when one
+or both stills survived. A second recovery read returns the existing report.
+
 ### Record a matched dark control
 
 Once the selected light is saved, block incoming light with an opaque cover.

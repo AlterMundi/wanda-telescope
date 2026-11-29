@@ -1,25 +1,33 @@
 """Run a two-frame WANDA session locally on the selected Raspberry Pi sensor."""
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import partial
 from hashlib import sha256
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 
 from PIL import Image
 
 from camera.pi_still import STILL_PRIVATE_PREFIX, parse_still_mode, positive_gain, positive_integer
 from dev_tools.check_pi_camera import MAX_LISTING_BYTES, select_camera
-from dev_tools.export_pi_observation import export_pi_observation, load_object, select_provenance, selected_coverage
+from dev_tools.export_pi_observation import (
+    MAX_COVERAGE_BYTES, export_pi_observation, load_object, read_verified_pi_still, select_provenance, selected_coverage,
+)
 from session.controller import SessionController
 from utils.observation import OBSERVATION_ID, manifest_bytes
-from utils.observation_files import read_archive_file
+from utils.observation_files import load_archive, read_archive_file
 
 
 FRAME_COUNT = 2
 REPORT_NAME = "first-light-report.json"
+ADMISSION = ".wanda-first-light-admission.json"
+COVERAGE = ".wanda-first-light-coverage.json"
+LOCK = ".wanda-first-light.lock"
+MAX_RECORD_BYTES = 64 * 1024
 
 
 def open_pi_camera(directory, *, camera_id=None, still_mode=None):
@@ -38,12 +46,59 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def record_session(directory, session_id, expected_sensor, exposure_us, gain, report, camera_factory):
+def sync_path(path):
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def commit_bytes(path, data):
+    with TemporaryDirectory(prefix=".first-light-write-", dir=path.parent) as folder:
+        staged = Path(folder) / "record"
+        staged.write_bytes(data)
+        staged.chmod(0o600)
+        sync_path(staged)
+        staged.rename(path)
+        sync_path(path.parent)
+
+
+@contextmanager
+def hold_run(directory, *, new=False):
+    from fcntl import LOCK_EX, LOCK_NB, flock
+
+    with (directory / LOCK).open("xb" if new else "rb") as handle:
+        try:
+            flock(handle, LOCK_EX | LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError("The first-light capture or recovery still owns this run") from error
+        yield
+
+
+def sync_capture(directory, session_id, number):
+    image = directory / session_id / f"image_{number:04d}.jpg"
+    sidecar = image.with_name(f"{STILL_PRIVATE_PREFIX}{image.name}.json")
+    raw = sidecar.with_suffix(".dng")
+    sync_path(image)
+    if raw.is_file():
+        sync_path(raw)
+    sync_path(sidecar)
+    sync_path(image.parent)
+    sync_path(directory)
+
+
+def record_session(directory, session_id, expected_sensor, exposure_us, gain, report, camera_factory, source):
     camera = None
     session = None
     finished = Event()
 
     def on_session_event(name, data):
+        if name == "session_progress":
+            try:
+                sync_capture(directory, session_id, data["images_captured"])
+            except OSError as error:
+                report["issues"].append(f"Could not flush still evidence to disk: {error}")
         if name == "session_error" and "error" in data:
             report["issues"].append(data["error"])
         if name in ("session_error", "session_complete") and data.get("running") is False:
@@ -66,6 +121,9 @@ def record_session(directory, session_id, expected_sensor, exposure_us, gain, re
         ):
             raise ValueError("The opened camera and selected still mode must match the native inventory")
         camera.set_exposure_us(exposure_us, gain=gain)
+        commit_bytes(directory / ADMISSION, manifest_bytes({
+            "schema": "wanda.pi-first-light-admission/v1", "report": report, "source_info": source,
+        }))
         # The regular session controller supplies the still capture pipeline.
         # This bench uses fixed optics and never constructs a mount adapter.
         session = SessionController(camera, mount=None, base_capture_dir=str(directory), event_callback=on_session_event)
@@ -90,9 +148,26 @@ def record_session(directory, session_id, expected_sensor, exposure_us, gain, re
                 report["issues"].append(f"Camera cleanup failed: {error}")
 
 
-def verify_frames(directory, *, node_id, session_id, source, exposure_us, report):
+def export_verified_frame(image, bundle, *, node_id, session_id, source):
+    with TemporaryDirectory(prefix=".first-light-export-", dir=bundle.parent) as folder:
+        staged = Path(folder) / "observation"
+        observation = export_pi_observation(image, staged, node_id=node_id, session_id=session_id, source=source)
+        manifest = (staged / "latest.json").read_bytes()
+        revision = sha256(manifest).hexdigest()
+        if bundle.exists():
+            load_archive(bundle, node_id, revision)
+        else:
+            for name in (observation["image"]["path"], "status.json", "latest.json", "media", "."):
+                sync_path(staged / name)
+            staged.rename(bundle)
+            sync_path(bundle.parent)
+    return observation, revision
+
+
+def verify_frames(directory, *, node_id, session_id, source, exposure_us, report, recovering=False):
     archives = directory / "observations"
-    archives.mkdir(mode=0o700)
+    archives.mkdir(mode=0o700, exist_ok=True)
+    sync_path(directory)
     for number in range(1, FRAME_COUNT + 1):
         image = directory / session_id / f"image_{number:04d}.jpg"
         sidecar = image.with_name(f"{STILL_PRIVATE_PREFIX}{image.name}.json")
@@ -100,15 +175,17 @@ def verify_frames(directory, *, node_id, session_id, source, exposure_us, report
             continue
         bundle = archives / image.stem
         try:
-            observation = export_pi_observation(image, bundle, node_id=node_id, session_id=session_id, source=source)
-        except (OSError, ValueError, OverflowError, Image.DecompressionBombError) as error:
+            if recovering:
+                validate_interrupted_still(image, sidecar, report)
+            observation, revision = export_verified_frame(image, bundle, node_id=node_id, session_id=session_id, source=source)
+        except (OSError, ValueError, TypeError, OverflowError, Image.DecompressionBombError) as error:
             report["issues"].append(f"{image.name}: {error}")
             continue
         measured = observation["exposure_us"]
         tolerance = max(1_000, exposure_us // 100)
         report["frames"].append({
             "bundle": str(bundle.relative_to(directory)),
-            "manifest_sha256": sha256((bundle / "latest.json").read_bytes()).hexdigest(),
+            "manifest_sha256": revision,
             "capture_id": observation["capture_id"],
             "started_at_utc": observation["started_at_utc"], "completed_at_utc": observation["completed_at_utc"],
             "exposure_us": measured, "analogue_gain": observation["analogue_gain"], "image": observation["image"],
@@ -116,6 +193,93 @@ def verify_frames(directory, *, node_id, session_id, source, exposure_us, report
             "coverage_report_sha256": observation["provenance"].get("coverage_report_sha256"),
             "exposure_within_tolerance": None if measured is None else abs(measured - exposure_us) <= tolerance,
         })
+
+
+def validate_interrupted_still(image, sidecar, report):
+    if image.resolve(strict=True) != image or sidecar.resolve(strict=True) != sidecar:
+        raise ValueError("Use the original files at their retained first-light paths")
+    _, record, _, _ = read_verified_pi_still(image)
+    expected = {"exposure_mode": "manual", "exposure_us": report["requested_exposure_us"],
+                "analogue_gain": report["requested_analogue_gain"]}
+    imaging = record.get("pi_imaging")
+    if (record.get("requested") != expected or not isinstance(imaging, dict)
+            or imaging.get("sensor_model") != report["opened_sensor_model"]):
+        raise ValueError("The saved still does not match the admitted manual settings and opened sensor")
+    selected_mode = report.get("selected_still_mode")
+    if selected_mode is not None and (
+        imaging.get("sensor_output_size_px"), imaging.get("sensor_bit_depth")
+    ) != (selected_mode[:2], selected_mode[2]):
+        raise ValueError("The saved still does not match the admitted sensor mode")
+
+
+def finalize(directory, report):
+    status, frames = report["session"], report["frames"]
+    if status is None or status["status"] != "completed" or status["images_captured"] != FRAME_COUNT or len(frames) != FRAME_COUNT:
+        report["issues"].append("Both completed stills and their matching evidence are required")
+    for frame in frames:
+        if frame["exposure_us"] is None or frame["analogue_gain"] is None:
+            report["issues"].append(f'{frame["capture_id"]}: same-frame exposure or gain unavailable')
+        elif not frame["exposure_within_tolerance"]:
+            report["issues"].append(f'{frame["capture_id"]}: measured exposure differs from the selected exposure')
+    report["session_verified"] = not report["issues"]
+    if report.get("recovered_from_interrupted_run"):
+        report["run_finished_at_utc"] = None
+        report["recovered_at_utc"] = utc_now()
+    else:
+        report["run_finished_at_utc"] = utc_now()
+    commit_bytes(directory / REPORT_NAME, manifest_bytes(report))
+    return report
+
+
+def local_source(directory, source, *, copy_coverage=False):
+    selected = dict(source)
+    coverage = selected.get("coverage_report")
+    if coverage is not None:
+        destination = directory / COVERAGE
+        if copy_coverage:
+            raw = read_archive_file(Path(coverage["path"]).resolve(strict=True), MAX_COVERAGE_BYTES)
+            if sha256(raw).hexdigest() != coverage["sha256"]:
+                raise ValueError("Coverage report changed before first-light admission")
+            commit_bytes(destination, raw)
+        selected["coverage_report"] = {"path": str(destination), "sha256": coverage["sha256"]}
+    return selected
+
+
+def recover_first_light(directory):
+    directory = Path(directory).resolve(strict=True)
+    with hold_run(directory):
+        result_path = directory / REPORT_NAME
+        if result_path.exists():
+            return load_object(read_archive_file(result_path, MAX_RECORD_BYTES), "Existing first-light report")
+        raw = read_archive_file(directory / ADMISSION, MAX_RECORD_BYTES)
+        admission = load_object(raw, "First-light admission")
+        report = admission["report"]
+        if not isinstance(report, dict):
+            raise ValueError("The run needs its original first-light report fields")
+        source = local_source(directory, admission["source_info"])
+        provenance = select_provenance(source)
+        coverage, _ = selected_coverage(source)
+        sensor = report.get("opened_sensor_model")
+        mode = report.get("selected_still_mode")
+        native = report.get("native_camera_selection")
+        if (
+            admission["schema"] != "wanda.pi-first-light-admission/v1" or report["schema"] != "wanda.pi-first-light-run/v1"
+            or report["tracking_enabled"] is not False or report["source"] != provenance or report["field_of_view"] != coverage
+            or provenance["kind"] != "physical" or not isinstance(sensor, str) or sensor.casefold() != provenance["sensor"].casefold()
+            or not isinstance(report["opened_camera_id"], str) or not report["opened_camera_id"].strip()
+            or (mode is not None and (not isinstance(mode, list) or len(mode) != 3 or not all(map(positive_integer, mode))))
+            or (native is not None and (native["camera_id"] != report["opened_camera_id"] or mode != native["selected_still_mode"]))
+            or any(not isinstance(report[key], str) or not OBSERVATION_ID.fullmatch(report[key])
+                   for key in ("node_id", "session_id")) or report["session_id"] in {"observations", REPORT_NAME}
+            or positive_integer(report["requested_exposure_us"]) is None
+            or positive_gain(report["requested_analogue_gain"]) is None
+        ):
+            raise ValueError("Select an interrupted run with its original camera admission and settings")
+        report.update(frames=[], session=None, recovered_from_interrupted_run=True, admission_sha256=sha256(raw).hexdigest(),
+                      issues=["The capture process ended without committing its session report"])
+        verify_frames(directory, node_id=report["node_id"], session_id=report["session_id"], source=source,
+                      exposure_us=report["requested_exposure_us"], report=report, recovering=True)
+        return finalize(directory, report)
 
 
 def run_first_light(directory, *, source, node_id, session_id, exposure_us, gain,
@@ -137,6 +301,7 @@ def run_first_light(directory, *, source, node_id, session_id, exposure_us, gain
                                  still_mode=tuple(native_selection["selected_still_mode"]))
     directory = Path(directory).resolve()
     directory.mkdir(mode=0o700, exist_ok=False)
+    sync_path(directory.parent)
     report = {
         "schema": "wanda.pi-first-light-run/v1", "node_id": node_id, "session_id": session_id,
         "source": provenance, "field_of_view": field_of_view, "tracking_enabled": False,
@@ -148,34 +313,36 @@ def run_first_light(directory, *, source, node_id, session_id, exposure_us, gain
         report["native_camera_selection"] = {
             key: native_selection[key] for key in ("listing_sha256", "rpicam_index", "camera_id", "sensor", "selected_still_mode")
         }
-    record_session(directory, session_id, provenance["sensor"], exposure_us, gain, report, camera_factory)
-    verify_frames(directory, node_id=node_id, session_id=session_id, source=source, exposure_us=exposure_us, report=report)
-    status, frames = report["session"], report["frames"]
-    if status is None or status["status"] != "completed" or status["images_captured"] != FRAME_COUNT or len(frames) != FRAME_COUNT:
-        report["issues"].append("Both completed stills and their matching evidence are required")
-    for frame in frames:
-        if frame["exposure_us"] is None or frame["analogue_gain"] is None:
-            report["issues"].append(f'{frame["capture_id"]}: same-frame exposure or gain unavailable')
-        elif not frame["exposure_within_tolerance"]:
-            report["issues"].append(f'{frame["capture_id"]}: measured exposure differs from the selected exposure')
-    report["session_verified"] = not report["issues"]
-    report["run_finished_at_utc"] = utc_now()
-    staged = directory / f".{REPORT_NAME}.tmp"
-    staged.write_bytes(manifest_bytes(report))
-    staged.replace(directory / REPORT_NAME)
-    return report
+    with hold_run(directory, new=True):
+        source = local_source(directory, source, copy_coverage=True)
+        record_session(directory, session_id, provenance["sensor"], exposure_us, gain, report, camera_factory, source)
+        verify_frames(directory, node_id=node_id, session_id=session_id, source=source, exposure_us=exposure_us, report=report)
+        return finalize(directory, report)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path, help="New local output directory")
-    parser.add_argument("--source-info", required=True, type=Path)
-    parser.add_argument("--node-id", required=True)
-    parser.add_argument("--session-id", default="first-light")
-    parser.add_argument("--exposure-us", required=True, type=int)
-    parser.add_argument("--gain", required=True, type=float)
+    parser.add_argument("directory", type=Path, help="New local output directory, or an existing run for --recover")
+    parser.add_argument("--recover", action="store_true", help="Verify surviving captures from a closed run without opening the camera")
+    parser.add_argument("--source-info", type=Path)
+    parser.add_argument("--node-id")
+    parser.add_argument("--session-id")
+    parser.add_argument("--exposure-us", type=int)
+    parser.add_argument("--gain", type=float)
     parser.add_argument("--rpicam-listing", type=Path, help="Bind the run to the saved native camera inventory")
     args = parser.parse_args()
+    new_capture_args = (args.source_info, args.node_id, args.exposure_us, args.gain)
+    if args.recover:
+        if any(value is not None for value in (*new_capture_args, args.session_id, args.rpicam_listing)):
+            parser.error("Recovery uses the run's retained settings")
+        try:
+            report = recover_first_light(args.directory)
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, AttributeError) as error:
+            parser.exit(1, f"{error}\n")
+        print(args.directory.resolve() / REPORT_NAME)
+        return 0 if report["session_verified"] else 2
+    if any(value is None for value in new_capture_args):
+        parser.error("A new run requires --source-info, --node-id, --exposure-us and --gain")
     try:
         source = load_object(args.source_info.read_bytes(), "Source information")
         selection = None
@@ -185,7 +352,7 @@ def main():
                 raise ValueError("Select WANDA_PI_STILL_MODE when binding the session to a native listing")
             raw = read_archive_file(args.rpicam_listing.resolve(strict=True), MAX_LISTING_BYTES)
             selection = select_camera(raw, os.environ.get("WANDA_PI_CAMERA_ID"), mode)
-        report = run_first_light(args.directory, source=source, node_id=args.node_id, session_id=args.session_id,
+        report = run_first_light(args.directory, source=source, node_id=args.node_id, session_id=args.session_id or "first-light",
                                 exposure_us=args.exposure_us, gain=args.gain, native_selection=selection)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
