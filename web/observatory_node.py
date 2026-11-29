@@ -14,7 +14,7 @@ from web.observation_capture import CaptureJournal, pi_still_recorder
 from web.observation_home import create_home_authorizer
 
 
-def selected_first_light(reference, *, node, revision, camera, optics, field_of_view):
+def read_first_light_binding(reference, *, node, revision, optics, field_of_view):
     if (
         not isinstance(reference, dict) or set(reference) != {"run", "report_sha256", "capture_id"}
         or not isinstance(reference["run"], str) or not Path(reference["run"]).is_absolute()
@@ -26,6 +26,11 @@ def selected_first_light(reference, *, node, revision, camera, optics, field_of_
         raise ValueError("The first-light frame must match the startup observation and its measured field of view")
     if "first_light_clock_state" in light and light["first_light_clock_state"] != "verified":
         raise ValueError("The selected first-light run did not pass its requested clock check")
+    return light
+
+
+def selected_first_light(reference, *, node, revision, camera, optics, field_of_view):
+    light = read_first_light_binding(reference, node=node, revision=revision, optics=optics, field_of_view=field_of_view)
     if getattr(camera, "opened_camera_id", None) != light["camera_id"]:
         raise ValueError("The opened Pi camera ID does not match the selected first-light camera")
     imaging = optics["pi_imaging"]
@@ -34,14 +39,20 @@ def selected_first_light(reference, *, node, revision, camera, optics, field_of_
     return light
 
 
-def create_configured_observatory(path, camera):
-    """Select the startup image and grants from a trusted operator configuration."""
+def select_node_archive(path):
+    """Resolve the startup archive and Home authority from the operator configuration."""
     settings = load_object(read_archive_file(Path(path).resolve(strict=True), MAX_MANIFEST_BYTES), "Observatory configuration")
-    node = settings["node_id"]
     bundle = Path(settings["bundle"]).resolve(strict=True)
     authorize = create_home_authorizer(
-        settings["home_origin"], node_id=node, readers=settings["readers"], capturers=settings["capturers"],
+        settings["home_origin"], node_id=settings["node_id"], readers=settings["readers"], capturers=settings["capturers"],
     )
+    return settings, bundle, authorize
+
+
+def create_configured_observatory(path, camera):
+    """Select the startup image and grants from a trusted operator configuration."""
+    settings, bundle, authorize = select_node_archive(path)
+    node = settings["node_id"]
     revision = settings["revision"]
     journal, recorder = None, None
     if settings["capturers"]:

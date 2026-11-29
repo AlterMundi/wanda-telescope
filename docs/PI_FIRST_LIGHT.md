@@ -11,6 +11,8 @@ On a selected Raspberry Pi OS Trixie bench, use the Raspberry Pi OS packages
 for the camera bindings and their Python imaging dependencies. Install any
 missing packages through the OS package manager, then check the exact system
 interpreter that will run WANDA.
+Use the archive keyring packaged with Raspberry Pi OS for package verification.
+[Raspberry Pi OS archive keyring update](https://github.com/RPi-Distro/pi-gen/issues/862)
 
 ```sh
 sudo apt install --no-install-recommends rpicam-apps-lite python3-picamera2 \

@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
+import sys
 from types import SimpleNamespace
 from time import time
 from unittest.mock import Mock, call
@@ -10,6 +11,7 @@ import numpy as np
 import pytest
 
 from camera.pi_still import save_still_evidence
+from dev_tools import check_pi_camera, run_pi_node
 from dev_tools.export_pi_observation import export_pi_observation
 from dev_tools.probe_onstepx import publish_snapshot, read_controller
 from dev_tools.run_pi_first_light import REPORT_NAME
@@ -414,6 +416,74 @@ def qualified_light(tmp_path, pi):
     }
     config.write_bytes(manifest_bytes(settings))
     return config, settings, camera, hardware, light
+
+
+@pytest.mark.parametrize("check_only", (True, False))
+def test_fixed_pi_launcher_binds_the_exact_first_light_device_before_exec(qualified_light, monkeypatch, capsys, check_only):
+    path, settings, _, hardware, _ = qualified_light
+    runtime = {"system_imports_pass": True, "rpicam_still": "/usr/bin/rpicam-still"}
+    monkeypatch.setattr(run_pi_node, "report_runtime", Mock(return_value=runtime))
+    raw = b"""Available cameras
+0 : stub-sensor [24x12 12-bit] (/fixture/csi-1)
+1 : stub-sensor [24x12 12-bit] (/fixture/csi-0)
+    Modes: 'SRGGB12_CSI2P' : 24x12 [30.00 fps - (0, 0)/96x48 crop]
+"""
+    native = check_pi_camera.NativeInventory(runtime["rpicam_still"], raw, b"", "exited", 0)
+    monkeypatch.setattr(check_pi_camera, "capture_inventory", Mock(return_value=native))
+    monkeypatch.delenv("WANDA_PI_CAMERA_ID", raising=False)
+    monkeypatch.delenv("WANDA_PI_STILL_MODE", raising=False)
+    monkeypatch.delenv("WANDA_CAMERA_INDEX", raising=False)
+    monkeypatch.delenv("MOCK_CAMERA", raising=False)
+    monkeypatch.setenv("WANDA_LOCAL", "0")
+    monkeypatch.setenv("MOCK_MOUNT", "0")
+    monkeypatch.setattr(sys, "argv", ["run_pi_node", str(path), "--port", "5511", *(["--check"] if check_only else [])])
+    execute = Mock()
+    monkeypatch.setattr(run_pi_node.os, "execve", execute)
+    monkeypatch.setattr(run_pi_node.os, "chdir", Mock())
+    run_pi_node.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["preflight_pass"] and result["archive_revision"] == settings["revision"]
+    assert result["listen"] == {"host": "127.0.0.1", "port": 5511}
+    assert result["camera"] == {"camera_id": "/fixture/csi-0", "sensor": "stub-sensor", "still_mode": list(MODE),
+                                "listing_sha256": sha256(raw).hexdigest()}
+    if check_only:
+        execute.assert_not_called()
+    else:
+        binary, argv, environment = execute.call_args.args
+        assert binary == sys.executable and argv == [sys.executable, "-Es", "main.py"]
+        assert {name: environment[name] for name in (
+            "WANDA_LOCAL", "MOCK_MOUNT", "WANDA_PORT", "WANDA_PI_STILL_MODE", "WANDA_PI_CAMERA_ID", "WANDA_OBSERVATORY_CONFIG",
+        )} == {"WANDA_LOCAL": "1", "MOCK_MOUNT": "1", "WANDA_PORT": "5511", "WANDA_PI_STILL_MODE": "24:12:12",
+               "WANDA_PI_CAMERA_ID": "/fixture/csi-0", "WANDA_OBSERVATORY_CONFIG": str(path)}
+    assert hardware.capture_request.call_count == 2
+    assert not (path.parent / "qualified-journal").exists()
+
+
+@pytest.mark.parametrize(("case", "message"), [
+    ("binary", "selected OS dependencies"), ("camera", "pinned first-light run"), ("archive", "selected revision"),
+])
+def test_fixed_pi_launcher_reports_preflight_failure_before_probing_or_exec(qualified_light, monkeypatch, capsys, case, message):
+    path, settings, _, _, _ = qualified_light
+    monkeypatch.setattr(run_pi_node, "report_runtime", Mock(return_value={
+        "system_imports_pass": True, "rpicam_still": None if case == "binary" else "/usr/bin/rpicam-still",
+    }))
+    monkeypatch.delenv("WANDA_CAMERA_INDEX", raising=False)
+    monkeypatch.delenv("MOCK_CAMERA", raising=False)
+    monkeypatch.delenv("WANDA_PI_STILL_MODE", raising=False)
+    monkeypatch.setenv("WANDA_PI_CAMERA_ID", "/fixture/another-camera" if case == "camera" else "/fixture/csi-0")
+    monkeypatch.setattr(sys, "argv", ["run_pi_node", str(path)])
+    if case == "archive":
+        settings["revision"] = "0" * 64
+        path.write_bytes(manifest_bytes(settings))
+    native = Mock()
+    execute = Mock()
+    monkeypatch.setattr(check_pi_camera, "capture_inventory", native)
+    monkeypatch.setattr(run_pi_node.os, "execve", execute)
+    assert run_pi_node.main() == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["preflight_pass"] is False and message in result["error"]
+    native.assert_not_called()
+    execute.assert_not_called()
 
 
 @pytest.mark.parametrize("mismatch", (None, "crop", "missing_crop", "dimensions"))

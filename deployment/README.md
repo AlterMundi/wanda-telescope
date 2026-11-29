@@ -1,6 +1,9 @@
 # WANDA Deployment Files
 
-This directory contains systemd service files and Nginx configuration for production deployment of WANDA Telescope.
+This directory contains the legacy Bookworm systemd and Nginx templates.
+For a fixed observatory on Raspberry Pi OS Trixie, use the
+[protected node setup](../docs/OBSERVATION_CONTRACT.md#bind-the-archive-to-a-running-wanda-node)
+and its foreground system-Python launcher.
 
 ## Files
 
