@@ -12,12 +12,14 @@ from dev_tools.probe_onstepx import stationary_gem_status
 from mount.axis_calibration import SIDES, target_axis, wrapped_delta
 from mount.equatorial_bench import finite_number
 from mount.onstepx_evidence import configuration_identity, numeric_axes, pinned_file, readback, readback_started, utc_time
+from mount.travel_limits import trace_settings
 from utils.observation import manifest_bytes
 from utils.observation_files import read_archive_file
 
 
 AXES = ("ra", "dec")
 MAX_TRACE_BYTES = 4 * 1024 * 1024
+INTERRUPTION_EVENTS = ("command_stop", "power_cut")
 
 
 def selected_reports(trial, travel_bytes, calibration_bytes):
@@ -35,6 +37,8 @@ def selected_reports(trial, travel_bytes, calibration_bytes):
                for report in (travel, calibration))
     ):
         raise ValueError("Select matching calibration and travel reports for the trial assembly and provenance")
+    if trial["provenance"] == "measured":
+        trace_settings(travel.get("trace_bounds"))
     target = numeric_axes(calibration["candidate_mechanical_deg"], AXES, "calibrated destination")
     side = calibration["target"]["pier_side"]
     if side not in SIDES or side not in calibration["models"]:
@@ -111,10 +115,11 @@ def check_configuration_bracket(root, trial, travel, calibration, samples, *, ti
     }
 
 
-def axis_path(samples, axis, travel, *, rate, angle_error, time_error):
+def axis_path(samples, axis, travel, *, rate, angle_error, time_error, stop_limits=None):
     operating = travel["axes"][axis]["operating_speed_deg_s"]
-    ends = travel["candidate_ranges_deg"][f"{axis}_range_deg"]
-    if (not finite_number(operating) or not 0 < rate <= operating or not isinstance(ends, list)
+    ends = travel["candidate_ranges_deg"][f"{axis}_range_deg"] if stop_limits is None else stop_limits
+    if (not finite_number(operating) or operating <= 0 or not finite_number(rate) or rate <= 0
+            or (stop_limits is None and rate > operating) or not isinstance(ends, list)
             or len(ends) != 2 or not all(map(finite_number, ends)) or not -360 <= ends[0] < 0 < ends[1] <= 360):
         raise ValueError(f"Use the qualified {axis} travel and an independently established speed cap within its operating rate")
 
@@ -141,6 +146,70 @@ def axis_path(samples, axis, travel, *, rate, angle_error, time_error):
         "inconsistent_intervals": inconsistent, "outside_or_unresolved_intervals": outside,
         "samples_definitely_outside": [index for index, (_, pos) in enumerate(samples)
                                        if pos[axis] + angle_error < ends[0] or pos[axis] - angle_error > ends[1]],
+    }
+
+
+def interruption_report(trial, samples, travel, *, rate, angle_error, time_error):
+    stop = trial["interruption"]
+    fields = {"event", "trigger_sample_index", "rest_verified", "speed_cap_deg_s", "speed_cap_source"}
+    if not isinstance(stop, dict) or set(stop) != fields:
+        raise ValueError("Record the interrupted slew's event, trigger sample, independent rest and stop speed bounds")
+    event, trigger = stop["event"], stop["trigger_sample_index"]
+    if (
+        event not in INTERRUPTION_EVENTS or trial["finish"]["state"] not in ("aborted", "fault")
+        or type(trigger) is not int or not 0 < trigger < len(samples) - 1 or type(stop["rest_verified"]) is not bool
+        or not isinstance(stop["speed_cap_source"], str) or not stop["speed_cap_source"].strip()
+    ):
+        raise ValueError("Select an interrupted command stop or power cut with samples before the trigger and through rest")
+    stop_rates = numeric_axes(stop["speed_cap_deg_s"], AXES, "independent stop speed bounds")
+    elapsed = samples[-1][0] - samples[trigger][0] + 2 * time_error
+    trace = travel.get("trace_bounds")
+    stop_clock_error = trace_settings(trace)["interval_uncertainty_s"] if trace is not None else 0
+    axes = {}
+    for axis in AXES:
+        bench = travel["axes"][axis]
+        sides = [bench[side] for side in ("negative", "positive")]
+        events = [side["events"].get(event) for side in sides]
+        if any(item is None for item in events):
+            raise ValueError(f"The selected {axis} travel does not include the interruption event")
+        reserve = bench["reserve_deg"]
+        outer = [side["outer_boundary_along_deg"] for side in sides]
+        if not finite_number(reserve) or reserve <= 0 or not all(finite_number(edge) and reserve < edge <= 360 for edge in outer):
+            raise ValueError(f"Select the physical stop bounds and positive reserve for {axis}")
+        limits = [-outer[0] + reserve, outer[1] - reserve]
+        budgets = [item["max_excursion_bound_deg"] for item in events]
+        durations = [item["max_seconds_to_rest"] for item in events]
+        if not all(finite_number(value) and value >= 0 for value in (*budgets, *durations)):
+            raise ValueError(f"The selected {axis} event must give finite nonnegative travel and rest bounds")
+        before = axis_path(samples[:trigger + 1], axis, travel, rate=rate[axis], angle_error=angle_error[axis], time_error=time_error)
+        candidate = before["candidate_range_deg"]
+        if candidate[0] < limits[0] or candidate[1] > limits[1]:
+            raise ValueError(f"The selected {axis} operating range exceeds its reserved stop limits")
+        after = axis_path(samples[trigger:], axis, travel, rate=stop_rates[axis], angle_error=angle_error[axis],
+                          time_error=time_error, stop_limits=limits)
+        position = samples[trigger][1][axis]
+        movement = abs(position - samples[trigger - 1][1][axis]) > 2 * angle_error[axis]
+        path = after["observed_path_bound_deg"]
+        excursion = None if path is None else max(abs(stop_position - position) for stop_position in path) + angle_error[axis]
+        axes[axis] = {
+            "motion_seen_before_trigger": movement,
+            "before_trigger_within_operating_range": not before["inconsistent_intervals"] and not before["outside_or_unresolved_intervals"],
+            "stop_within_reserved_geometry": not after["inconsistent_intervals"] and not after["outside_or_unresolved_intervals"],
+            "stop_path_bound_deg": path, "stop_limits_deg": limits,
+            "stop_excursion_upper_deg": excursion, "bench_excursion_bound_deg": min(budgets),
+            "bench_rest_bound_s": min(durations) + stop_clock_error,
+            "excursion_within_bench_bound": excursion is not None and excursion <= min(budgets),
+            "rest_within_bench_bound": elapsed <= min(durations) + stop_clock_error,
+        }
+    checks = {key: all(axis[key] for axis in axes.values()) for key in (
+        "motion_seen_before_trigger", "before_trigger_within_operating_range", "stop_within_reserved_geometry",
+        "excursion_within_bench_bound", "rest_within_bench_bound",
+    )}
+    return {
+        "event": event, "trigger_sample_index": trigger, "rest_verified": stop["rest_verified"],
+        "stop_speed_cap_deg_s": stop_rates, "stop_speed_cap_source": stop["speed_cap_source"],
+        "seconds_to_rest_upper_s": elapsed, "axes": axes, "checks": checks,
+        "stop_trial_pass": stop["rest_verified"] and all(checks.values()),
     }
 
 
@@ -216,6 +285,12 @@ def screen_slew(trial, travel_bytes, calibration_bytes, *, root=None):
     }
     if configuration is not None:
         report["configuration_bracket"] = configuration
+    if "interruption" in trial:
+        stopped = interruption_report(trial, samples, travel, rate=rate, angle_error=angle_error, time_error=time_error)
+        if configuration is not None:
+            stopped["checks"]["configuration_endpoints_match"] = configuration["endpoints_match"]
+            stopped["stop_trial_pass"] = stopped["stop_trial_pass"] and configuration["endpoints_match"]
+        report["interruption"] = stopped
     return report
 
 
@@ -234,7 +309,7 @@ def main():
     except (OSError, ValueError, TypeError, KeyError, OverflowError) as error:
         parser.exit(1, f"{error}\n")
     print(output, end="")
-    return 0 if report["slew_trial_pass"] else 2
+    return 0 if report.get("interruption", {}).get("stop_trial_pass", report["slew_trial_pass"]) else 2
 
 
 if __name__ == "__main__":

@@ -154,6 +154,66 @@ def test_detects_possible_unseen_excursion_with_every_sample_inside_the_range(tr
     assert not result["path_within_range"] and not result["slew_trial_pass"]
 
 
+def interrupted_trace(trace):
+    trial, travel, calibration = trace
+    trial["samples"] = [sample(0, 93.0, 8), sample(0.5, 93.4, 7.7), sample(1.05, 93.9, 7.6)]
+    trial["waypoints"] = []
+    trial["finish"] = {"state": "aborted", "pier_side": "east"}
+    trial["interruption"] = {
+        "event": "command_stop", "trigger_sample_index": 1, "rest_verified": True,
+        "speed_cap_deg_s": {"ra": 1.1, "dec": 0.9}, "speed_cap_source": "Scripted independent fault-to-rest bound",
+    }
+    return trial, travel, calibration
+
+
+def test_interrupted_slew_checks_approach_and_physical_stop_reserve_without_qualifying_goto(trace, tmp_path):
+    trial, travel, calibration = interrupted_trace(trace)
+    report = screen_slew(trial, travel, calibration)
+
+    assert not report["slew_trial_pass"] and not report["path_within_range"]
+    stopped = report["interruption"]
+    assert stopped["stop_trial_pass"] and all(stopped["checks"].values())
+    assert stopped["seconds_to_rest_upper_s"] == pytest.approx(0.57)
+    ra = stopped["axes"]["ra"]
+    assert ra["stop_path_bound_deg"][1] > report["axes"]["ra"]["candidate_range_deg"][1]
+    assert ra["stop_path_bound_deg"][1] < ra["stop_limits_deg"][1]
+    assert ra["stop_excursion_upper_deg"] == pytest.approx(0.6435)
+    paths = [tmp_path / name for name in ("stop.json", "travel.json", "calibration.json")]
+    for path, contents in zip(paths, (manifest_bytes(trial), travel, calibration), strict=True):
+        path.write_bytes(contents)
+    process = subprocess.run([sys.executable, "-m", "mount.slew_trace", *map(str, paths)],
+                             capture_output=True, text=True, timeout=10)
+    assert process.returncode == 0, process.stderr
+    assert json.loads(process.stdout)["interruption"] == stopped
+
+
+@pytest.mark.parametrize("failure", ("outside", "stopped_axis", "late", "unchecked_rest"))
+def test_interrupted_slew_refuses_an_unqualified_stop(trace, failure):
+    trial, travel, calibration = interrupted_trace(trace)
+    if failure == "outside":
+        trial["samples"][-1] = sample(1.4, 99.8, 7.6)
+        trial["interruption"]["speed_cap_deg_s"]["ra"] = 9
+        flag = "stop_within_reserved_geometry"
+    elif failure == "stopped_axis":
+        trial["samples"][0]["mechanical_deg"]["dec"] = 7.7
+        flag = "motion_seen_before_trigger"
+    elif failure == "late":
+        trial["samples"][-1]["elapsed_s"] = 1.6
+        trial["interruption"]["event"] = "power_cut"
+        flag = "rest_within_bench_bound"
+    else:
+        trial["interruption"]["rest_verified"] = False
+        flag = None
+
+    stopped = screen_slew(trial, travel, calibration)["interruption"]
+
+    assert not stopped["stop_trial_pass"]
+    if flag is None:
+        assert not stopped["rest_verified"]
+    else:
+        assert not stopped["checks"][flag]
+
+
 def test_flags_an_outside_sample_and_impossible_speed_change(trace):
     trace[0]["samples"][2] = sample(25, 94, 0)
     result = screen_slew(*trace)

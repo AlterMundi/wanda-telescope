@@ -756,6 +756,23 @@ maneuver under its stated conditions. Trajectory prediction, powered
 interlocks, horizon limits, actual pier-side geometry, and astrometric
 pointing still have their own qualification steps.
 
+For a separate restrained GoTo interruption trial, use `finish.state` of
+`aborted` or `fault`. Add `interruption` with `event` (`command_stop` or
+`power_cut`), the zero-based `trigger_sample_index` and the independent
+`rest_verified` result. Retain samples on a shared timebase from the slew
+through the physical trigger and the observed rest of both axes. Use
+`interruption.speed_cap_deg_s` (`ra`, `dec`) and `speed_cap_source` for
+independent bounds on the post-trigger speeds, including coasting or
+rebound. Keep the original speed caps for the powered approach.
+
+The report checks movement on both axes in the interval before the trigger
+and keeps the approach inside the candidate operating ranges. After the
+trigger, it checks the continuous path against the outer limits with their
+clearance reserve. It uses the stricter of the two directional stop budgets
+per axis for the excursion from the trigger and time to rest. For an
+interruption trial, exit 0 means these checks and independent rest passed.
+`slew_trial_pass` stays false because the maneuver did not reach completion.
+
 ### Reduce a narrow-field test offline
 
 Run Astrometry.net `solve-field` with local indexes on the exact JPEG in each
