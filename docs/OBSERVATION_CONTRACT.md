@@ -224,8 +224,9 @@ with a pinned first-light run supplies the exact libcamera ID and still
 mode. For other configurations set `WANDA_PI_CAMERA_ID` when more than one
 camera is found and set `WANDA_PI_STILL_MODE` if the bench selected a mode.
 The preflight reports the selected camera and inventory digest without
-starting a stream. Keep that output private. Release other camera users
-before launch.
+starting a stream. When the native inventory cannot select a camera, the
+report retains its exit code, stdout and stderr. Keep that output private.
+Release other camera users before launch.
 
 The launcher runs the normal WANDA process on loopback with the selected
 Pi camera and the mock mount for this fixed-camera bench. Use

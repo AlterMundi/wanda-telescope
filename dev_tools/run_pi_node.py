@@ -36,13 +36,19 @@ def check_selection(configuration, environment, report):
         camera_id, mode = light["camera_id"], selected_mode
         environment["WANDA_PI_STILL_MODE"] = ":".join(map(str, mode))
     inventory = capture_inventory()
-    report["native_inventory"] = {"outcome": inventory.outcome, "exit_code": inventory.exit_code}
-    if inventory.outcome != "exited" or inventory.exit_code != 0:
-        detail = inventory.launch_error or inventory.stderr.decode(errors="replace").strip()
+    native = {"outcome": inventory.outcome, "exit_code": inventory.exit_code}
+    report["native_inventory"] = native
+    try:
+        if inventory.outcome != "exited" or inventory.exit_code != 0:
+            raise ValueError("Native CSI camera enumeration did not complete successfully")
+        selected = select_camera(inventory.stdout, camera_id, mode)
+    except ValueError:
+        # rpicam-still may exit successfully when there are no cameras.
+        native.update(stdout=inventory.stdout.decode(errors="replace"), stderr=inventory.stderr.decode(errors="replace"))
+        detail = inventory.launch_error or native["stderr"].strip()
         if detail:
-            report["native_inventory"]["diagnostic"] = detail
-        raise ValueError("Native CSI camera enumeration did not complete successfully")
-    selected = select_camera(inventory.stdout, camera_id, mode)
+            native["diagnostic"] = detail
+        raise
     report["camera"] = {key: selected[key] for key in ("camera_id", "sensor", "listing_sha256")}
     if mode is not None:
         report["camera"]["still_mode"] = list(mode)

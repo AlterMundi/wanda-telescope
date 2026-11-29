@@ -486,6 +486,34 @@ def test_fixed_pi_launcher_reports_preflight_failure_before_probing_or_exec(qual
     execute.assert_not_called()
 
 
+@pytest.mark.parametrize(("exit_code", "message"), [
+    (0, "No native camera inventory found"), (1, "enumeration did not complete successfully"),
+])
+def test_fixed_pi_launcher_preserves_native_output_when_no_camera_can_be_selected(
+    selected, monkeypatch, capsys, exit_code, message,
+):
+    path, _ = selected
+    monkeypatch.setattr(sys, "argv", ["run_pi_node", str(path), "--check"])
+    monkeypatch.setattr(run_pi_node, "report_runtime", Mock(return_value={
+        "system_imports_pass": True, "rpicam_still": "/usr/bin/rpicam-still",
+    }))
+    for option in ("WANDA_CAMERA_INDEX", "MOCK_CAMERA", "WANDA_PI_CAMERA_ID", "WANDA_PI_STILL_MODE"):
+        monkeypatch.delenv(option, raising=False)
+    stdout, stderr = b"No cameras available!\n", b"Could not open any dmaHeap device\n"
+    native = check_pi_camera.NativeInventory("/usr/bin/rpicam-still", stdout, stderr, "exited", exit_code)
+    monkeypatch.setattr(check_pi_camera, "capture_inventory", Mock(return_value=native))
+    execute = Mock()
+    monkeypatch.setattr(run_pi_node.os, "execve", execute)
+
+    assert run_pi_node.main() == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["preflight_pass"] is False and message in result["error"]
+    assert result["native_inventory"]["exit_code"] == exit_code
+    assert result["native_inventory"]["stdout"] == stdout.decode()
+    assert result["native_inventory"]["stderr"] == stderr.decode()
+    execute.assert_not_called()
+
+
 @pytest.mark.parametrize("mismatch", (None, "crop", "missing_crop", "dimensions"))
 def test_remote_still_matches_the_exact_first_light_frame(qualified_light, home, mismatch):
     path, settings, camera, hardware, light = qualified_light
