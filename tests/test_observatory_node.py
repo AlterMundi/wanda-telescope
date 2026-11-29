@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import math
+from pathlib import Path
 import sys
 from types import SimpleNamespace
 from time import time
@@ -463,9 +464,11 @@ def test_fixed_pi_launcher_binds_the_exact_first_light_device_before_exec(qualif
 
 @pytest.mark.parametrize(("case", "message"), [
     ("binary", "selected OS dependencies"), ("camera", "pinned first-light run"), ("archive", "selected revision"),
+    ("lens", "selected optics and image orientation"), ("profile", "measured first-light exposure and gain"),
+    ("journal", "journal directory must be private"),
 ])
 def test_fixed_pi_launcher_reports_preflight_failure_before_probing_or_exec(qualified_light, monkeypatch, capsys, case, message):
-    path, settings, _, _, _ = qualified_light
+    path, settings, camera, hardware, light = qualified_light
     monkeypatch.setattr(run_pi_node, "report_runtime", Mock(return_value={
         "system_imports_pass": True, "rpicam_still": None if case == "binary" else "/usr/bin/rpicam-still",
     }))
@@ -473,10 +476,19 @@ def test_fixed_pi_launcher_reports_preflight_failure_before_probing_or_exec(qual
     monkeypatch.delenv("MOCK_CAMERA", raising=False)
     monkeypatch.delenv("WANDA_PI_STILL_MODE", raising=False)
     monkeypatch.setenv("WANDA_PI_CAMERA_ID", "/fixture/another-camera" if case == "camera" else "/fixture/csi-0")
-    monkeypatch.setattr(sys, "argv", ["run_pi_node", str(path)])
+    monkeypatch.setattr(sys, "argv", ["run_pi_node", str(path), "--check"])
     if case == "archive":
         settings["revision"] = "0" * 64
-        path.write_bytes(manifest_bytes(settings))
+    elif case == "lens":
+        settings["source"] = {**settings["source"], "lens": "another-lens"}
+    elif case == "profile":
+        settings["capture_profile"] = {**PROFILE, "exposure_us": light["exposure_us"] + 100,
+                                       "analogue_gain": light["analogue_gain"]}
+    elif case == "journal":
+        journal = Path(settings["journal"])
+        journal.mkdir()
+        journal.chmod(0o755)
+    path.write_bytes(manifest_bytes(settings))
     native = Mock()
     execute = Mock()
     monkeypatch.setattr(check_pi_camera, "capture_inventory", native)
@@ -486,6 +498,11 @@ def test_fixed_pi_launcher_reports_preflight_failure_before_probing_or_exec(qual
     assert result["preflight_pass"] is False and message in result["error"]
     native.assert_not_called()
     execute.assert_not_called()
+    if case in ("lens", "profile", "journal"):
+        with pytest.raises(ValueError, match=message):
+            create_configured_observatory(path, camera)
+    assert hardware.capture_request.call_count == 2
+    assert not (Path(settings["journal"]) / "requests.sqlite").exists()
 
 
 @pytest.mark.parametrize(("exit_code", "message"), [

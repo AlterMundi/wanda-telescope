@@ -9,7 +9,7 @@ from dev_tools.export_pi_observation import (
 )
 from dev_tools.record_pi_dark import read_verified_light
 from utils.observation import OBSERVATORY_PREFIX, SHA256_HEX, manifest_bytes
-from utils.observation_files import MAX_MANIFEST_BYTES, read_archive_file
+from utils.observation_files import MAX_MANIFEST_BYTES, read_archive_file, validate_archive_manifest
 from web.mount_readback import register_mount_readback
 from web.observation_archive import create_archive_app
 from web.observation_capture import CaptureJournal, pi_still_recorder
@@ -38,15 +38,52 @@ def read_first_light_binding(reference, *, observation, revision, coverage=None,
     return light
 
 
-def selected_first_light(reference, *, observation, revision, camera, coverage, coverage_sha256):
-    light = read_first_light_binding(reference, observation=observation, revision=revision, coverage=coverage,
-                                     coverage_sha256=coverage_sha256)
-    if getattr(camera, "opened_camera_id", None) != light["camera_id"]:
-        raise ValueError("The opened Pi camera ID does not match the selected first-light camera")
-    imaging = light["optics"]["pi_imaging"]
-    if getattr(camera, "selected_still_mode", None) != (*imaging["sensor_output_size_px"], imaging["sensor_bit_depth"]):
-        raise ValueError("Select the exact still mode verified by the first-light frame")
-    return light
+def check_startup_still_mode(observation, mode):
+    if mode is not None:
+        imaging = observation.get("pi_imaging")
+        if not isinstance(imaging, dict) or (imaging.get("sensor_output_size_px"), imaging.get("sensor_bit_depth")) != (
+            list(mode[:2]), mode[2],
+        ):
+            raise ValueError("The startup observation must verify the selected Pi still mode")
+
+
+def validate_capture_binding(settings, observation):
+    """Verify the local capture selection without opening a camera or creating a journal."""
+    source = settings["source"]
+    physical = select_provenance(source)
+    field, coverage = selected_coverage(source)
+    baseline = observation["provenance"]
+    mirrored = source.get("mirrored", False)
+    if (physical["kind"] != "physical"
+            or any(baseline.get(key) != physical.get(key)
+                   for key in ("kind", "sensor", "lens", "optics_setup_id", "fixed_pose_id"))
+            or observation.get("field_of_view") != field
+            or type(mirrored) is not bool or observation["orientation"]["mirrored"] is not mirrored):
+        raise ValueError("Protected capture requires a physical startup observation with the selected optics and image orientation")
+    if coverage is not None:
+        verify_coverage(observation, coverage)
+    expected_coverage = source["coverage_report"]["sha256"] if coverage is not None else None
+    if baseline.get("coverage_report_sha256") != expected_coverage:
+        raise ValueError("The startup observation and capture configuration must pin the same coverage report")
+
+    profile, light = None, None
+    if "capture_profile" in settings:
+        try:
+            profile = PiStillProfile(**settings["capture_profile"])
+        except TypeError as error:
+            raise ValueError("The capture profile requires an exposure, analogue gain and both tolerances") from error
+    if "first_light" in settings:
+        light = read_first_light_binding(settings["first_light"], observation=observation, revision=settings["revision"],
+                                         coverage=coverage, coverage_sha256=expected_coverage)
+        measured = (light["exposure_us"], light["analogue_gain"])
+        if profile is None:
+            profile = PiStillProfile(*measured, exposure_tolerance_us=0, analogue_gain_tolerance=0)
+        elif (profile.exposure_us, profile.analogue_gain) != measured:
+            raise ValueError("The capture profile must use the measured first-light exposure and gain as its targets")
+    if profile is not None and not profile.matches(observation.get("exposure_us"), observation.get("analogue_gain")):
+        raise ValueError("The startup observation does not verify the selected capture profile")
+    CaptureJournal.check_location(settings["journal"])
+    return profile, light
 
 
 def select_node_archive(path):
@@ -69,54 +106,20 @@ def create_configured_observatory(path, camera):
         if getattr(camera, "source", None) != "pi" or not callable(getattr(camera, "capture_file_once", None)):
             raise ValueError("Protected capture requires WANDA's initialized Raspberry Pi camera")
         raw = read_archive_file(bundle / "latest.json", MAX_MANIFEST_BYTES)
-        if sha256(raw).hexdigest() != revision:
-            raise ValueError("Select the exact startup observation revision")
-        selected = load_object(raw, "Startup observation")
-        source = settings["source"]
-        physical = select_provenance(source)
-        field, coverage = selected_coverage(source)
-        baseline = selected["provenance"]
-        mirrored = source.get("mirrored", False)
-        if (physical["kind"] != "physical"
-                or any(baseline.get(key) != physical.get(key)
-                       for key in ("kind", "sensor", "lens", "optics_setup_id", "fixed_pose_id"))
-                or selected.get("field_of_view") != field
-                or type(mirrored) is not bool or selected["orientation"]["mirrored"] is not mirrored):
-            raise ValueError("Protected capture requires a physical startup observation with the selected optics and image orientation")
-        if coverage is not None:
-            verify_coverage(selected, coverage)
-        expected_coverage = source["coverage_report"]["sha256"] if coverage is not None else None
-        if baseline.get("coverage_report_sha256") != expected_coverage:
-            raise ValueError("The startup observation and capture configuration must pin the same coverage report")
+        selected = validate_archive_manifest(raw, node, revision)
+        profile, light = validate_capture_binding(settings, selected)
         model = getattr(camera, "sensor_model", None)
-        if not isinstance(model, str) or model.casefold() != physical["sensor"].casefold():
+        if not isinstance(model, str) or model.casefold() != selected["provenance"]["sensor"].casefold():
             raise ValueError("The opened Pi sensor does not match the selected observation")
         still_mode = getattr(camera, "selected_still_mode", None)
-        if still_mode is not None:
-            imaging = selected.get("pi_imaging")
-            if not isinstance(imaging, dict) or (imaging.get("sensor_output_size_px"), imaging.get("sensor_bit_depth")) != (
-                list(still_mode[:2]), still_mode[2],
-            ):
-                raise ValueError("The startup observation must verify the selected Pi still mode")
-        optics = optics_profile(selected)
-        profile = None
-        if "capture_profile" in settings:
-            try:
-                profile = PiStillProfile(**settings["capture_profile"])
-            except TypeError as error:
-                raise ValueError("The capture profile requires an exposure, analogue gain and both tolerances") from error
-        if "first_light" in settings:
-            light = selected_first_light(settings["first_light"], observation=selected, revision=revision, camera=camera,
-                                         coverage=coverage, coverage_sha256=expected_coverage)
-            measured = (light["exposure_us"], light["analogue_gain"])
-            if profile is None:
-                profile = PiStillProfile(*measured, exposure_tolerance_us=0, analogue_gain_tolerance=0)
-            elif (profile.exposure_us, profile.analogue_gain) != measured:
-                raise ValueError("The capture profile must use the measured first-light exposure and gain as its targets")
-        if profile is not None and not profile.matches(selected.get("exposure_us"), selected.get("analogue_gain")):
-            raise ValueError("The startup observation does not verify the selected capture profile")
+        check_startup_still_mode(selected, still_mode)
+        if light is not None:
+            if getattr(camera, "opened_camera_id", None) != light["camera_id"]:
+                raise ValueError("The opened Pi camera ID does not match the selected first-light camera")
+            if still_mode is None:
+                raise ValueError("Select the exact still mode verified by the first-light frame")
         journal = CaptureJournal(settings["journal"])
-        recorder = pi_still_recorder(camera, source, still_profile=profile, expected_optics=optics)
+        recorder = pi_still_recorder(camera, settings["source"], still_profile=profile, expected_optics=optics_profile(selected))
 
     archive = create_archive_app(bundle, node_id=node, revision=revision, authorize=authorize, journal=journal, recorder=recorder)
     if "mount_readback" in settings:

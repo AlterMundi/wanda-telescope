@@ -232,6 +232,10 @@ the startup archive, including its exact JPEG. A capture configuration
 with a pinned first-light run supplies the exact libcamera ID and still
 mode. For other configurations set `WANDA_PI_CAMERA_ID` when more than one
 camera is found and set `WANDA_PI_STILL_MODE` if the bench selected a mode.
+When capture is enabled, preflight checks the selected optics and survey,
+the exposure and gain policy against the startup still, and the journal
+directory without creating it. The running node checks the opened camera
+again before admitting any protected capture.
 The preflight reports the selected camera and inventory digest without
 starting a stream. When the native inventory cannot select a camera, the
 report retains its exit code, stdout and stderr. Keep that output private.

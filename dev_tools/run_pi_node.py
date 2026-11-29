@@ -12,9 +12,8 @@ from dev_tools.check_pi_runtime import report_runtime
 def check_selection(configuration, environment, report):
     from camera.pi_still import parse_still_mode
     from dev_tools.check_pi_camera import capture_inventory, select_camera
-    from dev_tools.export_pi_observation import selected_coverage
     from utils.observation_files import load_archive
-    from web.observatory_node import read_first_light_binding, select_node_archive
+    from web.observatory_node import check_startup_still_mode, select_node_archive, validate_capture_binding
 
     if environment.get("MOCK_CAMERA") == "1" or "WANDA_CAMERA_INDEX" in environment:
         raise ValueError("Use the selected CSI camera for the fixed Pi node")
@@ -25,18 +24,16 @@ def check_selection(configuration, environment, report):
     report["archive_revision"] = revision
     camera_id = environment.get("WANDA_PI_CAMERA_ID")
     mode = parse_still_mode(environment.get("WANDA_PI_STILL_MODE"))
-    if settings["capturers"] and "first_light" in settings:
-        source = settings["source"]
-        _, coverage = selected_coverage(source)
-        digest = source["coverage_report"]["sha256"] if coverage is not None else None
-        light = read_first_light_binding(settings["first_light"], observation=observation, revision=revision,
-                                         coverage=coverage, coverage_sha256=digest)
-        imaging = light["optics"]["pi_imaging"]
-        selected_mode = (*imaging["sensor_output_size_px"], imaging["sensor_bit_depth"])
-        if (camera_id is not None and camera_id != light["camera_id"]) or (mode is not None and mode != selected_mode):
-            raise ValueError("The selected CSI device and still mode must match the pinned first-light run")
-        camera_id, mode = light["camera_id"], selected_mode
-        environment["WANDA_PI_STILL_MODE"] = ":".join(map(str, mode))
+    if settings["capturers"]:
+        _, light = validate_capture_binding(settings, observation)
+        if light is not None:
+            imaging = light["optics"]["pi_imaging"]
+            selected_mode = (*imaging["sensor_output_size_px"], imaging["sensor_bit_depth"])
+            if (camera_id is not None and camera_id != light["camera_id"]) or (mode is not None and mode != selected_mode):
+                raise ValueError("The selected CSI device and still mode must match the pinned first-light run")
+            camera_id, mode = light["camera_id"], selected_mode
+            environment["WANDA_PI_STILL_MODE"] = ":".join(map(str, mode))
+        check_startup_still_mode(observation, mode)
     inventory = capture_inventory()
     native = {"outcome": inventory.outcome, "exit_code": inventory.exit_code}
     report["native_inventory"] = native

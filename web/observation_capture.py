@@ -8,6 +8,7 @@ import logging
 from pathlib import Path
 import re
 import sqlite3
+from stat import S_ISDIR
 from uuid import uuid4
 
 from flask import g, request
@@ -45,8 +46,7 @@ class CaptureJournal:
     def __init__(self, directory):
         self.directory = Path(directory).resolve()
         self.directory.mkdir(mode=0o700, exist_ok=True)
-        if self.directory.stat().st_mode & 0o077:
-            raise ValueError("The capture journal directory must be private to the service user")
+        self.check_location(self.directory)
         with closing(sqlite3.connect(self.directory / "requests.sqlite")) as db, db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS captures (
@@ -61,6 +61,18 @@ class CaptureJournal:
                     node TEXT PRIMARY KEY, token TEXT NOT NULL, revision TEXT NOT NULL
                 )
             """)
+
+    @staticmethod
+    def check_location(directory):
+        path = Path(directory).resolve()
+        try:
+            mode = path.stat().st_mode
+        except FileNotFoundError:
+            if not path.parent.is_dir():
+                raise ValueError("The capture journal needs an existing parent directory") from None
+            return
+        if not S_ISDIR(mode) or mode & 0o077:
+            raise ValueError("The capture journal directory must be private to the service user")
 
     def _read_db(self):
         database = (self.directory / "requests.sqlite").as_uri() + "?mode=ro"
