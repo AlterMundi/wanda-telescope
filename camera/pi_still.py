@@ -94,13 +94,14 @@ def positive_gain(value):
     return value if type(value) in (int, float) and 0 < value < math.inf else None
 
 
-def control_range(limits):
+def control_range(limits, *, allow_zero=False):
     """Read Picamera2's (min, max, default) or older control ranges."""
     if isinstance(limits, (tuple, list)) and len(limits) >= 2:
         lower, upper = limits[:2]
     else:
         lower, upper = getattr(limits, "min", None), getattr(limits, "max", None)
-    if positive_gain(lower) is not None and positive_gain(upper) is not None and lower <= upper:
+    if all(positive_gain(value) is not None or (allow_zero and type(value) in (int, float) and value == 0)
+           for value in (lower, upper)) and lower <= upper:
         return lower, upper
     return None
 

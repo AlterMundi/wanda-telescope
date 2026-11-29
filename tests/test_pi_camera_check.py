@@ -59,6 +59,7 @@ def test_probe_uses_the_production_pi_config_and_releases_the_device_without_exp
     assert report["opened_camera_id"] == "/fixture/csi-0" and report["sensor"] == SOURCE["sensor"]
     assert report["negotiated_still_mode"] == list(MODE)
     assert report["reported_control_ranges"]["ExposureTime"] == (100, 25_000_000)
+    assert report["reported_focus_controls"] == [] and report["reported_lens_position_range"] is None
     hardware.start.assert_not_called()
     hardware.capture_request.assert_not_called()
     hardware.close.assert_called_once_with()
@@ -138,6 +139,52 @@ def test_native_inventory_reports_missing_executable_separately_from_stderr(tmp_
     result = check_pi_camera.capture_inventory()
     assert result.outcome == "unavailable" and result.exit_code is None
     assert result.launch_error and result.stdout == result.stderr == b""
+
+
+def test_live_camera_check_records_native_modes_and_only_advertised_focus_controls(tmp_path, pi, monkeypatch, capsys):
+    backend, hardware = pi
+    program = fake_rpicam(tmp_path, monkeypatch, f"sys.stdout.buffer.write({LISTING!r})\n"
+                         "sys.stderr.buffer.write(b'fixture diagnostic\\n')\n")
+    hardware.camera_controls.update(AfMode=(0, 2, 0), LensPosition=(0.0, 8.0, 1.0))
+    monkeypatch.setitem(sys.modules, "camera.implementations.pi_camera", SimpleNamespace(PiCamera=backend))
+    monkeypatch.setattr(sys, "argv", ["check_pi_camera", "--live", "--configure", "--camera-id", "/fixture/csi-0",
+                                     "--still-mode", "24:12:12"])
+    assert check_pi_camera.main() == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["native"]["listing_sha256"] == sha256(LISTING).hexdigest()
+    assert report["native_inventory"] == {
+        "executable": str(program), "exit_code": 0, "outcome": "exited", "stdout": LISTING.decode(),
+        "stderr": "fixture diagnostic\n", "stdout_sha256": sha256(LISTING).hexdigest(),
+        "stderr_sha256": sha256(b"fixture diagnostic\n").hexdigest(),
+    }
+    config = report["wanda_configuration"]
+    assert config["reported_focus_controls"] == ["AfMode", "LensPosition"]
+    assert config["reported_lens_position_range"] == [0.0, 8.0]
+    hardware.start.assert_not_called()
+    hardware.capture_request.assert_not_called()
+    hardware.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize(("stdout", "status", "expected"), [
+    (b"No cameras available!\n", 0, "No native camera inventory"),
+    (b"", 7, "Native camera enumeration failed"),
+    (b"", None, "rpicam-still is unavailable"),
+])
+def test_live_camera_check_prints_an_actionable_report_before_exposure(tmp_path, pi, monkeypatch, capsys,
+                                                                stdout, status, expected):
+    if status is None:
+        monkeypatch.setenv("PATH", str(tmp_path))
+    else:
+        fake_rpicam(tmp_path, monkeypatch, f"sys.stdout.buffer.write({stdout!r})\n"
+                    f"sys.stderr.write('camera probe failed\\n')\nsys.exit({status})\n")
+    monkeypatch.setattr(sys, "argv", ["check_pi_camera", "--live", "--configure", "--still-mode", "24:12:12"])
+    assert check_pi_camera.main() == 2
+    report = json.loads(capsys.readouterr().out)
+    assert expected in report["error"] and "wanda_configuration" not in report
+    native = report["native_inventory"]
+    assert native["exit_code"] == status and native["stdout"] == stdout.decode()
+    assert native["stderr"] == ("" if status is None else "camera probe failed\n")
+    sys.modules["picamera2"].Picamera2.assert_not_called()
 
 
 def cli_probe(root, backend, monkeypatch):

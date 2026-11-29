@@ -46,14 +46,17 @@ Select that setup only after identifying matching hardware.
 [Raspberry Pi camera software reference](https://www.raspberrypi.com/documentation/accessories/camera-software.html#list-cameras)
 
 An Arducam board marked `UC-517` is an IMX477 candidate. Arducam uses that
-marking in its IMX477 board drawing and lists products with different
-optics, such as the B0270 with a motorized IR-cut filter and the B0272 with
-motorized focus. Record the complete SKU or board revision if available and
-the installed lens. Select any model-specific focus or filter configuration
-after native detection and SKU identification. Measure coverage with the
-final lens, sensor mode and housing for the all-sky configuration.
+marking in its IMX477 board drawing. Use the module's full SKU to check the
+host and ribbon before wiring. Arducam lists Raspberry Pi variants such as
+B0240 with a CS mount, B0270 with a motorized IR-cut filter, and B0272 with
+an M12 motorized-focus lens. Arducam support identifies B0369, which has also
+shipped on a UC-517 board, as a DepthAI OAK variant. Use its product-specific
+connection instructions if that SKU is present. Record the installed lens
+from its markings or packaging. The sensor listing establishes what the Pi
+detects. Measure sky coverage with the actual lens, sensor mode and housing.
 [Arducam UC-517 board drawing](https://blog.arducam.com/camarray-arducam-12mp-imx477-synchronized-stereo-camera-bundle-kit/)
 · [Arducam IMX477 product matrix](https://docs.arducam.com/Raspberry-Pi-Camera/High-Resolution/High-Resolution-Camera/#selection-guide)
+· [Arducam B0369 platform clarification](https://forum.arducam.com/t/arducam-12mp-imx477-motorized-focus-camera-not-detected-on-raspberry-pi-3-and-4/13952)
 
 When several devices are attached, record the exact `Id` from the Picamera2
 inventory alongside its model and physical connector. The numeric order of
@@ -76,9 +79,22 @@ the variable unset for the existing automatic selection.
 
 ### Match the native listing to WANDA's camera
 
-Keep the original output privately and select the exact libcamera ID if
-the listing contains several cameras. Select the size and bit depth using
-the native mode rows. The check reports the corresponding index for
+From the WANDA checkout, collect the current inventory and diagnostics in
+one private report. This first command enumerates cameras without making
+an exposure.
+
+```sh
+(umask 077; /usr/bin/python3 -Es -m dev_tools.check_pi_camera --live > camera-check.json)
+```
+
+The report includes the native output and messages with their byte digests.
+Exit 2 retains a diagnostic when the command is missing, no CSI camera is
+listed, or selection or configuration fails. Preserve the first result
+before changing any overlay or driver. If there are multiple devices, use
+`--camera-id` with the exact libcamera ID from the listing.
+
+For a saved listing, select the size and bit depth from the native mode
+rows. The check reports the corresponding index for
 `rpicam-still --camera`, the listing digest, and the selected camera's modes.
 Picamera2 can enumerate the same devices in a different order.
 
@@ -92,8 +108,12 @@ export WANDA_PI_STILL_MODE='WIDTH:HEIGHT:BIT_DEPTH'
 Run `--configure` on the selected Pi while other camera apps are stopped.
 It opens the camera through WANDA, checks the driver-negotiated sensor mode,
 reports available control ranges, and releases the camera without starting
-the stream or making an exposure. The command can read an existing listing
-offline without `--configure`. Reported ranges describe the configuration.
+the stream or making an exposure. Use `--live --configure` for a new listing
+and the same check in one report. It includes the focus controls advertised
+by the opened driver and the `LensPosition` range if present. Picamera2
+normally expresses this range in dioptres, with zero for infinity. The command
+can read an existing listing offline without `--configure`.
+Reported ranges describe the configuration.
 Use a completed still to establish delivered exposure and gain. The camera
 identifier and raw inventory remain with the private bench record.
 [Native camera and mode options](https://www.raspberrypi.com/documentation/accessories/camera-software.html#list-cameras)

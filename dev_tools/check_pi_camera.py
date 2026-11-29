@@ -27,6 +27,7 @@ MODE_ROW = re.compile(
 )
 MAX_LISTING_BYTES = 256 * 1024
 NATIVE_ARGS = ("--list-cameras",)
+FOCUS_CONTROLS = ("AfMode", "AfTrigger", "LensPosition")
 
 
 @dataclass(frozen=True)
@@ -172,6 +173,8 @@ def probe_configuration(selection, *, camera_type=None):
                 "reported_control_ranges": {
                     name: control_range(controls.get(name)) for name in ("ExposureTime", "AnalogueGain", "FrameDurationLimits")
                 },
+                "reported_focus_controls": [name for name in FOCUS_CONTROLS if name in controls],
+                "reported_lens_position_range": control_range(controls.get("LensPosition"), allow_zero=True),
             }
         finally:
             backend.cleanup()
@@ -179,24 +182,45 @@ def probe_configuration(selection, *, camera_type=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("listing", type=Path, help="Saved stdout from rpicam-still --list-cameras")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("listing", nargs="?", type=Path, help="Saved stdout from rpicam-still --list-cameras")
+    source.add_argument("--live", action="store_true", help="Read and retain the native inventory and diagnostics now")
     parser.add_argument("--camera-id", default=os.environ.get("WANDA_PI_CAMERA_ID"))
     parser.add_argument("--still-mode", default=os.environ.get("WANDA_PI_STILL_MODE"))
     parser.add_argument("--configure", action="store_true", help="Configure the selected WANDA camera and close it without capturing")
     args = parser.parse_args()
+    report = {"schema": "wanda.pi-camera-check/v1"}
+    exit_code = 0
     try:
         mode = parse_still_mode(args.still_mode)
         if args.configure and mode is None:
             raise ValueError("Select the exact still mode before configuring the camera")
-        raw = read_archive_file(args.listing.resolve(strict=True), MAX_LISTING_BYTES)
+        if args.live:
+            inventory = capture_inventory()
+            raw = inventory.stdout
+            report["native_inventory"] = {
+                "executable": inventory.executable, "outcome": inventory.outcome, "exit_code": inventory.exit_code,
+                "stdout": raw.decode(errors="replace"), "stderr": inventory.stderr.decode(errors="replace"),
+                "stdout_sha256": sha256(raw).hexdigest(), "stderr_sha256": sha256(inventory.stderr).hexdigest(),
+            }
+            if inventory.launch_error is not None:
+                report["native_inventory"]["launch_error"] = inventory.launch_error
+            if inventory.outcome != "exited" or inventory.exit_code != 0:
+                summary = f"Native camera enumeration failed ({inventory.outcome}, exit {inventory.exit_code})"
+                raise ValueError(inventory.launch_error or summary)
+        else:
+            raw = read_archive_file(args.listing.resolve(strict=True), MAX_LISTING_BYTES)
         selection = select_camera(raw, args.camera_id, mode)
-        report = {"schema": "wanda.pi-camera-check/v1", "native": selection}
+        report["native"] = selection
         if args.configure:
             report["wanda_configuration"] = probe_configuration(selection)
-        print(manifest_bytes(report).decode(), end="")
     except (OSError, ValueError, RuntimeError, ImportError, KeyError) as error:
-        parser.exit(1, f"{error}\n")
-    return 0
+        if not args.live:
+            parser.exit(1, f"{error}\n")
+        report["error"] = str(error)
+        exit_code = 2
+    print(manifest_bytes(report).decode(), end="")
+    return exit_code
 
 
 if __name__ == "__main__":
