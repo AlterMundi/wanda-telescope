@@ -13,6 +13,7 @@ import pytest
 
 from camera.pi_still import PiStillModeMismatch
 from dev_tools import run_pi_first_light as first_light
+from dev_tools.export_pi_observation import publish_pi_observation
 from dev_tools.record_pi_dark import select_light
 from tests.test_pi_still_evidence import simulated_dng, stub_pi_camera
 from utils.observation import manifest_bytes
@@ -351,7 +352,7 @@ def test_recovery_refuses_the_active_writer_and_reuses_a_committed_bundle(interr
     image = interrupted / "first-light/image_0001.jpg"
     bundle = interrupted / "observations/image_0001"
     bundle.parent.mkdir()
-    observation, revision = first_light.export_verified_frame(image, bundle, node_id=NODE, session_id="first-light", source=SOURCE)
+    observation, revision = publish_pi_observation(image, bundle, node_id=NODE, session_id="first-light", source=SOURCE)
     retained = (bundle / "latest.json").stat().st_ino
     report = first_light.recover_first_light(interrupted)
     assert report["frames"][0]["capture_id"] == observation["capture_id"]

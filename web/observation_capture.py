@@ -1,6 +1,7 @@
 """Persist admission before attempting a remotely requested WANDA still."""
 
 from contextlib import closing, contextmanager
+from dataclasses import asdict
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -14,10 +15,10 @@ from uuid import uuid4
 from flask import g, request
 from PIL import Image
 
-from camera.pi_still import PiStillBusy, PiStillOpticsMismatch, PiStillProfileMismatch
-from dev_tools.export_pi_observation import export_pi_observation
-from utils.observation import CAPTURE_REQUEST_ID, OBSERVATORY_PREFIX, SHA256_HEX
-from utils.observation_files import MAX_MANIFEST_BYTES, load_archive, read_archive_file
+from camera.pi_still import STILL_PRIVATE_PREFIX, PiStillBusy, PiStillOpticsMismatch, PiStillProfile, PiStillProfileMismatch
+from dev_tools.export_pi_observation import load_object, publish_pi_observation
+from utils.observation import CAPTURE_REQUEST_ID, OBSERVATORY_PREFIX, SHA256_HEX, manifest_bytes
+from utils.observation_files import MAX_MANIFEST_BYTES, load_archive, read_archive_file, sync_path
 from web.api_responses import error_response, success_response
 
 
@@ -59,6 +60,11 @@ class CaptureJournal:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS selected_observations (
                     node TEXT PRIMARY KEY, token TEXT NOT NULL, revision TEXT NOT NULL
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS capture_policies (
+                    token TEXT PRIMARY KEY, policy BLOB NOT NULL
                 )
             """)
 
@@ -123,7 +129,7 @@ class CaptureJournal:
             raise CaptureConflict("CAPTURE_REQUEST_CONFLICT", "Request ID already used with another revision")
         return token, json.loads(result) if result is not None else None
 
-    def _admit(self, node, actor, request_id, expected, current):
+    def _admit(self, node, actor, request_id, expected, current, policy):
         with closing(sqlite3.connect(self.directory / "requests.sqlite")) as db, db:
             db.execute("BEGIN IMMEDIATE")
             prior = self._prior(db, node, actor, request_id, expected)
@@ -140,6 +146,8 @@ class CaptureJournal:
                 "INSERT INTO captures (node, actor, request_id, observed_revision, token) VALUES (?, ?, ?, ?, ?)",
                 (node, actor, request_id, expected, token),
             )
+            if policy is not None:
+                db.execute("INSERT INTO capture_policies VALUES (?, ?)", (token, policy))
             return token, None, True
 
     def _remember(self, token, receipt):
@@ -170,7 +178,8 @@ class CaptureJournal:
             return prior[1], False
 
     def _capture_guarded(self, node, actor, request_id, expected, current, recorder):
-        token, previous, created = self._admit(node, actor, request_id, expected, current)
+        policy = recorder.policy if isinstance(recorder, _PiStillRecorder) else None
+        token, previous, created = self._admit(node, actor, request_id, expected, current, policy)
         if previous is not None:
             return previous, False
 
@@ -271,17 +280,21 @@ class CaptureJournal:
                 raise CaptureConflict("CAPTURE_WORKER_ACTIVE", "The capture worker is still active")
             with closing(sqlite3.connect(self.directory / "requests.sqlite")) as db:
                 row = db.execute(
-                    "SELECT request_id, result FROM captures WHERE node=? AND token=?",
+                    "SELECT request_id, result, policy FROM captures LEFT JOIN capture_policies USING (token) "
+                    "WHERE node=? AND token=?",
                     (node, token),
                 ).fetchone()
             if row is None:
                 raise CaptureConflict("CAPTURE_NOT_FOUND", "No capture matches the selected node and token")
-            request_id, outcome = row
+            request_id, outcome, policy = row
             if outcome is not None:
                 return json.loads(outcome)
             try:
-                return self._finish(token, self.directory / token / "observation", node, request_id)
-            except (OSError, ValueError, Image.DecompressionBombError) as error:
+                bundle = self._bundle(token)
+                if policy is not None and not bundle.exists() and not bundle.is_symlink():
+                    _publish_saved_still(bundle, node, policy)
+                return self._finish(token, bundle, node, request_id)
+            except (OSError, ValueError, KeyError, TypeError, OverflowError, Image.DecompressionBombError) as error:
                 if close_note is None:
                     raise CaptureConflict("CAPTURE_OUTCOME_UNCERTAIN", str(error)) from error
                 return self._remember(token, {
@@ -291,19 +304,45 @@ class CaptureJournal:
                 })
 
 
+def _publish_saved_still(bundle, node_id, raw_policy):
+    policy = load_object(raw_policy, "Pi capture policy")
+    if policy.get("schema") != "wanda.pi-capture-policy/v1":
+        raise ValueError("Unsupported Pi capture policy")
+    profile = policy["still_profile"]
+    image = bundle.parent / "capture.jpg"
+    sidecar = image.with_name(f"{STILL_PRIVATE_PREFIX}{image.name}.json")
+    for path in (image, sidecar):
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise ValueError("Use the original files at their retained capture paths")
+        sync_path(path)
+    sync_path(bundle.parent)
+    sync_path(bundle.parent.parent)
+    publish_pi_observation(
+        image, bundle, node_id=node_id, source=policy["source"],
+        still_profile=None if profile is None else PiStillProfile(**profile), expected_optics=policy["expected_optics"],
+    )
+
+
+class _PiStillRecorder:
+    def __init__(self, camera, source, still_profile, expected_optics):
+        self.camera = camera
+        self.still_profile = still_profile
+        self.policy = manifest_bytes({
+            "schema": "wanda.pi-capture-policy/v1", "source": source,
+            "still_profile": None if still_profile is None else asdict(still_profile), "expected_optics": expected_optics,
+        })
+
+    def __call__(self, workspace, node_id):
+        image = workspace / "capture.jpg"
+        options = {} if self.still_profile is None else {"still_profile": self.still_profile}
+        if not self.camera.capture_file_once(str(image), **options):
+            raise OSError("The node did not record a still")
+        _publish_saved_still(workspace / "observation", node_id, self.policy)
+
+
 def pi_still_recorder(camera, source, *, still_profile=None, expected_optics=None):
     """Adapt the owning Pi camera instance to the protected command service."""
-    def record(workspace, node_id):
-        image = workspace / "capture.jpg"
-        options = {} if still_profile is None else {"still_profile": still_profile}
-        if not camera.capture_file_once(str(image), **options):
-            raise OSError("The node did not record a still")
-        bundle = workspace / "observation"
-        export_pi_observation(
-            image, bundle, node_id=node_id, source=source, still_profile=still_profile, expected_optics=expected_optics,
-        )
-
-    return record
+    return _PiStillRecorder(camera, source, still_profile, expected_optics)
 
 
 def register_capture_command(app, node_id, revision, journal, recorder):

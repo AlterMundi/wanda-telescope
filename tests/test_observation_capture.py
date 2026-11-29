@@ -115,6 +115,90 @@ def test_recovers_complete_archive_after_interrupted_command_without_another_exp
     assert camera.requests == 1
 
 
+@pytest.mark.parametrize("change", (None, "jpeg", "controls"))
+def test_local_review_recovers_a_saved_pi_still_after_process_exit(tmp_path, change):
+    source = """
+import os
+from pathlib import Path
+import sys
+
+import numpy as np
+
+from camera.pi_still import PiStillProfile, save_still_evidence
+from dev_tools import export_pi_observation as exporting
+from tests.test_observation_capture import protected_app, trigger
+from web.observation_capture import pi_still_recorder
+
+class Camera:
+    def capture_file_once(self, filename, *, still_profile):
+        save_still_evidence(filename, np.zeros((8, 10, 3), dtype=np.uint8),
+                            {"ExposureTime": 82000, "AnalogueGain": 1.25},
+                            "2025-12-03T00:01:02Z", still_profile.requested_controls())
+        return True
+
+export = exporting.export_pi_observation
+def exit_before_publish(*args, **kwargs):
+    export(*args, **kwargs)
+    os._exit(77)
+
+exporting.export_pi_observation = exit_before_publish
+profile = PiStillProfile(82000, 1.25, 0, 0)
+record = pi_still_recorder(Camera(), {"kind": "simulated", "fixture_id": "admitted-fixture"}, still_profile=profile)
+trigger(protected_app(Path(sys.argv[1]), record).test_client())
+"""
+    store = tmp_path / "private"
+    worker = subprocess.run([sys.executable, "-c", source, str(store)], capture_output=True, timeout=15)
+    assert worker.returncode == 77, worker.stderr.decode()
+    journal = CaptureJournal(store)
+    pending, = journal.pending(NODE)
+    workspace = store / pending["token"]
+    jpeg = workspace / "capture.jpg"
+    sidecar = workspace / ".wanda-frame-capture.jpg.json"
+    image_digest = sha256(jpeg.read_bytes()).hexdigest()
+    capture_id = "pi-" + sha256(sidecar.read_bytes()).hexdigest()
+    bundle = workspace / "observation"
+    assert not bundle.exists()
+    unpublished, = workspace.glob(".wanda-observation-*/observation/latest.json")
+    unpublished_manifest = unpublished.read_bytes()
+
+    restarted_camera = SimulatedCamera()
+    client = protected_app(store, recorder(restarted_camera)).test_client()
+    assert client.get(receipt_url(), headers=OPERATOR).get_json()["data"]["state"] == "outcome_uncertain"
+    assert trigger(client).get_json()["code"] == "CAPTURE_OUTCOME_UNCERTAIN"
+    assert not bundle.exists()
+
+    if change == "jpeg":
+        jpeg.write_bytes(jpeg.read_bytes() + b"different")
+    elif change == "controls":
+        altered = json.loads(sidecar.read_bytes())
+        altered["requested"]["exposure_us"] += 100
+        sidecar.write_text(json.dumps(altered))
+    command = [sys.executable, "-m", "dev_tools.review_capture", str(store), "--node-id", NODE, "review", pending["token"]]
+    reviewed = subprocess.run(command, text=True, capture_output=True, timeout=15)
+    if change is not None:
+        assert reviewed.returncode == 1 and "CAPTURE_OUTCOME_UNCERTAIN" in reviewed.stderr
+        reason = "do not match the Pi frame evidence" if change == "jpeg" else "did not verify the selected capture controls"
+        assert reason in reviewed.stderr and not bundle.exists()
+        assert journal.pending(NODE) == [pending]
+        assert restarted_camera.requests == 0
+        return
+
+    assert reviewed.returncode == 0, reviewed.stderr
+    receipt = json.loads(reviewed.stdout)
+    manifest = (bundle / "latest.json").read_bytes()
+    observation = json.loads(manifest)
+    assert manifest == unpublished_manifest
+    assert receipt["capture_id"] == capture_id
+    assert receipt["observation_revision"] == sha256(manifest).hexdigest()
+    assert observation["provenance"]["fixture_id"] == "admitted-fixture"
+    assert (observation["exposure_us"], observation["analogue_gain"]) == (82000, 1.25)
+    assert sha256((bundle / observation["image"]["path"]).read_bytes()).hexdigest() == image_digest
+    assert journal.pending(NODE) == [] and journal.selected_archive(NODE) is None
+    replay = trigger(client)
+    assert replay.status_code == 200 and replay.get_json()["data"] == receipt
+    assert restarted_camera.requests == 0
+
+
 def test_concurrent_and_unverified_requests_do_not_issue_another_capture(tmp_path):
     entered, release = Event(), Event()
     calls = []

@@ -15,12 +15,12 @@ from PIL import Image
 from camera.pi_still import STILL_PRIVATE_PREFIX, parse_still_mode, positive_gain, positive_integer
 from dev_tools.check_pi_camera import MAX_LISTING_BYTES, NATIVE_ARGS, capture_inventory, select_camera
 from dev_tools.export_pi_observation import (
-    MAX_COVERAGE_BYTES, export_pi_observation, load_object, read_verified_pi_still, select_provenance, selected_coverage,
+    MAX_COVERAGE_BYTES, load_object, publish_pi_observation, read_verified_pi_still, select_provenance, selected_coverage,
 )
 from dev_tools.pi_clock import assess_clock, sample_clock
 from session.controller import SessionController
 from utils.observation import OBSERVATION_ID, manifest_bytes
-from utils.observation_files import load_archive, read_archive_file
+from utils.observation_files import read_archive_file, sync_path
 
 
 FRAME_COUNT = 2
@@ -48,14 +48,6 @@ def open_pi_camera(directory, *, camera_id=None, still_mode=None):
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
-def sync_path(path):
-    descriptor = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
 
 
 def commit_bytes(path, data):
@@ -152,22 +144,6 @@ def record_session(directory, session_id, expected_sensor, exposure_us, gain, re
                 report["issues"].append(f"Camera cleanup failed: {error}")
 
 
-def export_verified_frame(image, bundle, *, node_id, session_id, source):
-    with TemporaryDirectory(prefix=".first-light-export-", dir=bundle.parent) as folder:
-        staged = Path(folder) / "observation"
-        observation = export_pi_observation(image, staged, node_id=node_id, session_id=session_id, source=source)
-        manifest = (staged / "latest.json").read_bytes()
-        revision = sha256(manifest).hexdigest()
-        if bundle.exists():
-            load_archive(bundle, node_id, revision)
-        else:
-            for name in (observation["image"]["path"], "status.json", "latest.json", "media", "."):
-                sync_path(staged / name)
-            staged.rename(bundle)
-            sync_path(bundle.parent)
-    return observation, revision
-
-
 def verify_frames(directory, *, node_id, session_id, source, exposure_us, report, recovering=False):
     archives = directory / "observations"
     archives.mkdir(mode=0o700, exist_ok=True)
@@ -181,7 +157,7 @@ def verify_frames(directory, *, node_id, session_id, source, exposure_us, report
         try:
             if recovering:
                 validate_interrupted_still(image, sidecar, report)
-            observation, revision = export_verified_frame(image, bundle, node_id=node_id, session_id=session_id, source=source)
+            observation, revision = publish_pi_observation(image, bundle, node_id=node_id, session_id=session_id, source=source)
         except (OSError, ValueError, TypeError, OverflowError, Image.DecompressionBombError) as error:
             report["issues"].append(f"{image.name}: {error}")
             continue

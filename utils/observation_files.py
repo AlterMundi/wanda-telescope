@@ -3,7 +3,7 @@
 from hashlib import sha256
 from io import BytesIO
 import json
-from os import fstat
+import os
 from pathlib import Path
 
 from PIL import Image
@@ -15,11 +15,19 @@ from utils.observation import OBSERVATION_ID, SHA256_HEX
 MAX_MANIFEST_BYTES = 16 * 1024
 
 
+def sync_path(path):
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def read_archive_file(path, limit):
     if path.resolve(strict=True) != path or not path.is_file():
         raise ValueError("Expected a regular archive file at its selected path")
     with path.open("rb") as file:
-        size = fstat(file.fileno()).st_size
+        size = os.fstat(file.fileno()).st_size
         if size > limit:
             raise ValueError("Archive file exceeds its selected size")
         contents = file.read(size + 1)

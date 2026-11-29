@@ -564,7 +564,15 @@ python -m dev_tools.review_capture /path/to/private-journal --node-id wanda-fixe
 ```
 
 Review recovers a completed receipt when the archived manifest and image
-verify. An active worker blocks local review. After inspecting an inactive
+verify. If a Pi capture stopped before publishing its archive, review can
+build it from the original JPEG and its matching same-frame evidence using
+the capture policy committed with that admission. Preserve any exact coverage
+report referenced by that policy. Review verifies the saved controls and
+optics required by the admission and publishes a complete archive in one move.
+The recovered receipt is available to its original actor. Archive selection
+still uses the owner's explicit `select` operation.
+
+An active worker blocks local review. After inspecting an inactive
 workspace whose outcome cannot be verified, run the same review command
 with `--close-unverified "Observed local outcome"`. That records the note
 with a UTC timestamp, preserves the old request and files, and allows new

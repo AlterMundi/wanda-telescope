@@ -6,6 +6,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from PIL import Image
 
@@ -14,7 +15,7 @@ from camera.pi_still import (
 )
 from utils.horizon_samples import geometry_from_survey, projection_from_survey
 from utils.observation import OBSERVATION_ID, SHA256_HEX, manifest_bytes
-from utils.observation_files import read_archive_file
+from utils.observation_files import load_archive, read_archive_file, sync_path
 
 
 UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -289,6 +290,23 @@ def export_pi_observation(jpeg, output, *, node_id, session_id=None, source, sti
     staged_manifest.write_bytes(manifest_bytes(observation))
     staged_manifest.replace(output / "latest.json")
     return observation
+
+
+def publish_pi_observation(jpeg, bundle, *, node_id, session_id=None, source, still_profile=None, expected_optics=None):
+    """Publish a complete, verified archive directory or verify an identical existing revision."""
+    with TemporaryDirectory(prefix=".wanda-observation-", dir=bundle.parent) as folder:
+        staged = Path(folder) / "observation"
+        observation = export_pi_observation(jpeg, staged, node_id=node_id, session_id=session_id, source=source,
+                                            still_profile=still_profile, expected_optics=expected_optics)
+        revision = sha256((staged / "latest.json").read_bytes()).hexdigest()
+        if bundle.exists():
+            load_archive(bundle, node_id, revision)
+        else:
+            for name in (observation["image"]["path"], "status.json", "latest.json", "media", "."):
+                sync_path(staged / name)
+            staged.rename(bundle)
+            sync_path(bundle.parent)
+    return observation, revision
 
 
 def main():
