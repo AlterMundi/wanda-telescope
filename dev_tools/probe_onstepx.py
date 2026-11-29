@@ -165,6 +165,7 @@ def read_controller(port, *, timeout, simulated=False, stationary_axes=False, co
         raise ProbeError("Invalid firmware version reply")
     pinmap = _query(port, b":GVH#", timeout)
     raw_status = _query(port, b":GU#", timeout)
+    status_started = datetime.now(timezone.utc) if status_bracket else None
     mount = decode_mount_status(raw_status)
     stationary = stationary_axes or configuration
     if stationary and not stationary_gem_status(raw_status):
@@ -176,13 +177,14 @@ def read_controller(port, *, timeout, simulated=False, stationary_axes=False, co
 
     if configuration and settings != _read_settings(port, timeout, raw_status):
         raise ProbeError("Controller configuration changed during readback")
-    if stationary:
-        after = _instrument_axes(port, timeout)
+    after = _instrument_axes(port, timeout) if stationary else None
+    if stationary or status_bracket:
+        status_ended = datetime.now(timezone.utc) if status_bracket else None
         closing_status = _query(port, b":GU#", timeout)
-        if before != after or closing_status != raw_status:
+        if stationary and (before != after or closing_status != raw_status):
             raise ProbeError("Controller axes or state changed during the stationary sample")
-    elif status_bracket and _query(port, b":GU#", timeout) != raw_status:
-        raise ProbeError("Controller state changed during the coordinate sample")
+        if closing_status != raw_status:
+            raise ProbeError("Controller state changed during the coordinate sample")
 
     result = {
         "schema": "wanda.onstepx-readback/v1",
@@ -201,6 +203,7 @@ def read_controller(port, *, timeout, simulated=False, stationary_axes=False, co
         result["read_started_at_utc"] = read_started.isoformat().replace("+00:00", "Z")
     if status_bracket:
         result["status_bracket"] = True
+        result["status_interval_utc"] = [moment.isoformat().replace("+00:00", "Z") for moment in (status_started, status_ended)]
     return result
 
 

@@ -119,8 +119,9 @@ python -m dev_tools.probe_onstepx "$SERIAL_DEVICE" --baud "$SERIAL_BAUD" \
 
 The probe reads packed status before and after the reported RA and DEC, and
 writes the result only when that status agrees. RA and DEC are sequential
-controller replies. Independently check the mechanical position and
-pointing when qualifying a move. A failed refresh leaves the preceding
+controller replies. The interval `status_interval_utc` starts after the
+opening reply and ends before the closing query. Independently check the
+mechanical position and pointing when qualifying a move. A failed refresh leaves the preceding
 sample with its original timestamps. Follow the owning node's
 [readback binding](OBSERVATION_CONTRACT.md#read-the-mount-through-the-existing-node-grant)
 to select the assembly, firmware and maximum age. Use `--simulated`
@@ -693,6 +694,50 @@ the report for a failed or inconclusive series. Exit 1 identifies
 inconsistent or mismatched evidence. The reducer is offline and measures
 the selected series. Powered interlocks, tracking and remote command
 authorization have their own acceptance tests.
+
+#### Verify the mechanical sidereal rate and exposure timing
+
+With the mount locally supervised on one qualified pier side, record
+home-relative RA and DEC angles independently of the controller. Coordinate
+the angle recorder and the node on the same UTC timebase. Collect at least
+three distinct OnStepX `--output` snapshots over the run. Keep each snapshot
+under a distinct filename. Associate one independent measurement with each
+snapshot. Its timestamp and uncertainty must fit inside the interval
+between the two agreeing packed status readings.
+[OnStepX packed status](https://github.com/hjd1964/OnStepX/blob/dcf7e002a80c9b0fd522f506281e45f0152369b5/docs/COMMAND_REFERENCE.md#gu-status-characters)
+
+Use a private `wanda.mount-tracking-rate-trial/v1` JSON file.
+
+| Fields | Recorded values |
+| --- | --- |
+| `schema`, `node_id`, `assembly_id`, `provenance`, `pier_side` | Selected node and assembly, `physical` or `simulated`, and `east` or `west`. |
+| `travel_report`, `travel_report_sha256` | Path and digest of the exact passing travel screen for this assembly. |
+| `ra_tracking_sign` | Expected mechanical RA direction, +1 or −1, established for the selected hemisphere and axis wiring. |
+| `angle_measurement`, `angle_uncertainty_deg`, `time_uncertainty_s` | Description of the independent readout, per-axis angular bounds under `ra` and `dec`, and the absolute timestamp error including synchronization error. |
+| `speed_cap_source`, `speed_cap_deg_s` | Independent speed bound covering the complete maneuver, with `ra` and `dec` within the screened rates. |
+| `min_duration_s`, `max_gap_s`, `max_ra_rate_error_arcsec_s`, `max_dec_excursion_arcsec` | Selected span, sampling and mechanical error budgets. |
+| `samples` | Ordered items with `readback` path, `sha256`, `measured_at_utc`, and independent `mechanical_deg` for both axes. |
+| `exposures` | Optional items with `bundle` and `manifest_sha256` for the selected WANDA exposures. |
+
+```sh
+python -m mount.tracking_rate "$TRACKING_TRIAL" > "$TRACKING_REPORT"
+```
+
+The report checks for the tracking flag, the selected GEM pier side, an
+unparked state, and the absence of a reported fault, GoTo, homing, guiding,
+tracking-model compensation or alternate tracking rate at the selected
+samples. It preserves the raw flags. Independent angles give the signed
+mean RA rate and its uncertainty interval, and the largest observed DEC
+excursion with measurement uncertainty. The same speed bound used in the
+slew-path check constrains travel between samples. Exact camera records
+identify selected exposures that fit entirely between the outer
+measurements after allowing for timestamp uncertainty. Physical frames
+require same-frame libcamera exposure and UTC start.
+
+Exit 0 means the measurements meet the selected checks. Exit 2 preserves a
+failed or inconclusive run, and exit 1 indicates invalid evidence. The state
+checks cover the sampled intervals. Evaluate sky drift and in-exposure
+elongation with the separate image-based tests below.
 
 #### Separate tracking drift from the fundamental drive error
 

@@ -117,7 +117,8 @@ def test_snapshot_brackets_tracking_status_without_a_control_command():
     result = read_controller(port, timeout=1, simulated=True, status_bracket=True)
     assert port.sent == [*REPLIES, b":GU#"]
     assert result["mount"]["tracking"] is True and result["status_bracket"] is True
-    assert result["read_started_at_utc"] <= result["read_at_utc"]
+    opened, closed = result["status_interval_utc"]
+    assert result["read_started_at_utc"] <= opened <= closed <= result["read_at_utc"]
     port = TestPort({**tracking, b":GU#": deque((tracking[b":GU#"], STATIONARY_REPLIES[b":GU#"]))})
     with pytest.raises(ProbeError, match="state changed during the coordinate sample"):
         read_controller(port, timeout=1, status_bracket=True)
