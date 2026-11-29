@@ -734,9 +734,14 @@ The window reserves room for both axes to move at the screened speed caps
 during feedback age, the next monitor interval and the stop budget. It rejects
 stale data, changes in pier side, a missing reference, open interlocks and
 insufficient travel margin. At expiry or a detected fault, the fixture asks
-the controller to stop. If the controller cannot report idle, the fixture
-calls the separate inhibit and records its confirmation separately. A new
-command requires local home recovery after an automatic stop. Run
+the controller to stop. After the idle reply, the independent feedback must
+provide a fresh timestamped observation that both axes are at rest. A separate
+`read_rest_sample` can supply this observation using the same monotonic clock.
+A moving, stale or missing observation triggers the separate inhibit even
+when the controller reports idle. The stop event records whether the
+controller reported idle, whether independent feedback confirmed rest and
+whether the inhibit was confirmed. A new command requires local home recovery
+after an automatic or unverified stop. Run
 `python -m pytest -q tests/test_onstepx_tracking_window.py` for the rehearsal.
 
 The fixture can also use a `WatchdogLink` instead of the in-process `inhibit`
@@ -745,9 +750,9 @@ WANDA fixture and the other to a separate process running `run_watchdog`.
 Give that process the emulated inhibit output, a maximum keepalive gap and an
 absolute run limit. GoTo and tracking require its arm acknowledgement before
 WANDA sends motion. Successful local feedback checks keep the lease open
-until the absolute limit. A verified idle readback ends the lease. Connection
-loss, a missed keepalive or an unverified stop cause the watchdog owner to
-record its own inhibit outcome.
+until the absolute limit. Controller idle and fresh independent rest together
+end the lease. Connection loss, a missed keepalive or an unverified stop
+cause the watchdog owner to record its own inhibit outcome.
 
 Run `python -m pytest -q tests/test_motion_watchdog.py` to exercise actual
 process exit and a suspended process during both GoTo and tracking, plus

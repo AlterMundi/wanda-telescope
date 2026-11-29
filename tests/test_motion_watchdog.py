@@ -142,6 +142,65 @@ def test_bridge_disconnection_before_admission_cannot_start_motion(tmp_path, sel
         assert mount.command_status(NODE_ID, ACTOR, "missing-watchdog") is None and not window.active
 
 
+@pytest.mark.parametrize(("ending", "expect_cut"), [
+    ("independently_still", False), ("still_moving", True), ("stale_rest", True), ("automatic_stop", True),
+])
+def test_watchdog_requires_new_independent_rest_even_when_controller_reports_idle(tmp_path, selection, ending, expect_cut):
+    raw = manifest_bytes(review_bench(tmp_path, selection))
+    clock, port = BenchClock(), FixturePort()
+    window = guarded(raw, clock)
+    output = tmp_path / "inhibit.json"
+    owner, reader = socket.socketpair()
+    with owner, reader:
+        watcher = subprocess.Popen([sys.executable, "-c", WATCHDOG_PROCESS, str(reader.fileno()), str(output)],
+                                   pass_fds=(reader.fileno(),), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        reader.close()
+        try:
+            with closing(JournaledOnStepXFixture(
+                OnStepXMotion(port, FIRMWARE, timeout=0.05), tmp_path / "journal", node_id=NODE_ID,
+                targets={"fixed-field": replace(TARGET, pier_side="east")},
+                bench_revision=window.bench_revision, permit=lambda *_: True,
+                tracking=window, watchdog=WatchdogLink(owner, timeout_s=0.45),
+            )) as mount:
+                mount.confirm_local_home(lambda _: True)
+                mount.command(ACTOR, command(mount, "track-before-stop", "track"))
+                if ending == "automatic_stop":
+                    clock.step(0.2, limits_clear=False, at_rest=False)
+                    mount.poll_motion()
+                    reason = "TRACKING_INTERLOCK_OPEN"
+                else:
+                    if ending == "stale_rest":
+                        clock.now += 0.2
+                    else:
+                        clock.step(0.2, at_rest=not expect_cut)
+                    request = command(mount, "operator-stop", "stop")
+                    ack, created = mount.command(ACTOR, request)
+                    assert created and ack["wire_ack"]["controller_idle_reported"]
+                    assert mount.command(ACTOR, request) == (ack, False)
+                    reason = "TRACKING_STOP_UNVERIFIED"
+                status = mount.status()
+                assert not status["tracking_window_active"] and port.sent.count(b":Td#") == 1
+                if expect_cut:
+                    assert status["recovery_required"] and status["tracking_event"] == {
+                        "reason": reason, "controller_idle_reported": True, "independent_rest_confirmed": False,
+                        "inhibit_confirmed": None, "watchdog_idle_acknowledged": None,
+                    }
+                else:
+                    assert not status["recovery_required"] and status["tracking_event"] is None
+            owner.close()
+            _, stderr = watcher.communicate(timeout=4)
+            assert watcher.returncode == 0, stderr.decode()
+            if expect_cut:
+                cut = json.loads(output.read_bytes())
+                assert cut["reason"] == "owner_stop_unverified" and cut["who"] == watcher.pid
+            else:
+                assert not output.exists()
+        finally:
+            if watcher.poll() is None:
+                watcher.kill()
+            watcher.communicate(timeout=3)
+
+
 @pytest.mark.parametrize(("ending", "expected"), [("hard_limit", "run_limit"),
                                                  ("verified_idle", None), ("unknown_stop", "owner_stop_unverified")])
 def test_watchdog_lease_has_a_hard_limit_and_distinguishes_stop_confirmations(ending, expected):

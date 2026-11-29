@@ -74,22 +74,31 @@ class JournaledOnStepXFixture:
         self._tracking.cancel()
         self._active_motion = None
 
-    def _record_guard_stop(self, reason, idle):
+    def _finish_guard_stop(self, idle, *, reason=None):
         operation = self._active_motion
+        prefix = self._motion_prefix()
+        rest = idle and self._tracking.confirm_rest()
         self._clear_window()
         inhibited = None
         watchdog_idle = None
+        if not rest and reason is None:
+            reason = f"{prefix}_STOP_UNVERIFIED"
         if self._watchdog is not None:
-            if idle:
+            if rest:
                 watchdog_idle = self._watchdog.confirm_idle()
+                if not watchdog_idle and reason is None:
+                    reason = f"{prefix}_WATCHDOG_UNAVAILABLE"
             else:
                 self._watchdog.trip()
-        elif not idle:
+        elif not rest:
             try:
                 inhibited = self._inhibit(reason) is True
             except Exception:
                 inhibited = False
-        event = {"reason": reason, "controller_idle_reported": idle, "inhibit_confirmed": inhibited}
+        if reason is None:
+            return
+        event = {"reason": reason, "controller_idle_reported": idle, "independent_rest_confirmed": rest,
+                 "inhibit_confirmed": inhibited}
         if self._watchdog is not None:
             event["watchdog_idle_acknowledged"] = watchdog_idle
         self._motion_events[operation] = event
@@ -99,10 +108,10 @@ class JournaledOnStepXFixture:
         try:
             ack = self._controller.stop()
         except ControllerUncertain:
-            self._record_guard_stop(reason, False)
+            self._finish_guard_stop(False, reason=reason)
         else:
             self._last_readback = ack["controller_status"]
-            self._record_guard_stop(reason, ack["controller_idle_reported"])
+            self._finish_guard_stop(ack["controller_idle_reported"], reason=reason)
 
     def poll_motion(self):
         """Tick the local GoTo or tracking monitor independently of the HTTP caller."""
@@ -227,13 +236,7 @@ class JournaledOnStepXFixture:
             try:
                 ack = self._apply(command, target)
                 if operation == "stop" and self._active_motion is not None:
-                    prefix = self._motion_prefix()
-                    if ack["controller_idle_reported"]:
-                        self._clear_window()
-                        if self._watchdog is not None and not self._watchdog.confirm_idle():
-                            self._fence(f"{prefix}_WATCHDOG_UNAVAILABLE")
-                    else:
-                        self._record_guard_stop(f"{prefix}_STOP_UNVERIFIED", False)
+                    self._finish_guard_stop(ack["controller_idle_reported"])
                 self._last_readback = ack["controller_status"]
                 self._revision += 1
                 receipt = {

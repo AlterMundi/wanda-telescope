@@ -23,18 +23,23 @@ from web.observation_access import ObservationAccess
 class BenchClock:
     def __init__(self):
         self.now = 0
-        self.reading = TrackingSample(0, "east", AxisPose(0, 0), True, True, True)
+        self.reading = TrackingSample(0, "east", AxisPose(0, 0), True, True, True, at_rest=True)
 
     def step(self, seconds, **sample):
         self.now += seconds
         self.reading = replace(self.reading, sampled_at=self.now, **sample)
+
+    def read_rest_sample(self):
+        if self.reading.sampled_at == self.now:
+            self.step(0.000_001)
+        return self.reading
 
 
 def guarded(bench, clock):
     return TrackingWindow(
         bench, read_sample=lambda: clock.reading, clock=lambda: clock.now,
         duration_s=3, max_sample_age_s=0.5, max_check_gap_s=0.5, max_stop_s=1.5,
-        uncertainty_deg={"ra": 0.1, "dec": 0.1},
+        uncertainty_deg={"ra": 0.1, "dec": 0.1}, read_rest_sample=clock.read_rest_sample,
     )
 
 
@@ -111,11 +116,14 @@ def test_local_tick_stops_without_http_and_requires_local_recovery(mounted, fail
         clock.step(0.25, **feedback)
         mount.poll_tracking()
     status = mount.status()
-    assert status["tracking_event"] == {"reason": reason, "controller_idle_reported": True, "inhibit_confirmed": None}
+    rest = failure != "stale"
+    assert status["tracking_event"] == {"reason": reason, "controller_idle_reported": True,
+                                        "independent_rest_confirmed": rest, "inhibit_confirmed": None if rest else True}
     assert not status["tracking_window_active"] and status["recovery_required"]
     assert mount.command(ACTOR, request) == (ack, False)
     rejected(mount, command(mount, "blocked-new-start", "track"), "MOTION_RECOVERY_REQUIRED")
-    assert port.sent.count(b":Te#") == port.sent.count(b":Td#") == 1 and cuts == []
+    assert port.sent.count(b":Te#") == port.sent.count(b":Td#") == 1
+    assert cuts == ([] if rest else [reason])
 
 
 def test_lost_serial_stop_triggers_independent_inhibit_once(mounted):
@@ -126,7 +134,8 @@ def test_lost_serial_stop_triggers_independent_inhibit_once(mounted):
     mount.poll_tracking()
     status = mount.status()
     assert status["tracking_event"] == {
-        "reason": "TRACKING_INTERLOCK_OPEN", "controller_idle_reported": False, "inhibit_confirmed": True,
+        "reason": "TRACKING_INTERLOCK_OPEN", "controller_idle_reported": False,
+        "independent_rest_confirmed": False, "inhibit_confirmed": True,
     }
     mount.poll_tracking()
     assert cuts == ["TRACKING_INTERLOCK_OPEN"] and port.sent.count(b":Td#") == 1

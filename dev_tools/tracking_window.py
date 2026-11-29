@@ -19,18 +19,20 @@ class TrackingSample:
     reference_valid: bool
     limits_clear: bool
     inhibit_ready: bool
+    at_rest: bool = False
 
 
 class TrackingWindow:
     """Guard one simulator motion run without extending it on HTTP activity."""
 
     def __init__(self, bench, *, read_sample, clock, duration_s, max_sample_age_s,
-                 max_check_gap_s, max_stop_s, uncertainty_deg):
+                 max_check_gap_s, max_stop_s, uncertainty_deg, read_rest_sample=None):
         report = load_object(bench, "Tracking bench report")
         if (report.get("schema") != "wanda.mount-bench-review/v1" or report.get("input_provenance") != "simulated"
                 or report.get("bench_review_pass") is not True):
             raise ValueError("Select passing simulated bench evidence")
-        if (not callable(read_sample) or not callable(clock) or any(
+        if (not callable(read_sample) or not callable(clock)
+                or (read_rest_sample is not None and not callable(read_rest_sample)) or any(
             not finite_number(value) or value <= 0 for value in (duration_s, max_sample_age_s, max_check_gap_s, max_stop_s)
         )):
             raise ValueError("Select finite positive tracking, sample, check and stop times")
@@ -59,6 +61,7 @@ class TrackingWindow:
             "max_stop_s": max_stop_s, "uncertainty_deg": uncertainty,
         }
         self._sample = read_sample
+        self._rest_sample = read_sample if read_rest_sample is None else read_rest_sample
         self._clock = clock
         self.cancel()
 
@@ -116,3 +119,19 @@ class TrackingWindow:
         self._checked_at = now
         fault = self._feedback_fault(now, self._side)
         return f"{event_prefix}_{fault}" if fault else None
+
+    def confirm_rest(self):
+        """Require a new independent rest observation after controller idle readback."""
+        try:
+            after_readback = self._clock()
+            sample = self._rest_sample()
+            observed_at = self._clock()
+        except Exception:
+            return False
+        return (
+            self.active and type(sample) is TrackingSample and sample.at_rest is True
+            and type(sample.pose) is AxisPose and finite_number(sample.pose.ra_deg) and finite_number(sample.pose.dec_deg)
+            and all(map(finite_number, (after_readback, sample.sampled_at, observed_at)))
+            and after_readback < sample.sampled_at <= observed_at
+            and observed_at - after_readback <= self._settings["max_sample_age_s"]
+        )
