@@ -1,0 +1,13 @@
+{
+  "camera_ready": false,
+  "latest_capture_id": "wanda-utc-fixture-01-000002",
+  "mode": "fixture",
+  "node_id": "wanda-utc-fixture-01",
+  "schema": "wanda.node-status/v1",
+  "session": {
+    "completed_images": 2,
+    "id": "fixed-night-utc-baseline",
+    "state": "completed",
+    "total_images": 2
+  }
+}

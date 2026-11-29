@@ -24,6 +24,7 @@ from web.observation_capture import CAPTURE_AVAILABILITY_PATH, CAPTURE_PATH, Cap
 
 SESSION = "r" * 43
 ROOT = "https://wanda.example/api/observatory/v1"
+PRECISE_UTC_BUNDLE = BUNDLE.with_name("fixed-night-precise-utc-v1")
 
 
 @pytest.fixture
@@ -292,6 +293,30 @@ def test_holodeck_projection_and_original_jpeg_must_match_the_same_observation(c
     shared["horizon_samples"]["zenith_xy_px"][0] = False
     with pytest.raises(ValueError, match="Holodeck projection differs"):
         compare(observation, selected["revision"], {**projection, "orientation": shared}, original)
+
+
+def test_precise_fixture_requires_the_original_utc_string_in_the_room(connect):
+    _, selected, _ = connect(PRECISE_UTC_BUNDLE)
+    archive = delivery.read_verified_archive(delivery.ArchiveReader(ROOT, SESSION), **selected)
+    observation, revision = archive.observation, selected["revision"]
+    status = json.loads((PRECISE_UTC_BUNDLE / "status.json").read_bytes())
+    assert (status["node_id"], status["latest_capture_id"]) == (observation["node_id"], observation["capture_id"])
+    assert archive.jpeg == (BUNDLE / "media/wanda-fixture-01-000002.jpg").read_bytes()
+    image = observation["image"]
+    captured_at = "2025-11-28T03:00:01.100567Z"
+    assert observation["completed_at_utc"] == captured_at
+    projection = {
+        "nodeId": observation["node_id"], "captureId": observation["capture_id"], "revision": revision,
+        "simulated": True, "clock": observation["provenance"]["clock"], "capturedAt": captured_at,
+        "exposureUs": observation["exposure_us"], "analogueGain": observation["analogue_gain"],
+        "width": image["width_px"], "height": image["height_px"], "sha256": image["sha256"],
+        "orientation": observation["orientation"], "phase": "latest",
+    }
+    compare = delivery.verify_holodeck_projection
+    assert compare(observation, revision, projection, archive.jpeg)["projection_verified"]
+    for timestamp in ("2025-11-28T03:00:01.100Z", "2025-11-28T03:00:01.100567+00:00"):
+        with pytest.raises(ValueError, match="does not preserve the original UTC timestamp"):
+            compare(observation, revision, {**projection, "capturedAt": timestamp}, archive.jpeg)
 
 
 @pytest.mark.parametrize(("case", "error"), [

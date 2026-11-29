@@ -306,7 +306,9 @@ def verify_holodeck_projection(observation, revision, projection, original):
         "exposureUs": observation["exposure_us"], "analogueGain": observation["analogue_gain"],
         "width": image["width_px"], "height": image["height_px"], "sha256": image["sha256"],
     }
-    if utc(projection["capturedAt"]) != utc(observation["completed_at_utc"]):
+    completed_at = observation["completed_at_utc"]
+    utc(completed_at)
+    if projection.get("capturedAt") != completed_at:
         raise ValueError("The Holodeck completion time does not preserve the original UTC timestamp")
     if (
         projection["phase"] not in ("latest", "offline")

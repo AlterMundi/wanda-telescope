@@ -410,8 +410,14 @@ python -m dev_tools.verify_observation_delivery "$WANDA_ARCHIVE_HTTPS" \
 Both forms compare the selected capture and revision, UTC completion,
 exposure and gain, orientation, simulation flag and clock, dimensions and
 exact JPEG digest. Keep the original `completed_at_utc` value as `capturedAt`
-in the room projection. A JavaScript `Date` round-trip drops precision when
-the Pi records microseconds. For the offline form, verify the room's access behavior
+in the room projection, including every fractional digit and the UTC suffix.
+A JavaScript `Date` round-trip drops precision when the Pi records microseconds.
+The [fixed-night-precise-utc-v1 bundle](../fixtures/observations/fixed-night-precise-utc-v1/)
+is an archived simulation with the original synthetic sky JPEG. Its capture
+`wanda-utc-fixture-01-000002` must appear as `2025-11-28T03:00:01.100567Z` in the
+room projection. Select the bundle by the SHA-256 of its exact `latest.json`
+at the reviewed Git revision. It contains one still and session status.
+For the offline form, verify the room's access behavior
 when collecting the projection and JPEG. The current Holodeck fixture can
 exercise both forms with simulated data. A physical run requires the room's
 authorized receiving adapter and the admitted Pi observation.
