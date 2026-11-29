@@ -15,7 +15,7 @@ from tests.test_motion_journal import ACTOR, command
 from tests.test_mount_axis_calibration import trial as calibration_inputs
 from tests.test_mount_bench_review import selection
 from tests.test_onstepx_command_fixture import FixturePort, HOME
-from tests.test_onstepx_motion import FIRMWARE, TARGET
+from tests.test_onstepx_motion import FIRMWARE, TARGET, TRACKING
 from utils.observation import manifest_bytes
 from web.observation_access import ObservationAccess
 
@@ -44,6 +44,7 @@ def mounted(tmp_path, selection):
     clock = BenchClock()
     guard = guarded(bench, clock)
     port = FixturePort()
+    port.responses[b":MD#"] = b"0"
     cuts = []
 
     def inhibit(reason):
@@ -52,7 +53,8 @@ def mounted(tmp_path, selection):
 
     controller = OnStepXMotion(port, FIRMWARE, timeout=0.05)
     with closing(JournaledOnStepXFixture(
-        controller, tmp_path / "journal", node_id=NODE_ID, targets={"fixed-field": TARGET},
+        controller, tmp_path / "journal", node_id=NODE_ID,
+        targets={"fixed-field": replace(TARGET, pier_side="east"), "across-pier": TARGET},
         bench_revision=guard.bench_revision, permit=lambda *_: True, tracking=guard, inhibit=inhibit,
     )) as mount:
         mount.confirm_local_home(lambda _: True)
@@ -143,7 +145,29 @@ def test_lost_tracking_start_preserves_the_uncertain_admission_and_inhibits(moun
     assert outcome["state"] == "outcome_uncertain" and outcome["receipt"] is None
 
 
-def test_http_tracking_permission_does_not_extend_the_local_window(tmp_path, mounted, monkeypatch):
+def test_guarded_goto_rejects_meridian_flip_and_preserves_uncertain_wire_outcome(mounted):
+    mount, _, port, cuts = mounted
+    port.responses[b":MD#"] = b"1"
+    rejected(mount, command(mount, "flip", "slew", target={"id": "across-pier"}), "MOTION_REFUSED")
+    assert b":MS#" not in port.sent and cuts == []
+    assert mount.command_status(NODE_ID, ACTOR, "flip") is None
+
+    port.responses[b":MD#"] = b"0"
+    port.responses[b":MS#"] = b""
+    request = command(mount, "one-lost-goto", "slew", target={"id": "fixed-field"})
+    for _ in range(2):
+        rejected(mount, request, "MOTION_OUTCOME_UNCERTAIN")
+    assert cuts == ["MOTION_OUTCOME_UNCERTAIN"] and port.sent.count(b":MS#") == 1
+    outcome = mount.command_status(NODE_ID, ACTOR, request["operation_id"])
+    assert outcome["state"] == "outcome_uncertain" and outcome["receipt"] is None
+    assert mount.status()["slew_event"]["inhibit_confirmed"] is True
+
+
+@pytest.mark.parametrize(("operation", "state_key", "prefix", "wire"), [
+    ("track", "tracking", "TRACKING", b":Te#"), ("slew", "slew", "SLEW", b":MS#"),
+])
+def test_http_permission_does_not_extend_the_local_motion_window(tmp_path, mounted, monkeypatch,
+                                                                operation, state_key, prefix, wire):
     monkeypatch.setattr(config, "LOCAL_MODE", True)
     monkeypatch.setenv("MOCK_MOUNT", "1")
     mount, clock, port, cuts = mounted
@@ -157,17 +181,23 @@ def test_http_tracking_permission_does_not_extend_the_local_window(tmp_path, mou
     wanda, app = create_fixture(captures, authorize=authorize, motion=mount)
     client = app.test_client()
     actor, reader = ({"X-Fixture-Actor": name} for name in (ACTOR, "reader"))
-    start = command(mount, "http-tracking-window", "track")
+    fields = {"target": {"id": "fixed-field"}} if operation == "slew" else {}
+    start = command(mount, "http-motion-window", operation, **fields)
     try:
         assert client.post(MOUNT_COMMANDS, json=start, headers=reader).status_code == 403
         assert client.post(MOUNT_COMMANDS, json=start, headers=actor).status_code == 201
+        if operation == "slew":
+            # The simulated first GoTo can cease slewing and continue tracking.
+            port.responses[b":GU#"] = TRACKING
         for _ in range(12):
             assert client.post(MOUNT_COMMANDS, json=start, headers=actor).status_code == 200
             clock.step(0.25)
-            mount.poll_tracking()
+            mount.poll_motion()
         status = client.get(MOUNT_STATUS, headers=reader).get_json()["data"]
-        assert status["tracking_event"]["reason"] == "TRACKING_WINDOW_EXPIRED"
-        assert port.sent.count(b":Te#") == port.sent.count(b":Td#") == 1 and not cuts
+        assert status[f"{state_key}_event"]["reason"] == f"{prefix}_WINDOW_EXPIRED"
+        assert status[f"{state_key}_window_active"] is False
+        assert status["controller_status"]["tracking"] is False
+        assert port.sent.count(wire) == port.sent.count(b":Td#") == 1 and not cuts
         port.responses[b":GU#"] = HOME
         mount.confirm_local_home(lambda _: True)
         new_start = command(mount, "new-local-recovery-start", "track")

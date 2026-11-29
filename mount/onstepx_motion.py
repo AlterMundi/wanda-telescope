@@ -131,9 +131,10 @@ class OnStepXMotion:
             if float(offset) != 0:
                 raise ControllerRefused("The selected motion requires zero custom tracking offsets")
 
-    def goto(self, target, *, permits):
+    def goto(self, target, *, permits, final_permit=None):
         """Submit one ready, owner-approved path and retain the wire acknowledgement."""
-        if not isinstance(target, GoToTarget) or not callable(permits):
+        if (not isinstance(target, GoToTarget) or not callable(permits)
+                or (final_permit is not None and not callable(final_permit))):
             raise ValueError("Supply an exact target and an operation-specific local permit")
         with self._exchange():
             before = self._ready()
@@ -150,6 +151,8 @@ class OnStepXMotion:
             if self._ready() != before:
                 raise ControllerRefused("The controller state changed while selecting the path")
             self._check_tracking_offsets()
+            if final_permit is not None and final_permit(target, before["pier_side"]) is not True:
+                raise ControllerRefused("The GoTo path exceeded the current independent motion window")
             code = self._digit(b":MS#", b"0123456789")
             if code != "0":
                 raise ControllerUncertain(f"GoTo returned code {code}; verify the hardware state locally")

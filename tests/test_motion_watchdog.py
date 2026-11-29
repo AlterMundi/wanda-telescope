@@ -1,4 +1,5 @@
 from contextlib import closing
+from dataclasses import replace
 import json
 from select import select
 import signal
@@ -44,6 +45,7 @@ with socket(fileno=int(sys.argv[1])) as channel:
 
 
 OWNER_PROCESS = """
+from dataclasses import replace
 import json
 from pathlib import Path
 from socket import socket
@@ -62,21 +64,27 @@ from tests.test_onstepx_tracking_window import BenchClock, guarded
 root = Path(sys.argv[2])
 channel = socket(fileno=int(sys.argv[1]))
 port = FixturePort()
+port.responses[b':MD#'] = b'0'
 guard = guarded((root / 'bench.json').read_bytes(), BenchClock())
 mount = JournaledOnStepXFixture(OnStepXMotion(port, FIRMWARE, timeout=0.05), root / 'journal',
-    node_id=NODE_ID, targets={'fixed-field': TARGET}, bench_revision=guard.bench_revision, permit=lambda *_: True,
+    node_id=NODE_ID, targets={'fixed-field': replace(TARGET, pier_side='east')},
+    bench_revision=guard.bench_revision, permit=lambda *_: True,
     tracking=guard, watchdog=WatchdogLink(channel, timeout_s=0.25))
 mount.confirm_local_home(lambda _: True)
-ack, created = mount.command(ACTOR, command(mount, 'guarded-start', 'track'))
-assert created and ack['wire_ack']['controller_status']['tracking'] and port.sent.count(b':Te#') == 1
-print(json.dumps({'controller_tracking': True, 'at': monotonic()}), flush=True)
+operation = sys.argv[3]
+fields = {'target': {'id': 'fixed-field'}} if operation == 'slew' else {}
+ack, created = mount.command(ACTOR, command(mount, 'guarded-start', operation, **fields))
+status_key, wire = ('goto_active', b':MS#') if operation == 'slew' else ('tracking', b':Te#')
+assert created and ack['wire_ack']['controller_status'][status_key] and port.sent.count(wire) == 1
+print(json.dumps({'controller_motion': operation, 'at': monotonic()}), flush=True)
 sleep(15)
 """
 
 
 @pytest.mark.parametrize(("interruption", "expected"), [(signal.SIGKILL, "owner_disconnected"),
                                                             (signal.SIGSTOP, "keepalive_timeout")])
-def test_independent_process_cuts_an_admitted_serial_tracking_run(tmp_path, selection, interruption, expected):
+@pytest.mark.parametrize("operation", ["track", "slew"])
+def test_independent_process_cuts_admitted_serial_motion(tmp_path, selection, interruption, expected, operation):
     (tmp_path / "bench.json").write_bytes(manifest_bytes(review_bench(tmp_path, selection)))
     output = tmp_path / "inhibit.json"
     control, reader = socket.socketpair()
@@ -85,15 +93,15 @@ def test_independent_process_cuts_an_admitted_serial_tracking_run(tmp_path, sele
                                    pass_fds=(reader.fileno(),), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         reader.close()
         try:
-            owner = subprocess.Popen([sys.executable, "-c", OWNER_PROCESS, str(control.fileno()), str(tmp_path)],
+            owner = subprocess.Popen([sys.executable, "-c", OWNER_PROCESS, str(control.fileno()), str(tmp_path), operation],
                                      pass_fds=(control.fileno(),), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             control.close()
             try:
-                assert select([owner.stdout], [], [], 6)[0], "WANDA did not acknowledge the emulated tracking command"
+                assert select([owner.stdout], [], [], 6)[0], "WANDA did not acknowledge the emulated motion command"
                 ready_line = owner.stdout.readline()
                 assert ready_line, owner.communicate(timeout=2)[1].decode()
                 observed = json.loads(ready_line)
-                assert observed["controller_tracking"]
+                assert observed["controller_motion"] == operation
                 owner.send_signal(interruption)
                 _, stderr = watcher.communicate(timeout=5)
                 assert watcher.returncode == 0, stderr.decode()
@@ -112,21 +120,25 @@ def test_independent_process_cuts_an_admitted_serial_tracking_run(tmp_path, sele
             watcher.communicate(timeout=3)
 
 
-def test_bridge_disconnection_before_admission_cannot_start_tracking(tmp_path, selection):
+@pytest.mark.parametrize(("operation", "wire"), [("track", b":Te#"), ("slew", b":MS#")])
+def test_bridge_disconnection_before_admission_cannot_start_motion(tmp_path, selection, operation, wire):
     raw = manifest_bytes(review_bench(tmp_path, selection))
     window, port = guarded(raw, BenchClock()), FixturePort()
+    port.responses[b":MD#"] = b"0"
     owner, receiver = socket.socketpair()
     receiver.close()
     with owner, closing(JournaledOnStepXFixture(
         OnStepXMotion(port, FIRMWARE, timeout=0.05), tmp_path / "journal", node_id=NODE_ID,
-        targets={"fixed-field": TARGET}, bench_revision=window.bench_revision, permit=lambda *_: True,
+        targets={"fixed-field": replace(TARGET, pier_side="east")},
+        bench_revision=window.bench_revision, permit=lambda *_: True,
         tracking=window, watchdog=WatchdogLink(owner, timeout_s=0.1),
     )) as mount:
         mount.confirm_local_home(lambda _: True)
-        request = command(mount, "missing-watchdog", "track")
+        fields = {"target": {"id": "fixed-field"}} if operation == "slew" else {}
+        request = command(mount, "missing-watchdog", operation, **fields)
         with pytest.raises(MotionConflict) as refused:
             mount.command(ACTOR, request)
-        assert refused.value.code == "MOTION_REFUSED" and b":Te#" not in port.sent
+        assert refused.value.code == "MOTION_REFUSED" and wire not in port.sent
         assert mount.command_status(NODE_ID, ACTOR, "missing-watchdog") is None and not window.active
 
 

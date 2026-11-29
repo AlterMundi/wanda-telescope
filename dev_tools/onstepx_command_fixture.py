@@ -45,11 +45,12 @@ class JournaledOnStepXFixture:
         self._tracking = tracking
         self._inhibit = inhibit
         self._watchdog = watchdog
-        self._tracking_event = None
+        self._active_motion = None
+        self._motion_events = {"track": None, "slew": None}
         self._calibration = sha256(manifest_bytes({
             "protocol_reference": FIRMWARE_REFERENCE, "bench_revision": bench_revision,
             "targets": {key: asdict(value) for key, value in self._targets.items()},
-            **({"tracking_window": tracking.configuration()} if tracking is not None else {}),
+            **({"motion_window": tracking.configuration(), "goto_same_pier_side": True} if tracking is not None else {}),
             **({"independent_watchdog": True} if watchdog is not None else {}),
         })).hexdigest()
         self._lock = Lock()
@@ -62,12 +63,20 @@ class JournaledOnStepXFixture:
 
     def close(self):
         with self._lock:
-            if self._tracking is not None and self._tracking.active:
-                self._stop_tracking("TRACKING_OWNER_CLOSED")
+            if self._active_motion is not None:
+                self._stop_guarded_motion(f"{self._motion_prefix()}_OWNER_CLOSED")
             self._journal.close()
 
-    def _record_tracking_stop(self, reason, idle):
+    def _motion_prefix(self):
+        return "SLEW" if self._active_motion == "slew" else "TRACKING"
+
+    def _clear_window(self):
         self._tracking.cancel()
+        self._active_motion = None
+
+    def _record_guard_stop(self, reason, idle):
+        operation = self._active_motion
+        self._clear_window()
         inhibited = None
         watchdog_idle = None
         if self._watchdog is not None:
@@ -80,29 +89,34 @@ class JournaledOnStepXFixture:
                 inhibited = self._inhibit(reason) is True
             except Exception:
                 inhibited = False
-        self._tracking_event = {"reason": reason, "controller_idle_reported": idle, "inhibit_confirmed": inhibited}
+        event = {"reason": reason, "controller_idle_reported": idle, "inhibit_confirmed": inhibited}
         if self._watchdog is not None:
-            self._tracking_event["watchdog_idle_acknowledged"] = watchdog_idle
+            event["watchdog_idle_acknowledged"] = watchdog_idle
+        self._motion_events[operation] = event
         self._fence(reason)
 
-    def _stop_tracking(self, reason):
+    def _stop_guarded_motion(self, reason):
         try:
             ack = self._controller.stop()
         except ControllerUncertain:
-            self._record_tracking_stop(reason, False)
+            self._record_guard_stop(reason, False)
         else:
             self._last_readback = ack["controller_status"]
-            self._record_tracking_stop(reason, ack["controller_idle_reported"])
+            self._record_guard_stop(reason, ack["controller_idle_reported"])
+
+    def poll_motion(self):
+        """Tick the local GoTo or tracking monitor independently of the HTTP caller."""
+        with self._lock:
+            if self._active_motion is not None:
+                prefix = self._motion_prefix()
+                reason = self._fault or self._tracking.poll(event_prefix=prefix)
+                if reason is None and self._watchdog is not None and not self._watchdog.keepalive():
+                    reason = f"{prefix}_WATCHDOG_UNAVAILABLE"
+                if reason:
+                    self._stop_guarded_motion(reason)
 
     def poll_tracking(self):
-        """Tick the optional local monitor independently of the HTTP caller."""
-        with self._lock:
-            if self._tracking is not None and self._tracking.active:
-                reason = self._fault or self._tracking.poll()
-                if reason is None and self._watchdog is not None and not self._watchdog.keepalive():
-                    reason = "TRACKING_WATCHDOG_UNAVAILABLE"
-                if reason:
-                    self._stop_tracking(reason)
+        self.poll_motion()
 
     def _fence(self, code):
         self._armed = False
@@ -132,7 +146,8 @@ class JournaledOnStepXFixture:
                 "targets": sorted(self._targets), "controller_status": readback,
                 "locally_armed": self._armed, "recovery_required": self._journal.has_pending() or self._fault is not None,
                 "fault": self._fault,
-                **({"tracking_window_active": self._tracking.active, "tracking_event": self._tracking_event}
+                **({"tracking_window_active": self._active_motion == "track", "tracking_event": self._motion_events["track"],
+                    "slew_window_active": self._active_motion == "slew", "slew_event": self._motion_events["slew"]}
                    if self._tracking is not None else {}),
             }
 
@@ -141,7 +156,7 @@ class JournaledOnStepXFixture:
         with self._lock:
             readback = self._readback()
             if (
-                (self._tracking is not None and self._tracking.active)
+                self._active_motion is not None
                 or readback is None or not readback["at_home"] or readback["park"] != "unparked"
                 or not stationary_gem_status(readback["status_reply"]) or verify(readback) is not True
             ):
@@ -157,17 +172,29 @@ class JournaledOnStepXFixture:
         with self._lock:
             return retained_status(self._journal.lookup((node_id, actor, operation_id)), node_id, operation_id)
 
-    def _arm_tracking(self, side):
-        return self._tracking.arm(side) and (self._watchdog is None or self._watchdog.arm())
+    def _arm_window(self, operation, side):
+        if not self._tracking.arm(side):
+            return False
+        if self._watchdog is not None and not self._watchdog.arm():
+            self._clear_window()
+            return False
+        self._active_motion = operation
+        return True
+
+    def _arm_slew(self, target, side):
+        return target.pier_side == side and self._arm_window("slew", side)
 
     def _apply(self, command, target):
         operation = command["operation"]
         if operation == "slew":
-            return self._controller.goto(target, permits=lambda candidate, side: self._permit(command, candidate, side))
+            return self._controller.goto(
+                target, permits=lambda candidate, side: self._permit(command, candidate, side),
+                final_permit=self._arm_slew if self._tracking is not None else None,
+            )
         if operation == "track":
             return self._controller.start_sidereal(
                 permits=lambda side: self._permit(command, None, side),
-                final_permit=self._arm_tracking if self._tracking is not None else None,
+                final_permit=(lambda side: self._arm_window("track", side)) if self._tracking is not None else None,
             )
         return self._controller.stop()
 
@@ -187,8 +214,8 @@ class JournaledOnStepXFixture:
                 raise MotionConflict("MOTION_TRANSPORT_UNAVAILABLE", "Local controller observation is required")
             if operation != "stop" and (not self._armed or self._journal.has_pending()):
                 raise MotionConflict("MOTION_RECOVERY_REQUIRED", "A local home and permit are required")
-            if operation != "stop" and self._tracking is not None and self._tracking.active:
-                raise MotionConflict("MOTION_REFUSED", "Stop the active tracking window before issuing more motion")
+            if operation != "stop" and self._active_motion is not None:
+                raise MotionConflict("MOTION_REFUSED", "Stop the active motion window before issuing more motion")
             instance, _, sequence = command["control_revision"].partition(":")
             if (instance != self._instance or int(sequence) > self._revision
                     or (operation != "stop" and int(sequence) != self._revision)):
@@ -199,13 +226,14 @@ class JournaledOnStepXFixture:
             self._journal.admit(key, fingerprint)
             try:
                 ack = self._apply(command, target)
-                if operation == "stop" and self._tracking is not None and self._tracking.active:
+                if operation == "stop" and self._active_motion is not None:
+                    prefix = self._motion_prefix()
                     if ack["controller_idle_reported"]:
-                        self._tracking.cancel()
+                        self._clear_window()
                         if self._watchdog is not None and not self._watchdog.confirm_idle():
-                            self._fence("TRACKING_WATCHDOG_UNAVAILABLE")
+                            self._fence(f"{prefix}_WATCHDOG_UNAVAILABLE")
                     else:
-                        self._record_tracking_stop("TRACKING_STOP_UNVERIFIED", False)
+                        self._record_guard_stop(f"{prefix}_STOP_UNVERIFIED", False)
                 self._last_readback = ack["controller_status"]
                 self._revision += 1
                 receipt = {
@@ -215,8 +243,6 @@ class JournaledOnStepXFixture:
                 }
                 self._journal.remember_acceptance(key, receipt)
             except ControllerRefused as error:
-                if operation == "track" and self._tracking is not None:
-                    self._tracking.cancel()
                 try:
                     self._journal.discard_known_refusal(key)
                 except sqlite3.Error:
@@ -224,8 +250,8 @@ class JournaledOnStepXFixture:
                     raise
                 raise MotionConflict("MOTION_REFUSED", str(error)) from error
             except Exception as error:
-                if self._tracking is not None and self._tracking.active:
-                    self._stop_tracking("MOTION_OUTCOME_UNCERTAIN")
+                if self._active_motion is not None:
+                    self._stop_guarded_motion("MOTION_OUTCOME_UNCERTAIN")
                 else:
                     self._fence("MOTION_OUTCOME_UNCERTAIN")
                 raise MotionConflict("MOTION_OUTCOME_UNCERTAIN", "The admitted motion needs local recovery") from error

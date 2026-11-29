@@ -1,4 +1,4 @@
-"""Rehearse a bounded tracking run using separate mechanical feedback."""
+"""Rehearse bounded mount motion using separate mechanical feedback."""
 
 from dataclasses import dataclass
 from hashlib import sha256
@@ -22,7 +22,7 @@ class TrackingSample:
 
 
 class TrackingWindow:
-    """Guard one simulator tracking run without extending it on HTTP activity."""
+    """Guard one simulator motion run without extending it on HTTP activity."""
 
     def __init__(self, bench, *, read_sample, clock, duration_s, max_sample_age_s,
                  max_check_gap_s, max_stop_s, uncertainty_deg):
@@ -76,21 +76,21 @@ class TrackingWindow:
         try:
             sample = self._sample()
         except Exception:
-            return "TRACKING_FEEDBACK_UNAVAILABLE"
+            return "FEEDBACK_UNAVAILABLE"
         if type(sample) is not TrackingSample or type(sample.pose) is not AxisPose or not finite_number(sample.sampled_at):
-            return "TRACKING_FEEDBACK_UNAVAILABLE"
+            return "FEEDBACK_UNAVAILABLE"
         if (
             not 0 <= now - sample.sampled_at <= self._settings["max_sample_age_s"]
             or (self._sample_at is not None and sample.sampled_at < self._sample_at)
         ):
-            return "TRACKING_FEEDBACK_STALE"
+            return "FEEDBACK_STALE"
         if (sample.pier_side != side or sample.reference_valid is not True or sample.limits_clear is not True
                 or sample.inhibit_ready is not True):
-            return "TRACKING_INTERLOCK_OPEN"
+            return "INTERLOCK_OPEN"
         for axis, angle in zip(AXES, (sample.pose.ra_deg, sample.pose.dec_deg)):
             lower, upper = self._bounds[axis]
             if not finite_number(angle) or not lower <= angle <= upper:
-                return "TRACKING_TRAVEL_MARGIN"
+                return "TRAVEL_MARGIN"
         self._sample_at = sample.sampled_at
         return None
 
@@ -104,14 +104,15 @@ class TrackingWindow:
         self._side, self._checked_at, self._deadline = side, now, deadline
         return True
 
-    def poll(self):
-        """Return a stop reason when the local owner can no longer permit tracking."""
+    def poll(self, *, event_prefix="TRACKING"):
+        """Return a stop reason when the local owner can no longer permit motion."""
         if not self.active:
             return None
         now = self._clock()
         if not finite_number(now) or not 0 <= now - self._checked_at <= self._settings["max_check_gap_s"]:
-            return "TRACKING_MONITOR_GAP"
+            return f"{event_prefix}_MONITOR_GAP"
         if now >= self._deadline:
-            return "TRACKING_WINDOW_EXPIRED"
+            return f"{event_prefix}_WINDOW_EXPIRED"
         self._checked_at = now
-        return self._feedback_fault(now, self._side)
+        fault = self._feedback_fault(now, self._side)
+        return f"{event_prefix}_{fault}" if fault else None

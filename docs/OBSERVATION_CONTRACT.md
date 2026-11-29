@@ -655,14 +655,21 @@ before WANDA closes the old command as `closed_unverified` and allows new motion
 Run `python -m pytest -q tests/test_onstepx_command_fixture.py` to exercise the
 protected HTTP, lost-reply and process-loss paths.
 
-For a bounded tracking rehearsal, construct `TrackingWindow` with the exact
-simulated bench report, an independent position and interlock sample reader,
-and a local monotonic clock. Pass it to `JournaledOnStepXFixture` as `tracking`
+For a bounded GoTo and tracking rehearsal, construct `TrackingWindow` with
+the exact simulated bench report, an independent position and interlock
+sample reader, and a local monotonic clock. Pass it to `JournaledOnStepXFixture` as `tracking`
 together with an emulated, separate `inhibit` callback. The calibration
-revision pins the tracking settings along with the bench revision. Provide
+revision pins the motion window along with the bench revision. Provide
 already collected samples through a nonblocking local reader. The fixture's
-local loop calls `poll_tracking()` at its selected maximum check interval.
-HTTP status reads and retries preserve the original tracking deadline.
+local loop calls `poll_motion()` at its selected maximum check interval.
+HTTP status reads and retries preserve the original deadline.
+
+The guarded rehearsal accepts GoTo only on the currently verified pier
+side. It checks independent feedback immediately before sending the GoTo
+command. Keep the window active after the slew ends because the first GoTo
+can enable tracking. A verified stop or the window deadline ends that run.
+Read `slew_window_active` and `slew_event` for current guard state and the
+last automatic stop. The retained command receipt still reports acceptance.
 
 The window reserves room for both axes to move at the screened speed caps
 during feedback age, the next monitor interval and the stop budget. It rejects
@@ -677,17 +684,18 @@ The fixture can also use a `WatchdogLink` instead of the in-process `inhibit`
 callback. The local harness passes one end of a private Unix socket pair to the
 WANDA fixture and the other to a separate process running `run_watchdog`.
 Give that process the emulated inhibit output, a maximum keepalive gap and an
-absolute run limit. Tracking requires its arm acknowledgement before WANDA
-sends motion. Successful local feedback checks keep the lease open until the
-absolute limit. A verified idle readback ends the lease. Connection loss, a
-missed keepalive or an unverified stop cause the watchdog owner to record
-its own inhibit outcome.
+absolute run limit. GoTo and tracking require its arm acknowledgement before
+WANDA sends motion. Successful local feedback checks keep the lease open
+until the absolute limit. A verified idle readback ends the lease. Connection
+loss, a missed keepalive or an unverified stop cause the watchdog owner to
+record its own inhibit outcome.
 
 Run `python -m pytest -q tests/test_motion_watchdog.py` to exercise actual
-process exit and a suspended process, plus expiry despite continued
-keepalives. This rehearsal uses a second process on the same host and an
-emulated output. Physical acceptance requires a drive inhibit that survives
-host failure and measured time from fault detection to rest under load.
+process exit and a suspended process during both GoTo and tracking, plus
+expiry despite continued keepalives. This rehearsal uses a second process on
+the same host and an emulated output. Physical acceptance requires a drive
+inhibit that survives host failure and measured time from fault detection to
+rest under load.
 
 Physical operation requires a controller binding qualified on the bench,
 independent outcome and position measurements, surveyed limits, local interlocks
