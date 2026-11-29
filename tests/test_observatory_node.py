@@ -577,11 +577,13 @@ def surveyed_first_light(tmp_path, pi):
     source = {key: value for key, value in LIGHT_SOURCE.items() if key != "field_of_view"}
     source.update(optics_setup_id="first-night-optics", fixed_pose_id="first-night-pose", optical_assembly="enclosed")
     backend, hardware = pi
+    hardware.camera_controls.update(AfMode=(0, 2, 0), LensPosition=(0.0, 8.0, 1.0))
     frames = list(hardware.capture_request.side_effect)
     for frame in frames:
         frame.get_metadata.return_value["LensPosition"] = 0.0
     hardware.capture_request.side_effect = frames
-    night, report = run(tmp_path, pi, source=source, camera_factory=lambda directory: backend(str(directory), still_mode=MODE))
+    night, report = run(tmp_path, pi, source=source, focus_dioptres=0.0,
+                        camera_factory=lambda directory: backend(str(directory), still_mode=MODE))
     selected = report["frames"][1]
     original_bundle = night / selected["bundle"]
     original_manifest = (original_bundle / "latest.json").read_bytes()
@@ -633,18 +635,34 @@ def surveyed_first_light(tmp_path, pi):
     return config, settings, camera, hardware, original_manifest, original_bundle
 
 
-def test_later_survey_qualifies_the_original_night_frame_for_protected_capture(surveyed_first_light, home, monkeypatch):
+@pytest.mark.parametrize("focus_supported", (True, False))
+def test_later_survey_qualifies_the_original_night_frame_for_protected_capture(surveyed_first_light, home, monkeypatch,
+                                                                            focus_supported):
     path, settings, camera, hardware, original, original_bundle = surveyed_first_light
     raw = (b"Available cameras\n0 : stub-sensor [24x12 12-bit] (/fixture/csi-0)\n"
            b"    Modes: 'SRGGB12_CSI2P' : 24x12 [30.00 fps - (0, 0)/96x48 crop]\n")
     monkeypatch.setattr(check_pi_camera, "capture_inventory", lambda: check_pi_camera.NativeInventory(
         "/usr/bin/rpicam-still", raw, b"", "exited", 0,
     ))
+    monkeypatch.setitem(sys.modules, "camera.implementations.pi_camera", SimpleNamespace(PiCamera=type(camera)))
+    if not focus_supported:
+        hardware.camera_controls["LensPosition"] = (0.5, 8.0, 1.0)
+    before_probe = len(hardware.set_controls.call_args_list)
     environment, readiness = {}, {}
-    assert run_pi_node.check_selection(path, environment, readiness) == "/fixture/csi-0"
+    if focus_supported:
+        assert run_pi_node.check_selection(path, environment, readiness) == "/fixture/csi-0"
+    else:
+        with pytest.raises(ValueError, match="cannot apply the protected focus position"):
+            run_pi_node.check_selection(path, environment, readiness)
+    assert readiness["wanda_configuration"]["manual_focus"] == {
+        "requested_lens_position_dioptres": 0.0, "applicable": focus_supported,
+    }
+    assert all("LensPosition" not in args.args[0] for args in hardware.set_controls.call_args_list[before_probe:])
     assert environment["WANDA_PI_STILL_MODE"] == "24:12:12"
     assert readiness["archive_revision"] == settings["revision"]
     assert not (path.parent / "surveyed-journal").exists()
+    if not focus_supported:
+        return
 
     client = create_configured_observatory(path, camera).test_client()
     client.set_cookie("__Host-home", READER_COOKIE)
@@ -659,12 +677,22 @@ def test_later_survey_qualifies_the_original_night_frame_for_protected_capture(s
     assert (original_bundle / "latest.json").read_bytes() == original
     assert sha256((path.parent / "run" / REPORT_NAME).read_bytes()).hexdigest() == settings["first_light"]["report_sha256"]
 
-    dark_request(hardware, LensPosition=0.0)
+    preview = {"main": {"size": (24, 12)}, "controls": {"FrameDurationLimits": (100, 100_000)}}
+    hardware.create_preview_configuration.return_value = preview
+    camera.start()
+    frame = dark_request(hardware, LensPosition=0.0)
+    before_still = len(hardware.method_calls)
     client.set_cookie("__Host-home", CAPTURE_COOKIE)
     capture = client.post(CAPTURE_PATH, json={"node_id": LIGHT_NODE, "request_id": "post-survey",
                             "observed_revision": settings["revision"]}, headers={"Origin": ORIGIN})
     assert capture.status_code == 201
     assert hardware.capture_request.call_count == 3
+    during_still = hardware.method_calls[before_still:]
+    focus_control = call.set_controls({"AfMode": 0, "LensPosition": 0.0})
+    assert during_still.count(focus_control) == 1
+    assert during_still.index(focus_control) < during_still.index(call.start()) < during_still.index(call.configure(preview))
+    assert camera.started
+    frame.release.assert_called_once_with()
     receipt = capture.get_json()["data"]
     journal = CaptureJournal(settings["journal"])
     journal.select_archive(LIGHT_NODE, receipt["observation_revision"], expected=None, provenance="physical")
@@ -689,7 +717,9 @@ def test_protected_capture_keeps_the_frame_but_refuses_a_focus_mismatch(surveyed
     journal = Path(settings["journal"])
     saved, = journal.glob("*/.wanda-frame-capture.jpg.json")
     assert saved.with_name("capture.jpg").is_file()
-    assert json.loads(saved.read_bytes()).get("lens_position_dioptres") == reported_position
+    evidence = json.loads(saved.read_bytes())
+    assert evidence["requested_lens_position_dioptres"] == 0.0
+    assert evidence.get("lens_position_dioptres") == reported_position
     assert not list(journal.glob("*/observation/latest.json"))
 
 

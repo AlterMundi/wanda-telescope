@@ -24,10 +24,11 @@ def check_selection(configuration, environment, report):
     report["archive_revision"] = revision
     camera_id = environment.get("WANDA_PI_CAMERA_ID")
     mode = parse_still_mode(environment.get("WANDA_PI_STILL_MODE"))
-    profile = None
+    profile, focus_dioptres = None, None
     if settings["capturers"]:
         profile, light = validate_capture_binding(settings, observation)
         if light is not None:
+            focus_dioptres = light.get("requested_lens_position_dioptres")
             imaging = light["optics"]["pi_imaging"]
             selected_mode = (*imaging["sensor_output_size_px"], imaging["sensor_bit_depth"])
             if (camera_id is not None and camera_id != light["camera_id"]) or (mode is not None and mode != selected_mode):
@@ -56,10 +57,12 @@ def check_selection(configuration, environment, report):
     if provenance["kind"] == "physical" and selected["sensor"].casefold() != provenance.get("sensor", "").casefold():
         raise ValueError("The selected CSI sensor does not match the pinned startup observation")
     if profile is not None and mode is not None:
-        configured = probe_configuration(selected, still_profile=profile)
+        configured = probe_configuration(selected, still_profile=profile, focus_dioptres=focus_dioptres)
         report["wanda_configuration"] = configured
         if not configured["manual_profile"]["applicable"]:
             raise ValueError("The configured Pi still mode cannot apply the protected exposure and gain profile")
+        if focus_dioptres is not None and not configured["manual_focus"]["applicable"]:
+            raise ValueError("The configured Pi still mode cannot apply the protected focus position")
     return selected["camera_id"]
 
 

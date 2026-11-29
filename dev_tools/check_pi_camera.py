@@ -146,7 +146,7 @@ def select_camera(raw, camera_id=None, still_mode=None):
     return report
 
 
-def probe_configuration(selection, *, camera_type=None, still_profile=None):
+def probe_configuration(selection, *, camera_type=None, still_profile=None, focus_dioptres=None):
     """Configure with the same WANDA driver as capture, then release it without starting the stream."""
     if camera_type is None:
         from camera.implementations.pi_camera import PiCamera
@@ -185,6 +185,11 @@ def probe_configuration(selection, *, camera_type=None, still_profile=None):
                 report["manual_profile"] = {
                     "requested": still_profile.requested_controls(),
                     **backend.plan_still_controls(still_profile),
+                }
+            if focus_dioptres is not None:
+                report["manual_focus"] = {
+                    "requested_lens_position_dioptres": focus_dioptres,
+                    "applicable": backend.supports_fixed_focus(focus_dioptres),
                 }
             return report
         finally:

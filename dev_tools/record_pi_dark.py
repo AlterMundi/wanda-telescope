@@ -54,7 +54,8 @@ def read_verified_light(run, capture_id, *, report_sha256=None):
         or light["provenance"].get("sensor", "").casefold() != sensor.casefold()
     ):
         raise ValueError("The light archive does not match the selected session, capture or sensor")
-    verify_pi_observation_still(original, light, archived)
+    focus_dioptres = report.get("requested_lens_position_dioptres")
+    verify_pi_observation_still(original, light, archived, focus_dioptres=focus_dioptres)
     profile = optics_profile(light)
     if profile is None or profile["pi_imaging"]["sensor_model"].casefold() != sensor.casefold():
         raise ValueError("The selected light needs complete same-frame sensor mode, crop and transform")
@@ -71,6 +72,7 @@ def read_verified_light(run, capture_id, *, report_sha256=None):
         result["first_light_gain_within_tolerance"] = assess_analogue_gain(report, light["analogue_gain"])
     if "requested_lens_position_dioptres" in report:
         result["first_light_focus_verified"] = assess_fixed_focus(report, light.get("lens_position_dioptres"))
+        result["requested_lens_position_dioptres"] = focus_dioptres
     return result, light, archived
 
 

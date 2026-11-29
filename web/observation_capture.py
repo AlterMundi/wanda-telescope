@@ -320,29 +320,36 @@ def _publish_saved_still(bundle, node_id, raw_policy):
     publish_pi_observation(
         image, bundle, node_id=node_id, source=policy["source"],
         still_profile=None if profile is None else PiStillProfile(**profile), expected_optics=policy["expected_optics"],
+        focus_dioptres=policy.get("focus_dioptres"),
     )
 
 
 class _PiStillRecorder:
-    def __init__(self, camera, source, still_profile, expected_optics):
+    def __init__(self, camera, source, still_profile, expected_optics, focus_dioptres):
         self.camera = camera
         self.still_profile = still_profile
-        self.policy = manifest_bytes({
+        self.focus_dioptres = focus_dioptres
+        policy = {
             "schema": "wanda.pi-capture-policy/v1", "source": source,
             "still_profile": None if still_profile is None else asdict(still_profile), "expected_optics": expected_optics,
-        })
+        }
+        if focus_dioptres is not None:
+            policy["focus_dioptres"] = focus_dioptres
+        self.policy = manifest_bytes(policy)
 
     def __call__(self, workspace, node_id):
         image = workspace / "capture.jpg"
         options = {} if self.still_profile is None else {"still_profile": self.still_profile}
+        if self.focus_dioptres is not None:
+            options["focus_dioptres"] = self.focus_dioptres
         if not self.camera.capture_file_once(str(image), **options):
             raise OSError("The node did not record a still")
         _publish_saved_still(workspace / "observation", node_id, self.policy)
 
 
-def pi_still_recorder(camera, source, *, still_profile=None, expected_optics=None):
+def pi_still_recorder(camera, source, *, still_profile=None, expected_optics=None, focus_dioptres=None):
     """Adapt the owning Pi camera instance to the protected command service."""
-    return _PiStillRecorder(camera, source, still_profile, expected_optics)
+    return _PiStillRecorder(camera, source, still_profile, expected_optics, focus_dioptres)
 
 
 def register_capture_command(app, node_id, revision, journal, recorder):

@@ -123,7 +123,10 @@ def create_configured_observatory(path, camera):
             if still_mode is None:
                 raise ValueError("Select the exact still mode verified by the first-light frame")
         journal = CaptureJournal(settings["journal"])
-        recorder = pi_still_recorder(camera, settings["source"], still_profile=profile, expected_optics=optics_profile(selected))
+        recorder = pi_still_recorder(
+            camera, settings["source"], still_profile=profile, expected_optics=optics_profile(selected),
+            focus_dioptres=None if light is None else light.get("requested_lens_position_dioptres"),
+        )
 
     archive = create_archive_app(bundle, node_id=node, revision=revision, authorize=authorize, journal=journal, recorder=recorder)
     if "mount_readback" in settings:

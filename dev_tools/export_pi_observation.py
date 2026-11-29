@@ -251,7 +251,7 @@ def read_verified_pi_still(jpeg):
     return local_record, record, image, image_bytes
 
 
-def verify_pi_observation_still(jpeg, observation, archived):
+def verify_pi_observation_still(jpeg, observation, archived, *, focus_dioptres=None):
     """Match a physical observation to the original JPEG and its same-request record."""
     evidence, record, _, original = read_verified_pi_still(jpeg)
     digest = sha256(evidence).hexdigest()
@@ -266,10 +266,14 @@ def verify_pi_observation_still(jpeg, observation, archived):
                for key in ("exposure_us", "analogue_gain", "pi_imaging", "lens_position_dioptres"))
     ):
         raise ValueError("The observation does not match the original Pi still and its capture evidence")
+    requested_focus = lens_position_dioptres(record.get("requested_lens_position_dioptres"))
+    if focus_dioptres is not None and requested_focus != focus_dioptres:
+        raise ValueError("The selected first-light frame did not verify the requested focus position in its original record")
     return digest
 
 
-def export_pi_observation(jpeg, output, *, node_id, session_id=None, source, still_profile=None, expected_optics=None):
+def export_pi_observation(jpeg, output, *, node_id, session_id=None, source, still_profile=None, expected_optics=None,
+                          focus_dioptres=None):
     """Write one archival observation, with latest.json as the commit marker."""
     for label, key in (("node", node_id), ("session", session_id)):
         if label == "session" and key is None:
@@ -288,6 +292,11 @@ def export_pi_observation(jpeg, output, *, node_id, session_id=None, source, sti
         or not still_profile.matches(record.get("exposure_us"), record.get("analogue_gain"))
     ):
         raise PiStillProfileMismatch("profile_readback_failed", "The saved still did not verify the selected capture controls")
+    if focus_dioptres is not None and (
+        lens_position_dioptres(record.get("requested_lens_position_dioptres")) != focus_dioptres
+        or lens_position_dioptres(record.get("lens_position_dioptres")) != focus_dioptres
+    ):
+        raise PiStillOpticsMismatch("The saved still did not verify the protected focus position")
 
     started, received = select_times(record)
     evidence_digest = sha256(local_record).hexdigest()
@@ -348,12 +357,13 @@ def export_pi_observation(jpeg, output, *, node_id, session_id=None, source, sti
     return observation
 
 
-def publish_pi_observation(jpeg, bundle, *, node_id, session_id=None, source, still_profile=None, expected_optics=None):
+def publish_pi_observation(jpeg, bundle, *, node_id, session_id=None, source, still_profile=None, expected_optics=None,
+                           focus_dioptres=None):
     """Publish a complete, verified archive directory or verify an identical existing revision."""
     with TemporaryDirectory(prefix=".wanda-observation-", dir=bundle.parent) as folder:
         staged = Path(folder) / "observation"
         observation = export_pi_observation(jpeg, staged, node_id=node_id, session_id=session_id, source=source,
-                                            still_profile=still_profile, expected_optics=expected_optics)
+                                            still_profile=still_profile, expected_optics=expected_optics, focus_dioptres=focus_dioptres)
         revision = sha256((staged / "latest.json").read_bytes()).hexdigest()
         if bundle.exists():
             load_archive(bundle, node_id, revision)

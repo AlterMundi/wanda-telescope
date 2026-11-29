@@ -198,6 +198,13 @@ frame's measured exposure and gain become the remote targets. Set
 `capture_profile` with those same targets and the bench-verified
 tolerances, or omit it for an exact match.
 
+When the original first-light frame verifies an explicit `--focus-dioptres`
+setting, the node checks driver support at startup and applies the same
+manual position for each protected still. The original capture journal
+retains the selected focus with the other controls. A completed or
+recovered still must verify both the
+requested focus and the driver's readback.
+
 When the fixed-camera survey is completed after the first night, export the
 same original JPEG with the original node ID, session ID and source
 information plus the pinned `coverage_report`. Select that new bundle and

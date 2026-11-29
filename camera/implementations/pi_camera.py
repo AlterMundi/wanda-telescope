@@ -255,7 +255,7 @@ class PiCamera(AbstractCamera):
             main = {"size": (1920, 1080), "format": "RGB888"}
         return self.camera.create_video_configuration(main=main)
     
-    def configure(self, config, *, strict_controls=False, still_profile=None):
+    def configure(self, config, *, strict_controls=False, still_profile=None, focus_dioptres=None):
         """Configure camera settings."""
         logger.info(f"Pi camera: configure(config={config})")
         if not self.camera:
@@ -264,8 +264,14 @@ class PiCamera(AbstractCamera):
         self.camera.configure(config)
         timing = control_range((config.get("controls") or {}).get("FrameDurationLimits"))
         self._frame_ceiling_us = timing[1] if timing else None
-        if self._fixed_focus_dioptres is not None:
-            self._apply_fixed_focus(self._fixed_focus_dioptres)
+        selected_focus = self._fixed_focus_dioptres if focus_dioptres is None else focus_dioptres
+        if selected_focus is not None:
+            try:
+                self._apply_fixed_focus(selected_focus)
+            except (RuntimeError, ValueError) as error:
+                if focus_dioptres is None:
+                    raise
+                raise PiStillProfileMismatch("profile_unavailable", "The camera refused the protected focus position") from error
         if still_profile is not None:
             return self._apply_exposure_controls(still_profile)
         return self.update_camera_settings(strict=strict_controls)
@@ -279,10 +285,14 @@ class PiCamera(AbstractCamera):
             self._apply_fixed_focus(position)
             self._fixed_focus_dioptres = position
 
-    def _apply_fixed_focus(self, position):
+    def supports_fixed_focus(self, position):
+        """Check the advertised controls without updating the lens."""
         supported = self.camera.camera_controls
         bounds = control_range(supported.get("LensPosition"), allow_signed=True)
-        if "AfMode" not in supported or bounds is None or not bounds[0] <= position <= bounds[1]:
+        return "AfMode" in supported and bounds is not None and bounds[0] <= position <= bounds[1]
+
+    def _apply_fixed_focus(self, position):
+        if not self.supports_fixed_focus(position):
             raise ValueError("The camera does not advertise manual focus at the selected lens position")
         self.camera.set_controls({"AfMode": libcamera.controls.AfModeEnum.Manual, "LensPosition": position})
     
@@ -399,22 +409,25 @@ class PiCamera(AbstractCamera):
         with self._still_lock:
             return self._capture_still_file(filename, attempts=self.CAPTURE_MAX_ATTEMPTS)
 
-    def capture_file_once(self, filename, *, still_profile=None):
+    def capture_file_once(self, filename, *, still_profile=None, focus_dioptres=None):
         """Take one still for a durable remote command without internal retries."""
         if not self._still_lock.acquire(blocking=False):
             raise PiStillBusy("A local still is already in progress")
         try:
             if self.is_recording:
                 raise PiStillBusy("A local video recording is active")
-            return self._capture_still_file(filename, attempts=1, still_profile=still_profile)
+            return self._capture_still_file(filename, attempts=1, still_profile=still_profile, focus_dioptres=focus_dioptres)
         finally:
             self._still_lock.release()
 
-    def _capture_still_file(self, filename, *, attempts, still_profile=None):
+    def _capture_still_file(self, filename, *, attempts, still_profile=None, focus_dioptres=None):
         logger.info(f"Pi camera: capture_file({filename})")
         if not self.camera:
             raise Exception("Camera not initialized")
 
+        if focus_dioptres is not None:
+            focus_dioptres = select_focus_dioptres(focus_dioptres)
+        requested_focus = self._fixed_focus_dioptres if focus_dioptres is None else focus_dioptres
         was_started = self.started
         save_raw = self.save_raw
         last_exception = None
@@ -427,7 +440,7 @@ class PiCamera(AbstractCamera):
 
                 # Let Picamera2 negotiate the raw format and sensor size.
                 still_config = self.create_still_configuration(raw={} if save_raw else None)
-                controls = self.configure(still_config, strict_controls=True, still_profile=still_profile)
+                controls = self.configure(still_config, strict_controls=True, still_profile=still_profile, focus_dioptres=focus_dioptres)
                 if self.selected_still_mode is not None:
                     self._require_still_mode(self.camera.camera_configuration(), "negotiated")
                 shutter_us = positive_integer(controls.get("ExposureTime")) if controls else None
@@ -472,7 +485,7 @@ class PiCamera(AbstractCamera):
                     save_still_evidence(
                         filename, frame, metadata, received_at, requested, raw_dng=raw_dng,
                         earliest_start_utc_ns=earliest_start_utc_ns, imaging=imaging,
-                        requested_focus_dioptres=self._fixed_focus_dioptres,
+                        requested_focus_dioptres=requested_focus,
                     )
 
                 self.capture_status = "Ready"
