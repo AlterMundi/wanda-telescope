@@ -75,6 +75,9 @@ def check_bindings(records, hashes, kind):
             raise ValueError(f"The {name} report does not pin the selected inputs")
     if any(records[name].get("geometry_provenance") != kind for name in ("envelope", "clearance")):
         raise ValueError("The envelope and clearance report must use the selected geometry provenance")
+    offset = records["envelope"].get("dec_axis_offset_yz_mm")
+    if any(records[name].get("dec_axis_offset_yz_mm") != offset for name in ("clearance", "travel", "loads")):
+        raise ValueError("The selected clearance, travel and loads must retain the same DEC axis offset")
 
 
 def controller_comparison(raw, records, hashes, kind, assembly):

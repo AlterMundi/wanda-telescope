@@ -1,6 +1,6 @@
 from importlib.util import find_spec
 import json
-from math import pi
+from math import hypot, pi
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import SkipTest, TestCase
@@ -10,7 +10,7 @@ if find_spec("build123d") is None:
     raise SkipTest("requires the optional CAD environment")
 
 from build123d import import_step
-from mount.envelope import check_envelope
+from mount.envelope import box_envelope, check_envelope
 
 
 PARAMETERS = Path(__file__).resolve().parents[1] / "mount" / "envelope-example.json"
@@ -66,6 +66,33 @@ class MountEnvelopeTests(TestCase):
         self.assertFalse(finer["clearance_pass"])
         self.assertEqual(pair["sample_clearance_mm"], 0)
         self.assertEqual(pair["pose_deg"]["dec"], 90)
+
+    def test_offset_dec_axis_moves_the_envelope_into_a_carrier_component(self):
+        parameters = {
+            **json.loads(PARAMETERS.read_bytes()), "ra_range_deg": [-1, 1], "dec_range_deg": [80, 100],
+            "additional_envelopes": [
+                {"id": "camera-cable", "attachment": "dec", "size_mm": [2, 2, 2], "center_mm": [170, 40, 0]},
+                {"id": "drive-cover", "attachment": "ra", "size_mm": [2, 2, 2], "center_mm": [170, 20, 20]},
+            ],
+            "additional_pairs": [["camera-cable", "drive-cover"]],
+        }
+        centered = check_envelope(parameters)
+        self.assertGreater(pair_result(centered, "camera-cable", "drive-cover")["continuous_lower_bound_mm"], 10)
+        with TemporaryDirectory() as directory:
+            step = Path(directory) / "offset.step"
+            offset = check_envelope({**parameters, "dec_axis_offset_yz_mm": [20, 0]}, step)
+            self.assertTrue(all(solid.is_valid and solid.volume > 0 for solid in import_step(step).solids()))
+        pair = pair_result(offset, "camera-cable", "drive-cover")
+        self.assertEqual(offset["dec_axis_offset_yz_mm"], [20, 0])
+        self.assertEqual(pair["sample_clearance_mm"], 0)
+        self.assertEqual(pair["pose_deg"]["dec"], 90)
+        self.assertFalse(offset["continuous_clearance_pass"])
+
+    def test_ra_radius_contains_rotated_declination_boxes_with_nonzero_offset(self):
+        part = box_envelope([6, 6, 4], [3, 21, 9], "dec", [20, 8])
+        for angle in range(0, 360, 15):
+            for vertex in part.home_in_carrier(angle).vertices():
+                self.assertLessEqual(hypot(vertex.X, vertex.Y), part.ra_radius + 1e-9)
 
     def test_ra_motion_cancels_in_relative_clearance_and_step_retains_all_envelopes(self):
         parameters = json.loads(CABLE_TRIAL.read_text())

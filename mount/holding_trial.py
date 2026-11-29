@@ -32,6 +32,7 @@ def select_reports(trial, travel_bytes, loads_bytes):
         or not isinstance(travel["candidate_ranges_deg"], dict)
         or loads["schema"] != "wanda.mount-static-loads/v1" or loads["travel_report_sha256"] != travel_digest
         or loads["envelope_sha256"] != travel["envelope_sha256"]
+        or loads.get("dec_axis_offset_yz_mm") != travel.get("dec_axis_offset_yz_mm")
         or any((item["assembly_id"], item["input_provenance"]) != (assembly, kind) for item in (travel, loads))
     ):
         raise ValueError("Select the exact travel and restricted load reports for the same assembly and provenance")

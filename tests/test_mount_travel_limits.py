@@ -87,6 +87,18 @@ def test_travel_screen_requires_the_allowances_from_the_selected_geometry():
     assert screen_limits(geometry, json.dumps(clearance).encode(), trial)["candidate_ranges_deg"] is not None
 
 
+def test_travel_screen_requires_clearance_from_the_selected_declination_axis():
+    offset = [20, -6]
+    geometry = json.dumps({**json.loads(ENVELOPE), "dec_axis_offset_yz_mm": offset}).encode()
+    clearance = {"envelope_sha256": sha256(geometry).hexdigest(), "continuous_clearance_pass": True}
+    trial = json.dumps(TRIAL).encode()
+    with pytest.raises(ValueError, match="selected DEC axis offset"):
+        screen_limits(geometry, json.dumps(clearance).encode(), trial)
+    clearance["dec_axis_offset_yz_mm"] = offset
+    report = screen_limits(geometry, json.dumps(clearance).encode(), trial)
+    assert report["dec_axis_offset_yz_mm"] == offset and report["candidate_ranges_deg"] is not None
+
+
 @pytest.fixture
 def watchdog_trial():
     trial = deepcopy(TRIAL)

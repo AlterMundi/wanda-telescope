@@ -152,6 +152,8 @@ def screen_limits(envelope_bytes, clearance_bytes, trial_bytes):
         raise ValueError("The clearance report must refer to the exact geometry revision")
     if envelope.get("geometry_uncertainty_mm") != clearance.get("geometry_uncertainty_mm"):
         raise ValueError("The clearance report must retain the selected geometry uncertainty")
+    if envelope.get("dec_axis_offset_yz_mm") != clearance.get("dec_axis_offset_yz_mm"):
+        raise ValueError("The clearance report must retain the selected DEC axis offset")
     kind = trial["provenance"]
     if kind not in ("simulated", "measured"):
         raise ValueError("Select simulated or measured bench evidence")
@@ -195,6 +197,7 @@ def screen_limits(envelope_bytes, clearance_bytes, trial_bytes):
     return {
         "schema": "wanda.mount-travel-screen/v1", "input_provenance": kind, "assembly_id": trial["assembly_id"],
         "envelope_sha256": geometry_sha, "clearance_report_sha256": sha256(clearance_bytes).hexdigest(),
+        **({"dec_axis_offset_yz_mm": envelope["dec_axis_offset_yz_mm"]} if "dec_axis_offset_yz_mm" in envelope else {}),
         "stop_trial_sha256": sha256(trial_bytes).hexdigest(), "continuous_clearance_pass": continuous_clearance,
         "axes": axes, "candidate_ranges_deg": {
             f"{axis}_range_deg": [axes[axis][name]["candidate_end_deg"] for name, _ in SIDES] for axis in axes

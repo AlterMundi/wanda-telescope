@@ -9,6 +9,8 @@ import re
 
 from build123d import Align, Axis, Box, Compound, Cylinder, Shape, export_step, import_step
 
+from mount.axis_geometry import dec_axis_offset_yz_mm
+
 
 REPORT_RESOLUTION_MM = 0.001
 PART_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
@@ -25,9 +27,10 @@ class EnvelopePart:
     attachment: str
     ra_radius: float = 0
     dec_radius: float = 0
+    dec_axis: Axis | None = None
 
     def home_in_carrier(self, dec):
-        return self.solid.rotate(Axis.X, dec) if self.attachment == "dec" else self.solid
+        return self.solid if self.dec_axis is None else self.solid.rotate(self.dec_axis, dec)
 
 
 def sample_angles(bounds, max_step):
@@ -42,7 +45,7 @@ def half_grid_step_radians(angles):
     return math.radians(max(end - start for start, end in zip(angles, angles[1:])) / 2)
 
 
-def box_envelope(size, center, attachment):
+def box_envelope(size, center, attachment, dec_offset):
     if not all(isinstance(vector, (list, tuple)) and len(vector) == 3 for vector in (size, center)) or not all(
         type(value) in (int, float) and math.isfinite(value) for value in (*size, *center)
     ) or not all(value > 0 for value in size):
@@ -50,9 +53,14 @@ def box_envelope(size, center, attachment):
     solid = Box(*size).translate(tuple(center))
     if attachment == "world":
         return EnvelopePart(solid, attachment)
-    x, y, z = (abs(position) + width / 2 for position, width in zip(center, size))
-    dec_radius = math.hypot(y, z) if attachment == "dec" else 0
-    return EnvelopePart(solid, attachment, math.hypot(x, dec_radius or y), dec_radius)
+    x = abs(center[0]) + size[0] / 2
+    if attachment == "ra":
+        return EnvelopePart(solid, attachment, math.hypot(x, abs(center[1]) + size[1] / 2))
+    y, z = dec_offset
+    dec_radius = math.hypot(abs(center[1] - y) + size[1] / 2, abs(center[2] - z) + size[2] / 2)
+    # The DEC pivot remains offset in the carrier as the body sweeps around it.
+    ra_radius = math.hypot(x, abs(y) + dec_radius)
+    return EnvelopePart(solid, attachment, ra_radius, dec_radius, Axis((0, y, z), (1, 0, 0)))
 
 
 def counterweight_envelope(radius, arm_span):
@@ -75,7 +83,7 @@ def counterweight_parts(parameters):
         if (not isinstance(span, list) or len(span) != 2
                 or not all(type(value) in (int, float) and math.isfinite(value) for value in span)
                 or not 0 < span[0] < span[1]):
-            raise ValueError("Counterweight and shaft ranges must increase away from the axis intersection")
+            raise ValueError("Counterweight and shaft ranges must increase away from the carrier origin")
     shaft_radius = adjustment["shaft_radius_mm"]
     if type(shaft_radius) not in (int, float) or not math.isfinite(shaft_radius) or not 0 < shaft_radius < radius:
         raise ValueError("The shaft radius must be positive and smaller than the counterweight radius")
@@ -90,7 +98,7 @@ def counterweight_parts(parameters):
     }, {**adjustment, "nominal_center_mm": nominal, "occupied_arm_span_mm": occupied}
 
 
-def add_envelopes(parts, parameters, base_pairs):
+def add_envelopes(parts, parameters, base_pairs, dec_offset):
     extra = parameters.get("additional_envelopes", [])
     extra_pairs = parameters.get("additional_pairs", [])
     if not isinstance(extra, list) or not isinstance(extra_pairs, list):
@@ -104,7 +112,7 @@ def add_envelopes(parts, parameters, base_pairs):
             raise ValueError("Select unique component IDs for additional envelopes")
         if attachment not in ("world", "ra", "dec"):
             raise ValueError("Each envelope must attach to world, ra or dec")
-        parts[name] = box_envelope(item["size_mm"], item["center_mm"], attachment)
+        parts[name] = box_envelope(item["size_mm"], item["center_mm"], attachment, dec_offset)
         added.add(name)
 
     pairs = list(base_pairs)
@@ -185,6 +193,7 @@ def check_envelope(parameters, step_path=None):
     tilt = parameters["pole_elevation_deg"]
     if not 0 < tilt < 90:
         raise ValueError("Pole elevation must be between 0 and 90 degrees")
+    dec_offset = dec_axis_offset_yz_mm(parameters)
 
     pivot_z = parameters["pivot_height_mm"]
     base_width, base_depth, base_height = parameters["base_mm"]
@@ -207,10 +216,10 @@ def check_envelope(parameters, step_path=None):
     parts = {
         "base": EnvelopePart(base, "world"),
         "pier": EnvelopePart(pier, "world"),
-        "head": box_envelope(head_size, (head_offset, 0, 0), "dec"),
+        "head": box_envelope(head_size, (head_offset, 0, 0), "dec", dec_offset),
         **weight_parts,
     }
-    pairs = add_envelopes(parts, parameters, BASE_PAIRS + (ADJUSTMENT_PAIRS if adjustment is not None else ()))
+    pairs = add_envelopes(parts, parameters, BASE_PAIRS + (ADJUSTMENT_PAIRS if adjustment is not None else ()), dec_offset)
     allowances = clearance_allowances(parameters, parts, pairs)
 
     def orient(shape, ra):
@@ -253,6 +262,7 @@ def check_envelope(parameters, step_path=None):
         "continuous_clearance_limiting_part": limiting_pair[0],
         "continuous_clearance_limiting_pair": list(limiting_pair),
         "continuous_clearance_pass": reported_bound >= minimum,
+        **({"dec_axis_offset_yz_mm": dec_offset} if "dec_axis_offset_yz_mm" in parameters else {}),
         **({"counterweight_adjustment": adjustment} if adjustment is not None else {}),
         **({"geometry_uncertainty_mm": parameters["geometry_uncertainty_mm"]}
            if "geometry_uncertainty_mm" in parameters else {}),

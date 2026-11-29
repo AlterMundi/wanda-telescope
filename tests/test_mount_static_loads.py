@@ -32,22 +32,28 @@ def world_frame_torques(envelope, trial, ra, dec):
     carrier_frame = tilt @ rotate_z(math.radians(ra))
     head_frame = carrier_frame @ rotate_x(math.radians(dec))
     gravity = np.array([0, 0, -GRAVITY_M_S2])
+    dec_offset = np.array([0, *envelope.get("dec_axis_offset_yz_mm", [0, 0])]) / 1000
+    pivot = carrier_frame @ dec_offset
     weight = {**trial["counterweight"], "center_of_mass_mm": [-envelope["counterweight_mm"][2], 0, 0]}
     ra_torque, dec_torque = 0.0, 0.0
     for group, body in [("ra", weight), *((item["moves_with"], item) for item in trial["components"])]:
-        frame = carrier_frame if group == "ra" else head_frame
-        center = frame @ np.array(body["center_of_mass_mm"]) / 1000
-        torque = np.cross(center, body["mass_kg"] * gravity)
-        ra_torque += torque @ tilt[:, 2]
+        home = np.array(body["center_of_mass_mm"]) / 1000
+        center = carrier_frame @ home if group == "ra" else pivot + head_frame @ (home - dec_offset)
+        force = body["mass_kg"] * gravity
+        ra_torque += np.cross(center, force) @ tilt[:, 2]
         if group == "dec":
-            dec_torque += torque @ carrier_frame[:, 0]
+            dec_torque += np.cross(center - pivot, force) @ carrier_frame[:, 0]
     return ra_torque, dec_torque
 
 
-def test_continuous_extrema_match_a_world_frame_calculation_on_asymmetric_travel():
+@pytest.mark.parametrize("dec_offset", (None, [35, -27]))
+def test_continuous_extrema_match_a_world_frame_calculation_on_asymmetric_travel(dec_offset):
     envelope = {**json.loads(ENVELOPE.read_bytes()), "ra_range_deg": [-71, 122], "dec_range_deg": [-35, 157]}
+    if dec_offset is not None:
+        envelope["dec_axis_offset_yz_mm"] = dec_offset
     trial = json.loads(TRIAL.read_bytes())
     report = check_static_loads(envelope, trial)
+    assert report.get("dec_axis_offset_yz_mm") == dec_offset
     samples = np.array([
         world_frame_torques(envelope, trial, ra, dec)
         for ra in np.linspace(*envelope["ra_range_deg"], 40)
@@ -84,8 +90,10 @@ def test_balanced_axes_still_support_the_actual_weight():
     assert result["dec"]["total_weight_force_upper_n"] > 0
 
 
-def test_static_torque_bound_contains_mass_and_center_perturbations_and_cable_loads():
+@pytest.mark.parametrize("dec_offset", ([0, 0], [35, -27]))
+def test_static_torque_bound_contains_mass_and_center_perturbations_and_cable_loads(dec_offset):
     envelope = json.loads(ENVELOPE.read_bytes())
+    envelope["dec_axis_offset_yz_mm"] = dec_offset
     trial = json.loads(TRIAL.read_bytes())
     nominal = check_static_loads(envelope, trial)
     for sign in (-1, 1):

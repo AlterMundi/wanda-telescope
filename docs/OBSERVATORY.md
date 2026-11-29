@@ -187,6 +187,15 @@ both axis contributions for the head and uses RA alone for the
 counterweight. Subtracting those travel bounds from the minimum sampled
 distances gives the reported continuous lower bound.
 
+Measure the DEC shaft centerline in the carrier at home, before pole tilt.
+If it does not pass through the carrier origin, set `dec_axis_offset_yz_mm`
+to the measured `[Y, Z]` coordinates of that line. This model keeps DEC
+parallel to +X and RA along +Z in the carrier. All head and cable envelope
+centers are still home coordinates relative to the carrier origin. The
+clearance report and STEP rotate every DEC envelope about the shifted
+shaft and keep the RA-only geometry on its existing carrier.
+The default is `[0, 0]` for the intersecting-axis example.
+
 Use the optional `geometry_uncertainty_mm` object to account for measured
 variation around each envelope. Give one nonnegative value for every named
 part, including the base, pier, head, counterweight and any added envelope.
@@ -195,6 +204,9 @@ nominal solid at a given pose. Cover dimension and datum measurement,
 assembly play, deflection and cable position where applicable. A zero
 records a part whose selected solid already contains the full variation.
 Keep the measurements or estimates behind these values with the bench record.
+When a nominal offset has measurement uncertainty, reserve up to twice its
+transverse error among the allowances for each affected DEC body. The same
+home point can shift by that amount when it rotates about the actual pivot.
 
 The reducer subtracts both parts' allowances and the inter-pose travel bound
 from each nominal gap. For each pair, `sample_lower_bound_mm` isolates the
@@ -255,7 +267,7 @@ places a cable on an interfering path. Its dimensions are simulated. Use
 Each envelope takes a unique `id`, an `attachment`, `center_mm` and
 `size_mm`. For `world`, measure XYZ with the origin at the bottom center of
 the base. For `ra` or `dec`, measure at mechanical home in the untilted
-carrier frame, with the origin at the axis intersection and the head on +X.
+carrier frame, with the origin on the RA axis and the head on +X.
 An RA-attached part follows RA alone. A DEC-attached part follows both axes.
 
 Each additional envelope needs at least one explicit pair. Record the pairs
@@ -287,16 +299,18 @@ center along one axis from the measured reaction-force ratio. Use additional
 orientations for the other coordinates and record the measurement uncertainty.
 [Static-equilibrium equations](https://openstax.org/books/university-physics-volume-1/pages/12-1-conditions-for-static-equilibrium)
 
-Use the clearance model's home coordinates before pole tilt, with the origin
-at the intersection of the two modeled axes. RA rotates about +Z and DEC
-about +X. The head side is +X. The counterweight center lies on −X at the
+Use the clearance model's home coordinates before pole tilt, relative to the
+carrier origin on the RA axis. RA rotates about +Z. DEC rotates about +X
+through the optional `dec_axis_offset_yz_mm` coordinates. The head side is +X.
+The counterweight center lies on −X at the
 arm in `counterweight_mm`. List each part once with `moves_with: "dec"`
 for the head and parts carried by both axes, or `"ra"` for parts carried
 by RA alone. Use an absolute mass error and a radius around the measured
 center under `mass_uncertainty_kg` and `center_uncertainty_mm`. Use
 `additional_axis_torque_bound_nm` for independent bounds such as cable drag
 around each axis. Use zero for a gravity-only trial and identify that case
-in the bench record.
+in the bench record. If the DEC offset has measurement uncertainty, include
+up to twice its transverse error in each DEC body's center uncertainty.
 
 ```sh
 python -m mount.static_loads mount/envelope-example.json mount/load-example.json
@@ -306,6 +320,8 @@ The command uses the exact pole elevation and angle ranges from the
 clearance file. It computes the nominal gravity extrema over the continuous
 RA/DEC ranges and identifies the peak poses. It adds mass, center and
 disturbance bounds to give a conservative static torque for each axis.
+The DEC calculation uses the center of mass relative to its own shaft.
+The RA calculation includes the head mass carried at the shifted pivot.
 It also reports the gravity load carried by each axis and the ideal
 counterweight arm for balancing the home-frame X moment. Check that any
 new arm lies inside the real counterweight travel and rerun the clearance
