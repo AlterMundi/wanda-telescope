@@ -449,11 +449,21 @@ python -m dev_tools.verify_observation_delivery "$WANDA_ARCHIVE_HTTPS" \
 
 The command keeps the verified `latest.json` and original JPEG byte for
 byte and writes the authorized archive state as `status.json`. The bundle
-contains no session, grants, preview, or thumbnail. It becomes readable
-by archive readers once the manifest appears. An existing destination is
-never replaced. If the owner changes the archive revision during the read,
-or if a requested verification fails, the command leaves no new bundle.
-Use `--provenance simulated` when exercising a receiver with a fixture.
+contains no session, grants or preview. It becomes readable by archive
+readers once the manifest appears. An existing destination is never replaced.
+If the owner changes the archive revision during the read, or if a requested
+verification fails, the command leaves no new bundle. Use
+`--provenance simulated` when exercising a receiver with a fixture.
+
+Add `--stage-holodeck-poster` to prepare the room's smaller `poster.jpg` in
+the same private directory. The poster preserves the exact stored aspect
+ratio and pixel axes. The output report includes `staged_holodeck_poster`
+with the poster's SHA-256, dimensions and byte count for the room owner.
+The derivative is bounded to 640 pixels per edge and 128 KiB. If an exact
+smaller poster cannot be made within those bounds, the operator can stage
+the original-only bundle and let the receiving owner choose how to display it.
+The original JPEG remains the full eyepiece image.
+
 The receiver can validate the manifest digest and JPEG against the selected
 node and revision. Importing via the owning room's private authority and
 verifying the admitted reader still use the receiving check above.

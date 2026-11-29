@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import numpy as np
+from PIL import Image
 import pytest
 
 from camera.pi_still import save_still_evidence
@@ -112,6 +113,52 @@ def test_stage_bundle_keeps_exact_authorized_bytes_and_never_replaces_a_bundle(t
         delivery.main()
     assert refused.value.code == 1
     assert load_archive(target, selected["node"], selected["revision"]) == (manifest, restored, jpeg)
+
+
+def test_stage_bundle_with_poster_pins_both_jpegs_and_keeps_the_original(tmp_path, connect, monkeypatch, capsys):
+    observation, selected, requests = connect(BUNDLE)
+    target = tmp_path / "receiver"
+    stage_cli(monkeypatch, target, selected, "--stage-holodeck-poster")
+
+    assert delivery.main() == 0
+    report = json.loads(capsys.readouterr().out)
+    poster = (target / "poster.jpg").read_bytes()
+    assert report["bundle_staged"] and report["staged_holodeck_poster"] == {
+        "path": "poster.jpg", "width_px": 320, "height_px": 240,
+        "byte_count": len(poster), "sha256": sha256(poster).hexdigest(),
+    }
+    delivery.validate_archive_jpeg(poster, report["staged_holodeck_poster"])
+    assert len(poster) <= delivery.MAX_POSTER_BYTES and len(requests) == 6
+    assert load_archive(target, selected["node"], selected["revision"]) == (
+        (BUNDLE / "latest.json").read_bytes(), observation, (BUNDLE / observation["image"]["path"]).read_bytes(),
+    )
+
+
+def test_poster_preserves_stored_axes_and_exact_sensor_aspect_ratio():
+    width, height = 4056, 3040
+    image = {"width_px": width, "height_px": height}
+    frame = Image.new("RGB", (width, height), (220, 30, 20))
+    frame.paste((20, 50, 225), (width // 2, 0, width, height))
+    exif = Image.Exif()
+    exif[274] = 6  # A presentation rotation must not turn the stored axes.
+    source = BytesIO()
+    frame.save(source, format="JPEG", exif=exif)
+    archive = delivery.VerifiedArchive({"image": image}, {}, b"", source.getvalue())
+
+    poster, size = delivery.make_holodeck_poster(archive)
+    with Image.open(BytesIO(poster)) as decoded:
+        assert decoded.size == size == (507, 380)
+        assert 274 not in decoded.getexif()
+        assert decoded.getpixel((10, 10))[0] > 200
+        assert decoded.getpixel((size[0] - 11, 10))[2] > 200
+
+
+def test_staging_refuses_an_unscalable_poster_without_leaving_partial_output(tmp_path):
+    archive = delivery.VerifiedArchive({"image": {"width_px": 101, "height_px": 51}}, {}, b"", b"")
+    target = tmp_path / "receiver"
+    with pytest.raises(ValueError, match="no smaller exact-aspect poster"):
+        delivery.stage_archive_bundle(target, archive, holodeck_poster=True)
+    assert not target.exists()
 
 
 def test_stage_bundle_leaves_no_output_after_a_later_requested_check_fails(tmp_path, connect, monkeypatch):

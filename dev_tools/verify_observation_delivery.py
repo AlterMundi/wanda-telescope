@@ -6,6 +6,8 @@ from datetime import datetime, timedelta
 from getpass import GetPassWarning, getpass
 from hashlib import sha256
 from http.client import HTTPException, HTTPSConnection
+from io import BytesIO
+from math import gcd
 from pathlib import Path
 import re
 from shutil import rmtree
@@ -26,6 +28,8 @@ from web.observation_home import COOKIE, SESSION_TOKEN
 ARCHIVE_PATH = re.compile(r"(?:/[A-Za-z0-9_-][A-Za-z0-9._~-]*)+/?")
 DEFAULT_IMAGE_LIMIT = 32 * 1024 * 1024
 MAX_ROOM_BYTES = 256 * 1024
+MAX_POSTER_BYTES = 128 * 1024
+MAX_POSTER_EDGE = 640
 HOLODECK_SESSION = re.compile(r"[a-f0-9]{40}")
 CAPTURE_SESSION_HEADER = "Wanda-Capture-Session"
 
@@ -252,22 +256,50 @@ def verify_pi_delivery(jpeg, archive):
     return report
 
 
-def stage_archive_bundle(output, archive):
+def make_holodeck_poster(archive):
+    image = archive.observation["image"]
+    width, height = image["width_px"], image["height_px"]
+    scale = gcd(width, height)
+    unit_width, unit_height = width // scale, height // scale
+    unit_edge = max(unit_width, unit_height)
+    if scale == 1 or unit_edge > MAX_POSTER_EDGE:
+        raise ValueError("The stored frame has no smaller exact-aspect poster within 640 pixels")
+    factor = min(scale - 1, max(1, 320 // unit_edge))
+    size = unit_width * factor, unit_height * factor
+    with Image.open(BytesIO(archive.jpeg), formats=["JPEG"]) as source:
+        # Keep the stored pixel axes, without applying EXIF presentation transforms.
+        poster = source.resize(size, Image.Resampling.LANCZOS, reducing_gap=2.0).convert("RGB")
+    for quality in (85, 65, 45, 25):
+        with BytesIO() as output:
+            poster.save(output, format="JPEG", quality=quality, optimize=True)
+            if output.tell() <= MAX_POSTER_BYTES:
+                return output.getvalue(), size
+    raise ValueError("The exact-aspect Holodeck poster exceeds 128 KiB")
+
+
+def stage_archive_bundle(output, archive, *, holodeck_poster=False):
     parent = output.parent.resolve(strict=True)
     if not parent.is_dir() or parent.stat().st_mode & 0o077:
         raise ValueError("The bundle destination must be inside an existing private directory")
     output = parent / output.name
+    poster = make_holodeck_poster(archive) if holodeck_poster else None
     output.mkdir(mode=0o700, exist_ok=False)
     try:
         (output / "media").mkdir(mode=0o700)
         (output / archive.observation["image"]["path"]).write_bytes(archive.jpeg)
         (output / "status.json").write_bytes(manifest_bytes(archive.status))
+        if poster is not None:
+            (output / "poster.jpg").write_bytes(poster[0])
         staged_manifest = output / ".latest.json.tmp"
         staged_manifest.write_bytes(archive.manifest)
         staged_manifest.rename(output / "latest.json")
     except BaseException:
         rmtree(output)
         raise
+    if poster is not None:
+        contents, (width, height) = poster
+        return {"path": "poster.jpg", "sha256": sha256(contents).hexdigest(), "byte_count": len(contents),
+                "width_px": width, "height_px": height}
 
 
 def verify_capture_delivery(reader, observation, revision, request_id, observed_revision):
@@ -342,6 +374,7 @@ def main():
     parser.add_argument("--session-file", type=Path, help="Private local file with the authorized Home session value")
     parser.add_argument("--max-image-bytes", type=int, default=DEFAULT_IMAGE_LIMIT)
     parser.add_argument("--stage-bundle", type=Path, help="Prepare a new private offline bundle at this path")
+    parser.add_argument("--stage-holodeck-poster", action="store_true", help="Include a pinned JPEG poster in --stage-bundle")
     parser.add_argument("--capture-request-id", help="Original request ID of the selected remote capture")
     parser.add_argument("--capture-observed-revision", help="Archive revision sent with the original capture request")
     parser.add_argument("--holodeck-projection", type=Path, help="wandaObservatory object from the authorized room read")
@@ -357,6 +390,8 @@ def main():
         parser.error("For a receiving check, select the Holodeck base, room and session file together")
     if args.max_image_bytes < 1:
         parser.error("Select a positive media bound")
+    if args.stage_holodeck_poster and args.stage_bundle is None:
+        parser.error("--stage-holodeck-poster requires --stage-bundle")
     if args.pi_still is not None and args.provenance != "physical":
         parser.error("The local Pi evidence check requires a physical observation")
     if ((args.capture_request_id is None) != (args.capture_observed_revision is None)
@@ -401,8 +436,10 @@ def main():
             receiver = HolodeckReader(args.holodeck_base, sessions)
             report["holodeck"] = receiver.verify(selected, args.revision, args.holodeck_room)
         if args.stage_bundle is not None:
-            stage_archive_bundle(args.stage_bundle, archive)
+            poster = stage_archive_bundle(args.stage_bundle, archive, holodeck_poster=args.stage_holodeck_poster)
             report["bundle_staged"] = True
+            if poster is not None:
+                report["staged_holodeck_poster"] = poster
     except GetPassWarning:
         parser.exit(1, "Use an interactive terminal or a private --session-file.\n")
     except (OSError, ValueError, TypeError, KeyError, EOFError, HTTPException, Image.DecompressionBombError) as error:
