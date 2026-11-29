@@ -6,7 +6,7 @@ import { loadArchivedObservation } from "./archived-observation"
 
 const revisionHeader = "Wanda-Observation-Revision"
 
-function capture(id: string) {
+function capture(id: string, extra: Record<string, unknown> = {}) {
   const jpeg = `Fixture image ${id}`
   const manifest = JSON.stringify({
     schema: "wanda.observation/v1", state: "completed", node_id: "wanda-test", capture_id: id,
@@ -15,6 +15,7 @@ function capture(id: string) {
       width_px: 24, height_px: 16, path: `media/${id}.jpg`, mime_type: "image/jpeg",
       byte_count: jpeg.length, sha256: createHash("sha256").update(jpeg).digest("hex"),
     },
+    ...extra,
   })
   const revision = createHash("sha256").update(manifest).digest("hex")
   const status = JSON.stringify({ data: {
@@ -86,4 +87,44 @@ test("continues to verify an older archive that does not send the selection head
     .mockResolvedValueOnce(new Response(original.manifest)).mockResolvedValueOnce(new Response(original.jpeg)))
   const archive = await loadArchivedObservation(new AbortController().signal)
   expect(archive.revision).toBe(original.revision)
+  expect(archive.horizon).toBeNull()
+})
+
+const survey = { kind: "simulated", coverage_report_sha256: "d".repeat(64) }
+const horizon = {
+  schema: "wanda.horizon-samples/v1", zenith_xy_px: [11, 7],
+  samples: [
+    { image_bearing_deg: 0, state: "visible", xy_px: [22, 7] },
+    { image_bearing_deg: 90, state: "outside_bracket", xy_px: null },
+    { image_bearing_deg: 180, state: "visible", xy_px: [1, 7] },
+    { image_bearing_deg: 270, state: "unrecorded", xy_px: null },
+  ],
+}
+const pixelCoordinates = { pixel_origin: "top-left", pixel_x: "right", pixel_y: "down" }
+
+function provideArchive(extra: Record<string, unknown>) {
+  const frame = capture("surveyed", extra)
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response(frame.status, frame.revision))
+    .mockResolvedValueOnce(response(frame.manifest, frame.revision)).mockResolvedValueOnce(response(frame.jpeg, frame.revision)))
+}
+
+test("keeps the exact surveyed image points and flags incomplete horizon bearings", async () => {
+  provideArchive({ provenance: survey, orientation: { ...pixelCoordinates, horizon_samples: horizon } })
+  const archive = await loadArchivedObservation(new AbortController().signal)
+  expect(archive.horizon).toEqual({
+    zenith: [11, 7],
+    samples: [
+      { bearing: 0, state: "visible", point: [22, 7] },
+      { bearing: 90, state: "outside_bracket", point: null },
+      { bearing: 180, state: "visible", point: [1, 7] },
+      { bearing: 270, state: "unrecorded", point: null },
+    ],
+  })
+})
+
+test.each([["unverified", { provenance: { kind: "simulated" } }, "invalid surveyed horizon"],
+  ["out-of-frame", { orientation: { ...pixelCoordinates, horizon_samples: { ...horizon, zenith_xy_px: [24, 7] } } },
+    "outside the archived image"]])("refuses %s horizon geometry", async (_case, changes, message) => {
+  provideArchive({ provenance: survey, orientation: { ...pixelCoordinates, horizon_samples: horizon }, ...changes })
+  await expect(loadArchivedObservation(new AbortController().signal)).rejects.toThrow(message)
 })

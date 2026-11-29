@@ -85,6 +85,16 @@ recorded frame profile, provenance also carries `optics_setup_id` and
 `coverage_report_sha256`. These refer to the original private survey.
 `orientation.sky_solution` remains null until there is a sky calibration.
 
+When the pinned survey includes point-level geometry, the observation carries
+`orientation.horizon_samples` with schema `wanda.horizon-samples/v1`,
+`zenith_xy_px`, and `samples` ordered by `image_bearing_deg`. The bearing
+is clockwise from the stored image's positive x-axis. Each sample has a
+`state` of `visible`, `outside_bracket` or `unrecorded`. Its `xy_px`
+contains the original zero-based position of a visible horizon measurement
+and is null for the other two states. Readers should preserve this optional
+object with the rest of the orientation. Geographic bearing, lens projection
+and the intervals between surveyed points require separate calibration.
+
 Simulated exports carry explicit fixture provenance and the existing
 `fixture` status mode. Physical exports use `recorded` mode and require a
 reader that admits the physical node and its private media. The current
@@ -267,7 +277,9 @@ archive. The browser checks the selected manifest revision and the JPEG's
 SHA-256 before displaying the image. Use the selected HTTPS Home entry or
 localhost for the browser test. Unavailable and denied archives are
 displayed as such. The page renders archive metadata with simulation marked
-explicitly and offers a download of the verified JPEG.
+explicitly and offers a download of the verified JPEG. For a matching horizon
+survey, **Horizon samples** overlays the measured zenith and visible points
+on the exact image and reports outside and unconfirmed bearings.
 
 For an operator's receiving instance, set `WANDA_CAPTURE_ORIGIN` to the exact
 HTTPS Home origin also selected in the node's `home_origin`. The default

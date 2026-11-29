@@ -12,6 +12,7 @@ from PIL import Image
 from camera.pi_still import (
     STILL_PRIVATE_PREFIX, PiStillOpticsMismatch, PiStillProfileMismatch, pixel_vector, positive_gain, positive_integer,
 )
+from utils.horizon_samples import geometry_from_survey
 from utils.observation import OBSERVATION_ID, SHA256_HEX, manifest_bytes
 from utils.observation_files import read_archive_file
 
@@ -247,6 +248,9 @@ def export_pi_observation(jpeg, output, *, node_id, session_id=None, source, sti
     if coverage is not None:
         verify_coverage(observation, coverage)
         provenance["coverage_report_sha256"] = source["coverage_report"]["sha256"]
+        geometry = geometry_from_survey(coverage, image["width_px"], image["height_px"])
+        if geometry is not None:
+            observation["orientation"]["horizon_samples"] = geometry
     status = {
         "schema": "wanda.node-status/v1",
         "node_id": node_id, "latest_capture_id": capture_id, "camera_ready": False,

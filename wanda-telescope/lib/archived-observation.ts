@@ -20,6 +20,43 @@ function measured(value: unknown) {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null
 }
 
+function imagePoint(point: unknown, width: number, height: number): [number, number] {
+  if (Array.isArray(point) && point.length === 2 &&
+      typeof point[0] === "number" && point[0] >= 0 && point[0] <= width - 1 &&
+      typeof point[1] === "number" && point[1] >= 0 && point[1] <= height - 1) return [point[0], point[1]]
+  throw new Error("WANDA returned a surveyed point outside the archived image.")
+}
+
+function horizonSamples(orientation: unknown, survey: unknown, width: number, height: number) {
+  if (orientation == null) return null
+  const image = dataObject(orientation)
+  if (!Object.hasOwn(image, "horizon_samples")) return null
+  const geometry = dataObject(image.horizon_samples)
+  if (geometry.schema !== "wanda.horizon-samples/v1" || !Array.isArray(geometry.samples) ||
+      geometry.samples.length > 8 || typeof survey !== "string" || !sha256.test(survey) ||
+      image.pixel_origin !== "top-left" || image.pixel_x !== "right" || image.pixel_y !== "down") {
+    throw new Error("WANDA returned invalid surveyed horizon geometry.")
+  }
+  const zenith = imagePoint(geometry.zenith_xy_px, width, height)
+  let previous = -1
+  const samples = geometry.samples.map(value => {
+    const sample = dataObject(value)
+    const { image_bearing_deg: bearing, state } = sample
+    if (typeof bearing !== "number" || !Number.isInteger(bearing) || bearing % 45 !== 0 ||
+        bearing <= previous || bearing > 315 ||
+        (state !== "visible" && state !== "outside_bracket" && state !== "unrecorded") ||
+        (state !== "visible" && sample.xy_px !== null)) {
+      throw new Error("WANDA returned an invalid surveyed horizon sample.")
+    }
+    previous = bearing
+    return { bearing, state, point: state === "visible" ? imagePoint(sample.xy_px, width, height) : null }
+  })
+  if (![0, 90, 180, 270].every(bearing => samples.some(sample => sample.bearing === bearing))) {
+    throw new Error("WANDA returned incomplete surveyed axes.")
+  }
+  return { zenith, samples }
+}
+
 async function readArchive(path: string, signal: AbortSignal, revision?: string) {
   const headers = revision ? { [revisionHeader]: revision } : undefined
   const response = await fetch(`${endpoint}/${path}`, { cache: "no-store", signal, headers })
@@ -101,6 +138,7 @@ async function loadSelection(signal: AbortSignal) {
   const field = observation.field_of_view == null ? null : dataObject(observation.field_of_view)
   const horizontal = measured(field?.horizontal_deg)
   const vertical = measured(field?.vertical_deg)
+  const horizon = horizonSamples(observation.orientation, provenance.coverage_report_sha256, width, height)
   return {
     capture, node, capturedAt, width, height, revision, imageDigest,
     jpeg: new Blob([jpeg], { type: "image/jpeg" }),
@@ -109,5 +147,6 @@ async function loadSelection(signal: AbortSignal) {
     exposure: measured(observation.exposure_us),
     gain: measured(observation.analogue_gain),
     fieldOfView: horizontal !== null && vertical !== null ? `${horizontal}° × ${vertical}°` : null,
+    horizon,
   }
 }

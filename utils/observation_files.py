@@ -8,7 +8,8 @@ from pathlib import Path
 
 from PIL import Image
 
-from utils.observation import OBSERVATION_ID
+from utils.horizon_samples import validate_horizon_samples
+from utils.observation import OBSERVATION_ID, SHA256_HEX
 
 
 MAX_MANIFEST_BYTES = 16 * 1024
@@ -51,6 +52,15 @@ def validate_archive_manifest(manifest, node_id, revision):
     ):
         raise ValueError("Invalid observation JPEG reference")
 
+    orientation = observation.get("orientation")
+    if isinstance(orientation, dict) and "horizon_samples" in orientation:
+        coverage_digest = provenance.get("coverage_report_sha256")
+        if (
+            not isinstance(coverage_digest, str) or not SHA256_HEX.fullmatch(coverage_digest)
+            or [orientation.get(key) for key in ("pixel_origin", "pixel_x", "pixel_y")] != ["top-left", "right", "down"]
+        ):
+            raise ValueError("Surveyed horizon geometry needs a pinned survey and stored image coordinates")
+        validate_horizon_samples(orientation["horizon_samples"], image["width_px"], image["height_px"])
     return observation
 
 

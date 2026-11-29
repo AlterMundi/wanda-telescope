@@ -149,6 +149,17 @@ def test_holodeck_projection_and_original_jpeg_must_match_the_same_observation(c
     with pytest.raises(ValueError, match="JPEG does not match"):
         compare(observation, selected["revision"], projection, original[:-1])
 
+    orientation = observation["orientation"]
+    orientation["horizon_samples"] = {
+        "schema": "wanda.horizon-samples/v1", "zenith_xy_px": [0.0, 240.0],
+        "samples": [{"image_bearing_deg": 0, "state": "visible", "xy_px": [550.0, 240.0]}],
+    }
+    shared = {**orientation, "horizon_samples": {**orientation["horizon_samples"], "zenith_xy_px": [0, 240]}}
+    assert compare(observation, selected["revision"], {**projection, "orientation": shared}, original)["projection_verified"]
+    shared["horizon_samples"]["zenith_xy_px"][0] = False
+    with pytest.raises(ValueError, match="Holodeck projection differs"):
+        compare(observation, selected["revision"], {**projection, "orientation": shared}, original)
+
 
 @pytest.mark.parametrize(("case", "error", "requests_expected"), [
     ("accepted", None, 4),

@@ -11,6 +11,7 @@ from camera.pi_still import save_still_evidence
 from dev_tools.export_pi_observation import export_pi_observation
 from dev_tools.measure_fixed_fov import measure_selection
 from utils.observation import manifest_bytes
+from utils.observation_files import validate_archive_manifest
 
 
 NODE = "wanda-fov-test"
@@ -134,7 +135,35 @@ def test_qualifies_a_new_frame_using_the_exact_surveyed_optics(tmp_path, surveye
     assert exported["field_of_view"] == report["field_of_view"]
     assert exported["provenance"]["coverage_report_sha256"] == selected["coverage_report"]["sha256"]
     assert exported["pi_imaging"] == IMAGING
+    orientation = exported["orientation"]
+    assert orientation["sky_solution"] is None
+    geometry = orientation["horizon_samples"]
+    assert geometry["schema"] == "wanda.horizon-samples/v1"
+    assert geometry["zenith_xy_px"] == CENTER
+    assert len(geometry["samples"]) == 8
+    assert geometry["samples"][0] == {"image_bearing_deg": 0, "state": "visible", "xy_px": [270, 140]}
     assert str(tmp_path) not in (tmp_path / "night/latest.json").read_text()
+    assert "survey_method" not in geometry
+
+
+def test_export_and_archive_keep_unsurveyed_sections_unresolved(tmp_path):
+    _, selection = survey(tmp_path, assembly="enclosed", obstructed=90, source=OPTICS, imaging=IMAGING)
+    selection["rays"][1].pop("horizon_xy")
+    report = measure_selection(tmp_path, selection)
+    path = tmp_path / "coverage.json"
+    raw = manifest_bytes(report)
+    path.write_bytes(raw)
+    source = {**OPTICS, "coverage_report": {"path": str(path), "sha256": sha256(raw).hexdigest()}}
+    exported = export_pi_observation(tmp_path / "enclosed.jpg", tmp_path / "archived", node_id=NODE, source=source)
+    geometry = exported["orientation"]["horizon_samples"]
+    assert geometry["samples"][1] == {"image_bearing_deg": 45, "state": "unrecorded", "xy_px": None}
+    assert geometry["samples"][2] == {"image_bearing_deg": 90, "state": "outside_bracket", "xy_px": None}
+    manifest = manifest_bytes(exported)
+    assert validate_archive_manifest(manifest, NODE, sha256(manifest).hexdigest()) == exported
+    geometry["samples"][2]["xy_px"] = [160, 230]
+    invalid = manifest_bytes(exported)
+    with pytest.raises(ValueError, match="Invalid surveyed horizon sample"):
+        validate_archive_manifest(invalid, NODE, sha256(invalid).hexdigest())
 
 
 @pytest.mark.parametrize("change", ["crop", "mode", "image", "transform", "lens", "setup", "mirror", "unobserved"])

@@ -8,11 +8,11 @@ from pathlib import Path
 from PIL import Image
 
 from dev_tools.export_pi_observation import load_object, optics_profile
+from utils.horizon_samples import AXIS_BEARINGS, BEARINGS
 from utils.observation import OBSERVATION_ID, SHA256_HEX, manifest_bytes
 from utils.observation_files import load_archive, read_archive_file
 
 
-BEARINGS = frozenset(range(0, 360, 45))
 MAX_SELECTION_BYTES = 64 * 1024
 
 
@@ -118,7 +118,7 @@ def measure_selection(root, selection):
         if bearing in results:
             raise ValueError(f"Ray bearing {bearing}° was selected more than once")
         results[bearing] = measurement
-    if not {0, 90, 180, 270} <= results.keys():
+    if not AXIS_BEARINGS <= results.keys():
         raise ValueError("The field-of-view axes need 0°, 90°, 180° and 270° sightings")
 
     axes = {"horizontal": axis_bracket(results[0], results[180]), "vertical": axis_bracket(results[90], results[270])}

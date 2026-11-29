@@ -193,6 +193,16 @@ def verify_archive_delivery(reader, *, node, revision, provenance, image_limit=D
     return observation
 
 
+def same_json_value(first, second):
+    if isinstance(first, dict) and isinstance(second, dict):
+        return first.keys() == second.keys() and all(same_json_value(first[key], second[key]) for key in first)
+    if isinstance(first, list) and isinstance(second, list):
+        return len(first) == len(second) and all(same_json_value(left, right) for left, right in zip(first, second))
+    if type(first) in (int, float) and type(second) in (int, float):
+        return first == second
+    return type(first) is type(second) and first == second
+
+
 def verify_holodeck_projection(observation, revision, projection, original):
     image = observation["image"]
     expected = {
@@ -204,7 +214,7 @@ def verify_holodeck_projection(observation, revision, projection, original):
     if (
         projection["phase"] not in ("latest", "offline") or type(projection.get("simulated")) is not bool
         or utc(projection["capturedAt"]) != utc(observation["completed_at_utc"])
-        or manifest_bytes(projection["orientation"]) != manifest_bytes(observation["orientation"])
+        or not same_json_value(projection["orientation"], observation["orientation"])
         or any(key not in projection or projection[key] != value for key, value in expected.items())
     ):
         raise ValueError("The Holodeck projection differs from the archived WANDA observation")

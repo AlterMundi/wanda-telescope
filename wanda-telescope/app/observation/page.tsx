@@ -59,6 +59,7 @@ export default function ObservationPage() {
 }
 
 function ObservationDetails({ archive, imageUrl }: { archive: Archive; imageUrl: string }) {
+  const [showHorizon, setShowHorizon] = useState(false)
   const measurements = [
     ["Node", archive.node],
     ["Recorded UTC", archive.capturedAt],
@@ -68,18 +69,55 @@ function ObservationDetails({ archive, imageUrl }: { archive: Archive; imageUrl:
     ["Field of view", archive.fieldOfView ?? "Unknown"],
   ]
   if (archive.lens) measurements.push(["Lens", archive.lens])
+  const horizon = archive.horizon
+  const visible = horizon?.samples.filter(sample => sample.point !== null) ?? []
+  const outside = horizon?.samples.filter(sample => sample.state === "outside_bracket").length ?? 0
+
+  function position([x, y]: [number, number]) {
+    return { left: `${100 * (x + 0.5) / archive.width}%`, top: `${100 * (y + 0.5) / archive.height}%` }
+  }
 
   return (
     <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
       <figure className="overflow-hidden rounded-xl border border-border bg-card">
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src={imageUrl} alt="Archived WANDA camera image" width={archive.width} height={archive.height}
-          className="max-h-[66vh] w-full bg-black object-contain" />
+        <div className="bg-black">
+          <div className="relative mx-auto" style={{ width: `min(100%, ${66 * archive.width / archive.height}vh)` }}>
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={imageUrl} alt="Archived WANDA camera image" width={archive.width} height={archive.height}
+              className="block h-auto w-full" />
+            {horizon && showHorizon && (
+              <div className="pointer-events-none absolute inset-0" aria-hidden="true" data-horizon-overlay>
+                <span className="absolute size-4 -translate-x-1/2 -translate-y-1/2 border-2 border-amber-300 outline outline-1 outline-black"
+                  data-zenith style={position(horizon.zenith)} />
+                {visible.map(({ bearing, point }) => point && (
+                  <span key={bearing} data-horizon-bearing={bearing}
+                    className="absolute size-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-cyan-200 outline outline-1 outline-black"
+                    style={position(point)} />
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
         <figcaption className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
           <span className="text-base font-medium">{archive.simulated ? "Simulated capture" : "Recorded capture"}</span>
+          {horizon && (
+            <Button type="button" variant="outline" className="min-h-11 text-base" aria-pressed={showHorizon}
+              onClick={() => setShowHorizon(value => !value)}>
+              Horizon samples
+            </Button>
+          )}
           <a href={imageUrl} download={`${archive.capture}.jpg`} className="text-base text-primary hover:underline">
             Download JPEG
           </a>
+          {horizon && showHorizon && (
+            <div className="w-full space-y-2 text-sm">
+              <p>{visible.length} of 8 bearings show the horizon. {outside} outside the surveyed field. {8 - visible.length - outside} unconfirmed.</p>
+              <div className="flex flex-wrap gap-x-4 gap-y-2">
+                <span className="flex items-center gap-2"><span aria-hidden="true" className="size-3 border-2 border-amber-700 dark:border-amber-300" /> Zenith</span>
+                <span className="flex items-center gap-2"><span aria-hidden="true" className="size-3 rounded-full border-2 border-cyan-700 dark:border-cyan-200" /> Visible horizon</span>
+              </div>
+            </div>
+          )}
         </figcaption>
       </figure>
       <div className="grid min-w-0 gap-5">

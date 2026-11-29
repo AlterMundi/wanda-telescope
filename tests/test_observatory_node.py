@@ -390,6 +390,8 @@ def test_protected_capture_preserves_the_qualified_coverage_reference(tmp_path, 
     assert frame["capture_id"] == receipt["capture_id"]
     assert frame["provenance"]["coverage_report_sha256"] == source["coverage_report"]["sha256"]
     assert frame["field_of_view"] == coverage["field_of_view"]
+    baseline = json.loads((bundle / "latest.json").read_bytes())
+    assert frame["orientation"]["horizon_samples"] == baseline["orientation"]["horizon_samples"]
 
 
 @pytest.fixture
