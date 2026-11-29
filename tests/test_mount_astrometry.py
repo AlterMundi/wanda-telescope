@@ -10,7 +10,9 @@ import pytest
 
 from camera.pi_still import save_still_evidence
 from dev_tools.export_pi_observation import export_pi_observation
-from dev_tools.measure_mount_astrometry import measure_drive_error, measure_selection
+from dev_tools.measure_mount_astrometry import exposure_midpoint, measure_drive_error, measure_selection
+from mount.equatorial_bench import SIDEREAL_RATE_DEG_S
+from tests.test_mount_tracking_rate import run_trial, snapshot, time_at, tracking_fixture
 from utils.observation import manifest_bytes
 
 
@@ -112,6 +114,13 @@ def test_tracking_refuses_mixed_provenance_and_missing_sensor_time(tmp_path):
             })
 
 
+def test_full_exposure_must_finish_before_image_receipt():
+    observation = {"provenance": {"kind": "simulated"}, "started_at_utc": time_at(0),
+                   "completed_at_utc": time_at(1.5), "exposure_us": 2_000_000}
+    with pytest.raises(ValueError, match="full tracking exposure must finish"):
+        exposure_midpoint(observation)
+
+
 def test_tracking_refuses_out_of_order_captures_and_different_sky_field(tmp_path):
     first = frame(tmp_path, "first", 359.999, 0)
     second = frame(tmp_path, "second", 0.001, 10)
@@ -145,6 +154,66 @@ def drive_trial(root, *, changed_cycle=False):
                             dec=north / 3600, exposure_us=int(duration * 1_000_000)))
     return {"node_id": NODE, "provenance": "simulated",
             "tracking": [{"id": "two-drive-periods", "frames": frames, "drive_period": DRIVE_PERIOD}]}
+
+
+@pytest.fixture
+def tracked_sky(tmp_path):
+    sky = drive_trial(tmp_path)
+    mechanical = tracking_fixture(tmp_path)
+    mechanical.update(
+        node_id=NODE, exposures=sky["tracking"][0]["frames"],
+        samples=[{**snapshot(tmp_path, second), "mechanical_deg": {"ra": second * SIDEREAL_RATE_DEG_S, "dec": 4}}
+                 for second in range(-5, 116, 30)],
+    )
+    process, _ = run_trial(tmp_path, mechanical)
+    assert process.returncode == 0, process.stderr
+    raw = process.stdout.encode()
+    report = tmp_path / "mechanical-report.json"
+    report.write_bytes(raw)
+    sky["tracking"][0]["mechanical_tracking"] = {
+        "path": report.name, "sha256": sha256(raw).hexdigest(), "assembly_id": mechanical["assembly_id"],
+        "pier_side": mechanical["pier_side"],
+    }
+    return sky, report
+
+
+def test_cli_binds_sky_drift_to_exact_exposures_in_the_mechanical_tracking_run(tmp_path, tracked_sky):
+    selection, report = tracked_sky
+    path = tmp_path / "bound-sky.json"
+    path.write_bytes(manifest_bytes(selection))
+    run = subprocess.run([sys.executable, "-m", "dev_tools.measure_mount_astrometry", str(path)], check=True,
+                         capture_output=True, text=True, timeout=15)
+    result = json.loads(run.stdout)["tracking"][0]
+    assert result["mechanical_tracking"] == {
+        "report_sha256": sha256(report.read_bytes()).hexdigest(), "assembly_id": "wanda-stop-fixture", "pier_side": "east",
+        "qualified_sample_interval_utc": [time_at(-4.95), time_at(114.95)], "matched_exposure_count": 17,
+    }
+    assert result["drive_model"]["fit"]["drift_east_north_arcsec_per_min"] == pytest.approx([4.5, -2.1], abs=1e-5)
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    ("failed_run", "passing mechanical tracking report"), ("other_side", "assembly and pier side"),
+    ("other_revision", "exact exposure pinned"), ("edited_shutter_interval", "match its timing"),
+    ("too_late", "within the mechanical tracking samples"),
+])
+def test_sky_frames_cannot_borrow_mechanical_tracking_evidence(tmp_path, tracked_sky, change, message):
+    selection, report = tracked_sky
+    altered = json.loads(report.read_bytes())
+    if change == "failed_run":
+        altered["tracking_rate_pass"] = False
+    elif change == "other_side":
+        altered["pier_side"] = "west"
+    elif change == "other_revision":
+        altered["exposures"][0]["manifest_sha256"] = "f" * 64
+    elif change == "edited_shutter_interval":
+        altered["exposures"][0]["exposure_interval_utc"][1] = time_at(0.4)
+    else:
+        altered["samples"][0]["measured_at_utc"] = time_at(1)
+    raw = manifest_bytes(altered)
+    report.write_bytes(raw)
+    selection["tracking"][0]["mechanical_tracking"]["sha256"] = sha256(raw).hexdigest()
+    with pytest.raises(ValueError, match=message):
+        measure_selection(tmp_path, selection)
 
 
 def test_drive_fit_recovers_drift_and_fundamental_with_different_exposure_lengths(tmp_path):

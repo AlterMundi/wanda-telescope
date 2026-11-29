@@ -897,6 +897,16 @@ image trails before drawing conclusions about higher-frequency errors or
 attributing the motion to the drive. Insufficient coverage leaves the fit null
 and preserves the raw results.
 
+To link the sky analysis to the mechanical trial, include every sky frame
+under `exposures` in the `mount.tracking_rate` selection. In the matching
+astrometry `tracking` entry, set `mechanical_tracking` with the `path` and
+`sha256` of the passing rate report and the selected `assembly_id` and
+`pier_side`. The astrometry CLI then verifies the node, provenance, capture
+IDs, manifest and JPEG digests, and full shutter intervals. Each selected
+exposure must fit inside the mechanical measurement window after the clock
+uncertainty is applied. The report retains the rate report digest and number
+of matched exposures. Controller state is observed at the selected samples.
+
 ### Measure polar alignment from an RA sweep
 
 After the mechanical travel and recovery trials, choose a clear arc on one

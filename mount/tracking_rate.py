@@ -9,7 +9,7 @@ from pathlib import Path
 from PIL import Image
 
 from dev_tools.export_pi_observation import load_object
-from dev_tools.measure_mount_astrometry import exposure_midpoint, object_list
+from dev_tools.measure_mount_astrometry import exposure_interval, object_list
 from dev_tools.probe_onstepx import FIRMWARE_REFERENCE, FIRMWARE_VERSION, STATUS, decode_mount_status
 from mount.axis_calibration import SIDES
 from mount.equatorial_bench import SIDEREAL_RATE_DEG_S
@@ -64,11 +64,7 @@ def exposure_report(root, selection, evidence, start, end):
     _, observation, _ = load_archive(root / path, selection["node_id"], digest)
     if observation["provenance"]["kind"] != selection["provenance"]:
         raise ValueError("The selected exposure and tracking trial must use the same provenance")
-    exposure_midpoint(observation)
-    opened = utc_time(observation["started_at_utc"])
-    closed = opened + timedelta(microseconds=observation["exposure_us"])
-    if closed > utc_time(observation["completed_at_utc"]):
-        raise ValueError("The full exposure must finish before the image was received")
+    opened, closed = exposure_interval(observation)
     return {
         "capture_id": observation["capture_id"], "manifest_sha256": digest,
         "image_sha256": observation["image"]["sha256"], "exposure_us": observation["exposure_us"],

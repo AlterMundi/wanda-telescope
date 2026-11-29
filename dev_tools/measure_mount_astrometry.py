@@ -11,6 +11,8 @@ from pathlib import Path
 from PIL import Image
 
 from dev_tools.export_pi_observation import load_object
+from mount.equatorial_bench import finite_number
+from mount.onstepx_evidence import pinned_file, utc_time
 from utils.observation import OBSERVATION_ID, SHA256_HEX, manifest_bytes
 from utils.observation_files import load_archive, read_archive_file
 
@@ -102,7 +104,7 @@ def pointing_error(frame, target):
     return {**frame.result, "target_icrs_deg": target, "pointing_error_arcsec": commanded.separation(frame.center).arcsec}
 
 
-def exposure_midpoint(observation):
+def exposure_interval(observation):
     started, exposure = observation["started_at_utc"], observation["exposure_us"]
     if not isinstance(started, str) or type(exposure) is not int or exposure <= 0:
         raise ValueError("Tracking requires a UTC exposure start and measured exposure time")
@@ -113,10 +115,15 @@ def exposure_midpoint(observation):
         raise ValueError("Physical tracking requires same-frame libcamera time and exposure")
     start = datetime.fromisoformat(started)
     received = datetime.fromisoformat(observation["completed_at_utc"])
-    midpoint = start + timedelta(microseconds=exposure) / 2
-    if start.utcoffset() != timedelta(0) or received.utcoffset() != timedelta(0) or midpoint > received:
-        raise ValueError("Tracking requires valid UTC exposure and receipt times")
-    return midpoint
+    end = start + timedelta(microseconds=exposure)
+    if start.utcoffset() != timedelta(0) or received.utcoffset() != timedelta(0) or end > received:
+        raise ValueError("The full tracking exposure must finish before image receipt on the same UTC timebase")
+    return start, end
+
+
+def exposure_midpoint(observation):
+    start, end = exposure_interval(observation)
+    return start + (end - start) / 2
 
 
 def frame_optics(frame):
@@ -236,6 +243,44 @@ def measure_tracking(run_id, frames, *, drive_period=None):
     return result
 
 
+def verify_mechanical_tracking(root, ref, frames, *, node, provenance):
+    report = load_object(pinned_file(root, ref["path"], ref["sha256"]), "Mechanical tracking report")
+    assembly, side = ref["assembly_id"], ref["pier_side"]
+    if (not isinstance(assembly, str) or not OBSERVATION_ID.fullmatch(assembly) or side not in ("east", "west")
+            or report.get("schema") != "wanda.mount-tracking-rate-report/v1" or report.get("tracking_rate_pass") is not True
+            or tuple(report.get(key) for key in ("node_id", "provenance", "assembly_id", "pier_side")) != (
+                node, provenance, assembly, side,
+            )):
+        raise ValueError("Use a passing mechanical tracking report for the selected node, provenance, assembly and pier side")
+
+    samples = object_list(report["samples"], "Mechanical tracking samples")
+    uncertainty = report["criteria"]["time_uncertainty_s"]
+    if (len(samples) < 3 or any(sample.get("tracking_state_observed") is not True for sample in samples)
+            or not finite_number(uncertainty) or uncertainty < 0):
+        raise ValueError("Mechanical tracking must be observed at each sample with a known timestamp error")
+    times = [utc_time(sample["measured_at_utc"]) for sample in samples]
+    clock_error = timedelta(seconds=uncertainty)
+    if any(second - first <= 2 * clock_error for first, second in zip(times, times[1:])):
+        raise ValueError("Mechanical tracking samples must be ordered beyond their timestamp error")
+    start, end = times[0] + clock_error, times[-1] - clock_error
+
+    selected = object_list(report["exposures"], "Mechanical tracking exposures")
+    exposures = {entry["capture_id"]: entry for entry in selected}
+    if len(exposures) != len(selected):
+        raise ValueError("Mechanical tracking exposures must be distinct")
+    for frame in frames:
+        capture = exposures.get(frame.result["capture_id"])
+        if (capture is None or capture.get("inside_tracking_samples") is not True
+                or any(capture.get(key) != frame.result[key] for key in ("manifest_sha256", "image_sha256", "exposure_us"))):
+            raise ValueError("Every sky frame needs the exact exposure pinned by the mechanical tracking report")
+        opened, closed = exposure_interval(frame.observation)
+        if (list(map(utc_time, capture["exposure_interval_utc"])) != [opened, closed]
+                or not start <= opened <= closed <= end):
+            raise ValueError("The full sky exposure must match its timing within the mechanical tracking samples")
+    return {"report_sha256": ref["sha256"], "assembly_id": assembly, "pier_side": side,
+            "qualified_sample_interval_utc": [start.isoformat(), end.isoformat()], "matched_exposure_count": len(frames)}
+
+
 def measure_selection(root, selection):
     node_id, kind = selection.get("node_id"), selection.get("provenance")
     if not isinstance(node_id, str) or not OBSERVATION_ID.fullmatch(node_id):
@@ -246,12 +291,17 @@ def measure_selection(root, selection):
         pointing_error(solve_frame(root, item, node_id, kind), item.get("target_icrs_deg"))
         for item in object_list(selection.get("pointing", []), "Pointing captures")
     ]
-    tracking = [
-        measure_tracking(run.get("id"), [
+    tracking = []
+    for run in object_list(selection.get("tracking", []), "Tracking runs"):
+        frames = [
             solve_frame(root, item, node_id, kind) for item in object_list(run.get("frames"), "Tracking frames")
-        ], drive_period=run.get("drive_period"))
-        for run in object_list(selection.get("tracking", []), "Tracking runs")
-    ]
+        ]
+        result = measure_tracking(run.get("id"), frames, drive_period=run.get("drive_period"))
+        if "mechanical_tracking" in run:
+            result["mechanical_tracking"] = verify_mechanical_tracking(
+                root, run["mechanical_tracking"], frames, node=node_id, provenance=kind,
+            )
+        tracking.append(result)
     if not pointing and not tracking:
         raise ValueError("Select at least one pointing capture or tracking run")
     return {
