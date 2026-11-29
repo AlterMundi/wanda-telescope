@@ -7,6 +7,7 @@ import sqlite3
 from threading import Lock
 from uuid import uuid4
 
+from dev_tools.motion_watchdog import WatchdogLink
 from dev_tools.probe_onstepx import FIRMWARE_REFERENCE, stationary_gem_status
 from dev_tools.tracking_window import TrackingWindow
 from mount.motion_journal import MotionConflict, MotionJournal, retained_receipt, retained_status
@@ -19,7 +20,8 @@ class JournaledOnStepXFixture:
 
     has_command_journal = True
 
-    def __init__(self, controller, directory, *, node_id, targets, bench_revision, permit, tracking=None, inhibit=None):
+    def __init__(self, controller, directory, *, node_id, targets, bench_revision, permit,
+                 tracking=None, inhibit=None, watchdog=None):
         if (
             type(controller) is not OnStepXMotion or not callable(permit)
             or not isinstance(node_id, str) or not OBSERVATION_ID.fullmatch(node_id)
@@ -30,8 +32,10 @@ class JournaledOnStepXFixture:
             )
         ):
             raise ValueError("Select the serial fixture, node, pinned bench revision, targets and local permit")
-        if (tracking is not None or inhibit is not None) and (
-            type(tracking) is not TrackingWindow or tracking.bench_revision != bench_revision or not callable(inhibit)
+        if (tracking is not None or inhibit is not None or watchdog is not None) and (
+            type(tracking) is not TrackingWindow or tracking.bench_revision != bench_revision
+            or (watchdog is None and not callable(inhibit))
+            or (watchdog is not None and (type(watchdog) is not WatchdogLink or inhibit is not None))
         ):
             raise ValueError("Select the tracking window for this bench and its independent simulated inhibit")
         self.node_id = node_id
@@ -40,11 +44,13 @@ class JournaledOnStepXFixture:
         self._permit = permit
         self._tracking = tracking
         self._inhibit = inhibit
+        self._watchdog = watchdog
         self._tracking_event = None
         self._calibration = sha256(manifest_bytes({
             "protocol_reference": FIRMWARE_REFERENCE, "bench_revision": bench_revision,
             "targets": {key: asdict(value) for key, value in self._targets.items()},
             **({"tracking_window": tracking.configuration()} if tracking is not None else {}),
+            **({"independent_watchdog": True} if watchdog is not None else {}),
         })).hexdigest()
         self._lock = Lock()
         self._instance = uuid4().hex
@@ -63,12 +69,20 @@ class JournaledOnStepXFixture:
     def _record_tracking_stop(self, reason, idle):
         self._tracking.cancel()
         inhibited = None
-        if not idle:
+        watchdog_idle = None
+        if self._watchdog is not None:
+            if idle:
+                watchdog_idle = self._watchdog.confirm_idle()
+            else:
+                self._watchdog.trip()
+        elif not idle:
             try:
                 inhibited = self._inhibit(reason) is True
             except Exception:
                 inhibited = False
         self._tracking_event = {"reason": reason, "controller_idle_reported": idle, "inhibit_confirmed": inhibited}
+        if self._watchdog is not None:
+            self._tracking_event["watchdog_idle_acknowledged"] = watchdog_idle
         self._fence(reason)
 
     def _stop_tracking(self, reason):
@@ -85,6 +99,8 @@ class JournaledOnStepXFixture:
         with self._lock:
             if self._tracking is not None and self._tracking.active:
                 reason = self._fault or self._tracking.poll()
+                if reason is None and self._watchdog is not None and not self._watchdog.keepalive():
+                    reason = "TRACKING_WATCHDOG_UNAVAILABLE"
                 if reason:
                     self._stop_tracking(reason)
 
@@ -141,6 +157,9 @@ class JournaledOnStepXFixture:
         with self._lock:
             return retained_status(self._journal.lookup((node_id, actor, operation_id)), node_id, operation_id)
 
+    def _arm_tracking(self, side):
+        return self._tracking.arm(side) and (self._watchdog is None or self._watchdog.arm())
+
     def _apply(self, command, target):
         operation = command["operation"]
         if operation == "slew":
@@ -148,7 +167,7 @@ class JournaledOnStepXFixture:
         if operation == "track":
             return self._controller.start_sidereal(
                 permits=lambda side: self._permit(command, None, side),
-                final_permit=self._tracking.arm if self._tracking is not None else None,
+                final_permit=self._arm_tracking if self._tracking is not None else None,
             )
         return self._controller.stop()
 
@@ -183,6 +202,8 @@ class JournaledOnStepXFixture:
                 if operation == "stop" and self._tracking is not None and self._tracking.active:
                     if ack["controller_idle_reported"]:
                         self._tracking.cancel()
+                        if self._watchdog is not None and not self._watchdog.confirm_idle():
+                            self._fence("TRACKING_WATCHDOG_UNAVAILABLE")
                     else:
                         self._record_tracking_stop("TRACKING_STOP_UNVERIFIED", False)
                 self._last_readback = ack["controller_status"]

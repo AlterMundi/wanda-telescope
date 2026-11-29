@@ -1,0 +1,161 @@
+from contextlib import closing
+import json
+from select import select
+import signal
+import socket
+import subprocess
+import sys
+from threading import Thread
+from time import monotonic, sleep
+
+import pytest
+
+from dev_tools.motion_watchdog import WatchdogLink, run_watchdog
+from dev_tools.onstepx_command_fixture import JournaledOnStepXFixture
+from dev_tools.wanda_observation import NODE_ID
+from mount.bench_review import review_bench
+from mount.motion_journal import MotionConflict
+from mount.onstepx_motion import OnStepXMotion
+from tests.test_motion_journal import ACTOR, command
+from tests.test_mount_axis_calibration import trial as calibration_inputs
+from tests.test_mount_bench_review import selection
+from tests.test_onstepx_command_fixture import FixturePort
+from tests.test_onstepx_motion import FIRMWARE, TARGET
+from tests.test_onstepx_tracking_window import BenchClock, guarded
+from utils.observation import manifest_bytes
+
+
+WATCHDOG_PROCESS = """
+import json
+import os
+from pathlib import Path
+from socket import socket
+import sys
+from time import monotonic
+
+from dev_tools.motion_watchdog import run_watchdog
+
+with socket(fileno=int(sys.argv[1])) as channel:
+    def cut(reason):
+        Path(sys.argv[2]).write_text(json.dumps({'reason': reason, 'who': os.getpid(), 'at': monotonic()}))
+
+    run_watchdog(channel, cut, keepalive_timeout_s=0.8, run_limit_s=5.0)
+"""
+
+
+OWNER_PROCESS = """
+import json
+from pathlib import Path
+from socket import socket
+import sys
+from time import monotonic, sleep
+
+from dev_tools.motion_watchdog import WatchdogLink
+from dev_tools.onstepx_command_fixture import JournaledOnStepXFixture
+from dev_tools.wanda_observation import NODE_ID
+from mount.onstepx_motion import OnStepXMotion
+from tests.test_motion_journal import ACTOR, command
+from tests.test_onstepx_command_fixture import FixturePort
+from tests.test_onstepx_motion import FIRMWARE, TARGET
+from tests.test_onstepx_tracking_window import BenchClock, guarded
+
+root = Path(sys.argv[2])
+channel = socket(fileno=int(sys.argv[1]))
+port = FixturePort()
+guard = guarded((root / 'bench.json').read_bytes(), BenchClock())
+mount = JournaledOnStepXFixture(OnStepXMotion(port, FIRMWARE, timeout=0.05), root / 'journal',
+    node_id=NODE_ID, targets={'fixed-field': TARGET}, bench_revision=guard.bench_revision, permit=lambda *_: True,
+    tracking=guard, watchdog=WatchdogLink(channel, timeout_s=0.25))
+mount.confirm_local_home(lambda _: True)
+ack, created = mount.command(ACTOR, command(mount, 'guarded-start', 'track'))
+assert created and ack['wire_ack']['controller_status']['tracking'] and port.sent.count(b':Te#') == 1
+print(json.dumps({'controller_tracking': True, 'at': monotonic()}), flush=True)
+sleep(15)
+"""
+
+
+@pytest.mark.parametrize(("interruption", "expected"), [(signal.SIGKILL, "owner_disconnected"),
+                                                            (signal.SIGSTOP, "keepalive_timeout")])
+def test_independent_process_cuts_an_admitted_serial_tracking_run(tmp_path, selection, interruption, expected):
+    (tmp_path / "bench.json").write_bytes(manifest_bytes(review_bench(tmp_path, selection)))
+    output = tmp_path / "inhibit.json"
+    control, reader = socket.socketpair()
+    with control, reader:
+        watcher = subprocess.Popen([sys.executable, "-c", WATCHDOG_PROCESS, str(reader.fileno()), str(output)],
+                                   pass_fds=(reader.fileno(),), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        reader.close()
+        try:
+            owner = subprocess.Popen([sys.executable, "-c", OWNER_PROCESS, str(control.fileno()), str(tmp_path)],
+                                     pass_fds=(control.fileno(),), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            control.close()
+            try:
+                assert select([owner.stdout], [], [], 6)[0], "WANDA did not acknowledge the emulated tracking command"
+                ready_line = owner.stdout.readline()
+                assert ready_line, owner.communicate(timeout=2)[1].decode()
+                observed = json.loads(ready_line)
+                assert observed["controller_tracking"]
+                owner.send_signal(interruption)
+                _, stderr = watcher.communicate(timeout=5)
+                assert watcher.returncode == 0, stderr.decode()
+                cut = json.loads(output.read_bytes())
+                assert cut["reason"] == expected and cut["who"] == watcher.pid != owner.pid
+                assert cut["at"] >= observed["at"]
+                if interruption == signal.SIGSTOP:
+                    assert owner.poll() is None
+            finally:
+                if owner.poll() is None:
+                    owner.kill()
+                owner.communicate(timeout=3)
+        finally:
+            if watcher.poll() is None:
+                watcher.kill()
+            watcher.communicate(timeout=3)
+
+
+def test_bridge_disconnection_before_admission_cannot_start_tracking(tmp_path, selection):
+    raw = manifest_bytes(review_bench(tmp_path, selection))
+    window, port = guarded(raw, BenchClock()), FixturePort()
+    owner, receiver = socket.socketpair()
+    receiver.close()
+    with owner, closing(JournaledOnStepXFixture(
+        OnStepXMotion(port, FIRMWARE, timeout=0.05), tmp_path / "journal", node_id=NODE_ID,
+        targets={"fixed-field": TARGET}, bench_revision=window.bench_revision, permit=lambda *_: True,
+        tracking=window, watchdog=WatchdogLink(owner, timeout_s=0.1),
+    )) as mount:
+        mount.confirm_local_home(lambda _: True)
+        request = command(mount, "missing-watchdog", "track")
+        with pytest.raises(MotionConflict) as refused:
+            mount.command(ACTOR, request)
+        assert refused.value.code == "MOTION_REFUSED" and b":Te#" not in port.sent
+        assert mount.command_status(NODE_ID, ACTOR, "missing-watchdog") is None and not window.active
+
+
+@pytest.mark.parametrize(("ending", "expected"), [("hard_limit", "run_limit"),
+                                                 ("verified_idle", None), ("unknown_stop", "owner_stop_unverified")])
+def test_watchdog_lease_has_a_hard_limit_and_distinguishes_stop_confirmations(ending, expected):
+    owner, receiver = socket.socketpair()
+    reasons = []
+    with owner, receiver:
+        def listen():
+            with receiver:
+                run_watchdog(receiver, reasons.append, keepalive_timeout_s=0.6, run_limit_s=0.9)
+
+        listener = Thread(target=listen, daemon=True)
+        listener.start()
+        link = WatchdogLink(owner, timeout_s=0.3)
+        try:
+            assert link.arm()
+            if ending == "verified_idle":
+                assert link.confirm_idle()
+                owner.close()
+            elif ending == "unknown_stop":
+                link.trip()
+            else:
+                cutoff = monotonic() + 3
+                while monotonic() < cutoff and link.keepalive():
+                    sleep(0.06)
+        finally:
+            owner.close()
+            listener.join(timeout=3)
+        assert not listener.is_alive()
+        assert reasons == ([] if expected is None else [expected])

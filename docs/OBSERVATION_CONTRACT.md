@@ -639,9 +639,21 @@ calls the separate inhibit and records its confirmation separately. A new
 command requires local home recovery after an automatic stop. Run
 `python -m pytest -q tests/test_onstepx_tracking_window.py` for the rehearsal.
 
-The local tick can detect a missed check when it next runs. Physical acceptance
-needs a watchdog and drive inhibit that operate through process loss, and
-measured timing from fault detection to rest under load.
+The fixture can also use a `WatchdogLink` instead of the in-process `inhibit`
+callback. The local harness passes one end of a private Unix socket pair to the
+WANDA fixture and the other to a separate process running `run_watchdog`.
+Give that process the emulated inhibit output, a maximum keepalive gap and an
+absolute run limit. Tracking requires its arm acknowledgement before WANDA
+sends motion. Successful local feedback checks keep the lease open until the
+absolute limit. A verified idle readback ends the lease. Connection loss, a
+missed keepalive or an unverified stop cause the watchdog owner to record
+its own inhibit outcome.
+
+Run `python -m pytest -q tests/test_motion_watchdog.py` to exercise actual
+process exit and a suspended process, plus expiry despite continued
+keepalives. This rehearsal uses a second process on the same host and an
+emulated output. Physical acceptance requires a drive inhibit that survives
+host failure and measured time from fault detection to rest under load.
 
 Physical operation requires a controller binding qualified on the bench,
 independent outcome and position measurements, surveyed limits, local interlocks
