@@ -127,6 +127,39 @@ sample with its original timestamps. Follow the owning node's
 to select the assembly, firmware and maximum age. Use `--simulated`
 with an emulator, including in the first end-to-end route check.
 
+### Rehearse the OnStepX movement exchanges
+
+The [motion transport](../mount/onstepx_motion.py) uses an explicitly owned,
+already-open serial port with the operator's bounded write timeout. It
+checks the selected product, version and pinmap and serializes exchanges.
+The caller supplies its current local permit tied to independent position,
+clearance, hold, stop and path evidence. GoTo takes the exact native RA/DEC
+selected by the caller, reads the target back, and checks the firmware's
+predicted arrival pier side. The caller retains the coordinate-frame
+conversion, assessed route and valid interval. Recheck both axes with
+independent instruments before commissioning a motor command.
+
+The transport distinguishes the unframed single-byte replies to movement
+commands from the framed status and coordinate queries. It records the
+reply and immediate controller status as an acceptance record. A valid
+path requires the expected controller configuration and pier sides and
+zero custom tracking offsets. The controller can start tracking as part
+of its first GoTo. A stopped-axis measurement and plate-solved image
+establish the separate completion result.
+
+A regular stop requests a slew abort and disables tracking, then records
+the controller's reported state. A lost or ambiguous reply fences the
+transport. The operator confirms the outcome locally using the physical
+interlock and an independent reference before creating a fresh transport.
+The movement client and physical interlocks have separate acceptance
+tests. The HTTP fixture still uses modeled movement.
+[Pinned OnStepX command reference](https://github.com/hjd1964/OnStepX/blob/dcf7e002a80c9b0fd522f506281e45f0152369b5/docs/COMMAND_REFERENCE.md#goto--sync--alignment)
+· [First-GoTo tracking behavior](https://github.com/hjd1964/OnStepX/blob/dcf7e002a80c9b0fd522f506281e45f0152369b5/src/telescope/mount/goto/Goto.cpp#L103-L108)
+
+```sh
+python -m pytest -q tests/test_onstepx_motion.py
+```
+
 ### Check the moving envelope
 
 The [parametric model](../mount/envelope.py) checks the camera and
