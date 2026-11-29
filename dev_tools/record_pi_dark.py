@@ -3,12 +3,14 @@
 import argparse
 from datetime import datetime
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 import re
 
 from PIL import Image
 
 from camera.pi_still import PiStillProfile
+from dev_tools.check_pi_first_light import jpeg_diagnostics
 from dev_tools.export_pi_observation import load_object, optics_profile, read_verified_pi_still, select_times
 from dev_tools.run_pi_first_light import REPORT_NAME as LIGHT_REPORT, open_pi_camera
 from utils.observation import OBSERVATION_ID, SHA256_HEX, manifest_bytes
@@ -20,7 +22,7 @@ MAX_REPORT_BYTES = 64 * 1024
 FRAME_BUNDLE = re.compile(r"observations/(image_[0-9]{4})")
 
 
-def select_light(run, capture_id, *, report_sha256=None):
+def select_light(run, capture_id, *, report_sha256=None, inspect_jpeg=False, region=None):
     run = Path(run).resolve(strict=True)
     raw = read_archive_file(run / LIGHT_REPORT, MAX_REPORT_BYTES)
     digest = sha256(raw).hexdigest()
@@ -61,13 +63,17 @@ def select_light(run, capture_id, *, report_sha256=None):
     profile = optics_profile(light)
     if profile is None or profile["pi_imaging"]["sensor_model"].casefold() != sensor.casefold():
         raise ValueError("The selected light needs complete same-frame sensor mode, crop and transform")
-    return {
+    result = {
         "first_light_report_sha256": digest, "session_verified": report["session_verified"],
         "node_id": node, "capture_id": capture_id, "manifest_sha256": revision,
         "image_sha256": light["image"]["sha256"], "completed_at_utc": light["completed_at_utc"],
         "camera_id": camera_id, "sensor": sensor, "optics": profile,
         "exposure_us": light["exposure_us"], "analogue_gain": light["analogue_gain"],
     }
+    if inspect_jpeg:
+        with Image.open(BytesIO(archived), formats=["JPEG"]) as decoded:
+            result["jpeg_diagnostics"] = jpeg_diagnostics(decoded, region)
+    return result
 
 
 def capture_dark(jpeg, light, profile, camera_factory):
@@ -87,8 +93,8 @@ def capture_dark(jpeg, light, profile, camera_factory):
         camera.cleanup()
 
 
-def compare_dark(jpeg, light, profile, report):
-    evidence, record, image, _ = read_verified_pi_still(jpeg)
+def compare_dark(jpeg, light, profile, report, *, region=None):
+    evidence, record, image, contents = read_verified_pi_still(jpeg)
     started, completed = select_times(record)
     report["dark"] = {
         "file": jpeg.name, "evidence_sha256": sha256(evidence).hexdigest(), "image": image,
@@ -106,12 +112,24 @@ def compare_dark(jpeg, light, profile, report):
         report["issues"].append("The dark sensor mode, crop, transform or JPEG dimensions differ from the light")
     if datetime.fromisoformat(completed) < datetime.fromisoformat(light["completed_at_utc"]):
         report["issues"].append("The dark receipt precedes the selected light frame")
+    if not report["issues"]:
+        with Image.open(BytesIO(contents), formats=["JPEG"]) as decoded:
+            dark_pixels = jpeg_diagnostics(decoded, region)
+        light_pixels = light["jpeg_diagnostics"]
+        report["dark"]["jpeg_diagnostics"] = dark_pixels
+        report["jpeg_comparison"] = {
+            "identical_decoded_rgb": light_pixels["decoded_rgb_sha256"] == dark_pixels["decoded_rgb_sha256"],
+            "light_minus_dark_median_luminance_code": (
+                light_pixels["luminance_quantiles_code"]["p50"] - dark_pixels["luminance_quantiles_code"]["p50"]
+            ),
+        }
 
 
-def record_dark(run, output, *, capture_id, cover, exposure_tolerance_us=0, gain_tolerance=0, camera_factory=open_pi_camera):
+def record_dark(run, output, *, capture_id, cover, exposure_tolerance_us=0, gain_tolerance=0,
+                region=None, camera_factory=open_pi_camera):
     if not isinstance(cover, str) or not cover.strip():
         raise ValueError("Describe the opaque cover used to block light at capture")
-    light = select_light(run, capture_id)
+    light = select_light(run, capture_id, inspect_jpeg=True, region=region)
     profile = PiStillProfile(light["exposure_us"], light["analogue_gain"], exposure_tolerance_us, gain_tolerance)
     output = Path(output).resolve()
     output.mkdir(mode=0o700, exist_ok=False)
@@ -128,7 +146,7 @@ def record_dark(run, output, *, capture_id, cover, exposure_tolerance_us=0, gain
         report["issues"].append(str(error))
     if jpeg.exists() or not report["issues"]:
         try:
-            compare_dark(jpeg, light, profile, report)
+            compare_dark(jpeg, light, profile, report, region=region)
         except (OSError, ValueError, TypeError, KeyError, OverflowError, Image.DecompressionBombError) as error:
             report["issues"].append(str(error))
     report["matched"] = report["dark"] is not None and not report["issues"]
@@ -146,10 +164,13 @@ def main():
     parser.add_argument("--cover", required=True, help="Operator description of the opaque cover in place")
     parser.add_argument("--exposure-tolerance-us", type=int, default=0)
     parser.add_argument("--gain-tolerance", type=float, default=0)
+    parser.add_argument("--region", type=int, nargs=4, metavar=("X", "Y", "WIDTH", "HEIGHT"),
+                        help="Compare luminance in the same stored-pixel rectangle on both JPEGs")
     args = parser.parse_args()
     try:
         report = record_dark(args.run, args.output, capture_id=args.capture_id, cover=args.cover,
-                             exposure_tolerance_us=args.exposure_tolerance_us, gain_tolerance=args.gain_tolerance)
+                             exposure_tolerance_us=args.exposure_tolerance_us, gain_tolerance=args.gain_tolerance,
+                             region=args.region)
     except (OSError, ValueError, TypeError, KeyError, OverflowError, Image.DecompressionBombError) as error:
         parser.exit(1, f"{error}\n")
     print(args.output.resolve() / DARK_REPORT)

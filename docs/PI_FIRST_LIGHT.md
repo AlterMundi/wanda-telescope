@@ -43,6 +43,16 @@ actual module before selecting overlays or drivers. The historical
 Select that setup only after identifying matching hardware.
 [Raspberry Pi camera software reference](https://www.raspberrypi.com/documentation/accessories/camera-software.html#list-cameras)
 
+An Arducam board marked `UC-517` is an IMX477 candidate. Arducam uses that
+marking in its IMX477 board drawing and lists products with different
+optics, such as the B0270 with a motorized IR-cut filter and the B0272 with
+motorized focus. Record the complete SKU or board revision if available and
+the installed lens. Select any model-specific focus or filter configuration
+after native detection and SKU identification. Measure coverage with the
+final lens, sensor mode and housing for the all-sky configuration.
+[Arducam UC-517 board drawing](https://blog.arducam.com/camarray-arducam-12mp-imx477-synchronized-stereo-camera-bundle-kit/)
+· [Arducam IMX477 product matrix](https://docs.arducam.com/Raspberry-Pi-Camera/High-Resolution/High-Resolution-Camera/#selection-guide)
+
 When several devices are attached, record the exact `Id` from the Picamera2
 inventory alongside its model and physical connector. The numeric order of
 the enumeration can differ. Keep the same selected ID for the bench and
@@ -133,6 +143,13 @@ That comparison is a bench diagnostic. The command exits with status 1 if any
 expected pair or exposure/gain readback is missing or invalid. A complete
 report can still show a mismatch. Preserve the actual sensor mode and clock
 source with the bench notes and keep the images and metadata local.
+
+The report also includes the encoded JPEG luminance percentiles, fractions
+at code values 0 and 255, and any exposure groups that decoded to identical
+RGB pixels. Use `--region X Y WIDTH HEIGHT` with zero-based stored-pixel
+coordinates for a clear sky patch inside the lens footprint. The duplicate
+check covers the full stored image. Review flat or repeated images alongside
+the exposure readbacks before selecting a night frame.
 
 Run the WANDA two-frame session with tracking off. Choose one verified
 light frame for the private [matched dark control](#record-a-matched-dark-control).
@@ -260,7 +277,11 @@ bench establishes a suitable absolute tolerance for that setting.
 
 `dark-reference.json` records the light manifest and original image digests,
 the dark JPEG and evidence digests, the measured controls, and the
-operator's description of the cover. The dark JPEG and its sidecar stay
+operator's description of the cover. When the pair matches, the report also
+compares decoded JPEGs, including the difference in median luminance and
+whether the RGB pixels were identical. Use `--region X Y WIDTH HEIGHT` to
+measure the same sky patch in both frames, excluding the black ring or nearby
+lamps. These diagnostics use encoded JPEG values. The dark JPEG and its sidecar stay
 in the private directory. Exit 0 means the recorded settings and imaging
 profile matched. Exit 2 preserves a failed or incomplete comparison. Exit 1
 reports invalid input or a failure writing the output. Use a new output

@@ -33,7 +33,7 @@ def test_cli_pairs_dark_to_measured_light_controls_and_preserves_private_bytes(t
     out = tmp_path / "dark"
     monkeypatch.setattr(sys, "argv", [
         "record_pi_dark", str(night), str(out), "--capture-id", capture["capture_id"],
-        "--cover", "fixture cap",
+        "--cover", "fixture cap", "--region", "2", "3", "7", "5",
     ])
     assert dark.main() == 0
     receipt = json.loads((out / dark.DARK_REPORT).read_bytes())
@@ -46,6 +46,8 @@ def test_cli_pairs_dark_to_measured_light_controls_and_preserves_private_bytes(t
     assert receipt["dark"]["pi_imaging"] == capture["pi_imaging"]
     assert receipt["dark"]["image"]["sha256"] == sha256((out / "dark.jpg").read_bytes()).hexdigest()
     assert receipt["dark"]["evidence_sha256"] == sha256((out / ".wanda-frame-dark.jpg.json").read_bytes()).hexdigest()
+    assert receipt["light"]["jpeg_diagnostics"]["region_xywh_px"] == receipt["dark"]["jpeg_diagnostics"]["region_xywh_px"] == [2, 3, 7, 5]
+    assert receipt["jpeg_comparison"] == {"identical_decoded_rgb": False, "light_minus_dark_median_luminance_code": 30}
     assert {path.name for path in out.iterdir()} == {"dark.jpg", ".wanda-frame-dark.jpg.json", dark.DARK_REPORT}
     assert hardware.capture_request.call_count == 3 and hardware.close.call_count == 2
     frame.release.assert_called_once_with()
@@ -66,6 +68,7 @@ def test_dark_with_different_readback_is_preserved_without_a_match(tmp_path, pi,
                               camera_factory=backend)
     assert not result["matched"] and message in result["issues"][0]
     assert result["dark"] is not None
+    assert "jpeg_comparison" not in result
     assert (out / "dark.jpg").is_file()
     assert not (out / "latest.json").exists()
     frame.release.assert_called_once_with()
@@ -92,3 +95,14 @@ def test_dark_wrong_camera_is_closed_without_an_additional_exposure(tmp_path, pi
     assert not result["matched"] and result["dark"] is None
     assert "different camera" in result["issues"][0]
     assert hardware.capture_request.call_count == 2 and hardware.close.call_count == 2
+
+
+def test_exact_light_dark_pixels_are_reported_without_changing_the_controls_match(tmp_path, pi):
+    night, report = run(tmp_path, pi)
+    backend, hardware = pi
+    frame = dark_request(hardware)
+    frame.make_array.return_value = np.full((12, 24, 3), 30, dtype=np.uint8)
+    result = dark.record_dark(night, tmp_path / "dark", capture_id=report["frames"][1]["capture_id"],
+                              cover="fixture cap", camera_factory=backend)
+    assert result["matched"]
+    assert result["jpeg_comparison"] == {"identical_decoded_rgb": True, "light_minus_dark_median_luminance_code": 0}

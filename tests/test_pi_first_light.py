@@ -45,3 +45,35 @@ def test_command_keeps_partial_results_and_flags_missing_or_invalid_artifacts(tm
     ]
     assert third["issues"] == ["jpeg_missing", "metadata_invalid"]
     assert fourth["issues"] == fifth["issues"] == ["jpeg_missing", "metadata_missing"]
+
+
+def test_ladder_detects_repeated_pixels_across_distinct_jpegs(tmp_path, monkeypatch, capsys):
+    original = tmp_path / "100000.jpg"
+    Image.new("RGB", (32, 16), 0).save(original)
+    raw = original.read_bytes()
+    # A JPEG comment changes the encoded bytes but leaves the image unchanged.
+    (tmp_path / "200000.jpg").write_bytes(raw[:2] + b"\xff\xfe\x00\x04ok" + raw[2:])
+    Image.new("RGB", (32, 16), (255, 255, 255)).save(tmp_path / "400000.jpg")
+    for exposure in (100_000, 200_000, 400_000):
+        (tmp_path / f"{exposure}.json").write_text(json.dumps({"ExposureTime": exposure, "AnalogueGain": 1.25}))
+    monkeypatch.setattr(sys, "argv", ["check", str(tmp_path), "100000", "200000", "400000", "--region", "3", "2", "5", "4"])
+    assert main() == 0
+    report = json.loads(capsys.readouterr().out)
+    first, second, third = report["frames"]
+    assert first["image"]["sha256"] != second["image"]["sha256"]
+    assert report["duplicate_decoded_frame_groups_us"] == [[100_000, 200_000]]
+    dark = first["jpeg_diagnostics"]
+    assert dark == second["jpeg_diagnostics"] and dark["region_xywh_px"] == [3, 2, 5, 4]
+    assert dark["occupied_luminance_codes"] == 1 and dark["zero_luminance_fraction"] == 1
+    assert dark["luminance_quantiles_code"] == {"p01": 0, "p50": 0, "p99": 0}
+    bright = third["jpeg_diagnostics"]
+    assert bright["max_luminance_fraction"] == 1 and bright["luminance_quantiles_code"]["p50"] == 255
+
+
+def test_luminance_region_coordinates_are_checked_without_losing_valid_metadata(tmp_path):
+    jpeg = tmp_path / "100000.jpg"
+    Image.new("RGB", (12, 8)).save(jpeg)
+    (tmp_path / "100000.json").write_text('{"ExposureTime":100000,"AnalogueGain":1}')
+    report = read_pair(tmp_path, 100_000, (10, 5, 6, 2))
+    assert report["issues"] == ["jpeg_region_invalid"] and report["within_tolerance"] is True
+    assert report["image"]["sha256"] == sha256(jpeg.read_bytes()).hexdigest() and report["jpeg_diagnostics"] is None
