@@ -11,7 +11,8 @@ from tempfile import TemporaryDirectory
 from PIL import Image
 
 from camera.pi_still import (
-    STILL_PRIVATE_PREFIX, PiStillOpticsMismatch, PiStillProfileMismatch, pixel_vector, positive_gain, positive_integer,
+    STILL_PRIVATE_PREFIX, PiStillOpticsMismatch, PiStillProfileMismatch, lens_position_dioptres,
+    pixel_vector, positive_gain, positive_integer,
 )
 from utils.horizon_samples import geometry_from_survey, projection_from_survey
 from utils.observation import OBSERVATION_ID, SHA256_HEX, manifest_bytes
@@ -137,7 +138,21 @@ def optics_profile(observation):
     assembly = selected_optical_assembly(provenance)
     if assembly is not None:
         profile["optical_assembly"] = assembly
+    if "lens_position_dioptres" in observation:
+        position = lens_position_dioptres(observation["lens_position_dioptres"])
+        if position is None:
+            raise ValueError("Invalid same-frame lens position")
+        profile["lens_position_dioptres"] = position
     return profile
+
+
+def matches_optics_profile(observation, expected):
+    profile = optics_profile(observation)
+    if profile is None or not isinstance(expected, dict):
+        return False
+    if "lens_position_dioptres" not in expected:
+        profile.pop("lens_position_dioptres", None)
+    return profile == expected
 
 
 def verify_coverage(observation, report):
@@ -145,11 +160,11 @@ def verify_coverage(observation, report):
     assembly = selected_optical_assembly(provenance)
     if assembly is not None and report.get("assembly") != assembly:
         raise ValueError("The selected coverage report does not match the frame's optical assembly")
-    profile = optics_profile(observation)
     if (
-        profile is None or not provenance.get("optics_setup_id")
+        not provenance.get("optics_setup_id")
         or observation["node_id"] != report.get("node_id") or provenance["kind"] != report.get("provenance")
-        or provenance["optics_setup_id"] != report.get("optics_setup_id") or profile != report.get("optics_profile")
+        or provenance["optics_setup_id"] != report.get("optics_setup_id")
+        or not matches_optics_profile(observation, report.get("optics_profile"))
     ):
         raise ValueError("The selected coverage report does not match the frame's optics and imaging profile")
     pose = report.get("fixed_pose_id")
@@ -247,7 +262,8 @@ def verify_pi_observation_still(jpeg, observation, archived):
         or provenance.get("source_record_sha256") != digest or observation["capture_id"] != "pi-" + digest
         or original != archived or (observation["started_at_utc"], observation["completed_at_utc"]) != (started, completed)
         or provenance.get("clock") != ("libcamera-and-node-utc" if started else "node-receipt-utc")
-        or any(observation.get(key) != record.get(key) for key in ("exposure_us", "analogue_gain", "pi_imaging"))
+        or any(observation.get(key) != record.get(key)
+               for key in ("exposure_us", "analogue_gain", "pi_imaging", "lens_position_dioptres"))
     ):
         raise ValueError("The observation does not match the original Pi still and its capture evidence")
     return digest
@@ -300,9 +316,14 @@ def export_pi_observation(jpeg, output, *, node_id, session_id=None, source, sti
     imaging = record.get("pi_imaging")
     if imaging is not None:
         observation["pi_imaging"] = imaging
+    if "lens_position_dioptres" in record:
+        position = lens_position_dioptres(record["lens_position_dioptres"])
+        if position is None:
+            raise ValueError("Invalid same-frame lens position")
+        observation["lens_position_dioptres"] = position
     if expected_optics is not None:
-        if optics_profile(observation) != expected_optics:
-            raise PiStillOpticsMismatch("The saved still differs from the selected sensor mode, crop, transform or image dimensions")
+        if not matches_optics_profile(observation, expected_optics):
+            raise PiStillOpticsMismatch("The saved still differs from the selected optics and imaging profile")
     elif imaging is not None:
         validate_imaging(imaging)
     if imaging is not None:

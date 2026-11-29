@@ -211,21 +211,26 @@ def test_physical_delivery_requires_measured_optics_even_with_a_verified_jpeg(tm
     (None, None),
     ("sidecar", "does not match the original Pi still"),
     ("manifest_controls", "does not match the original Pi still"),
+    ("manifest_focus", "does not match the original Pi still"),
     ("receiver_rounds", "does not preserve the original UTC timestamp"),
 ])
 def test_delivery_matches_original_pi_evidence_and_keeps_submillisecond_time(tmp_path, connect, monkeypatch, capsys, changed, error):
     original = tmp_path / "night.jpg"
     received = "2026-01-02T00:00:01.234567Z"
-    save_still_evidence(original, np.zeros((8, 10, 3), dtype=np.uint8), {"ExposureTime": 100_000, "AnalogueGain": 1.25},
+    save_still_evidence(original, np.zeros((8, 10, 3), dtype=np.uint8),
+                        {"ExposureTime": 100_000, "AnalogueGain": 1.25, "LensPosition": 0.0},
                         received, {}, imaging=IMAGING)
     bundle = tmp_path / "archive"
     export_pi_observation(original, bundle, node_id="wanda-timing-fixture", source={
         **OPTICS, "field_of_view": {"horizontal_deg": 178, "vertical_deg": 179, "method": "Scripted angular fixture"},
     })
-    if changed == "manifest_controls":
+    if changed in ("manifest_controls", "manifest_focus"):
         path = bundle / "latest.json"
         manifest = json.loads(path.read_bytes())
-        manifest["exposure_us"] += 10_000
+        if changed == "manifest_controls":
+            manifest["exposure_us"] += 10_000
+        else:
+            manifest["lens_position_dioptres"] = 0.5
         path.write_bytes(manifest_bytes(manifest))
     observation, selected, _ = connect(bundle)
     sidecar = tmp_path / ".wanda-frame-night.jpg.json"
@@ -256,7 +261,7 @@ def test_delivery_matches_original_pi_evidence_and_keeps_submillisecond_time(tmp
     assert delivery.main() == 0
     proof = json.loads(capsys.readouterr().out)
     assert proof["pi_still"] == {"source_record_sha256": record_digest, "completed_at_utc": received,
-                                 "exposure_us": 100_000, "analogue_gain": 1.25}
+                                 "exposure_us": 100_000, "analogue_gain": 1.25, "lens_position_dioptres": 0.0}
     assert proof["holodeck"]["original_sha256"] == sha256(original.read_bytes()).hexdigest()
     assert (target / "latest.json").read_bytes() == (bundle / "latest.json").read_bytes()
 

@@ -377,6 +377,11 @@ The `pi_imaging` object records the opened sensor model, sensor output size,
 bit depth and orientation transform of the completed still, plus its
 `ScalerCrop` in native sensor pixels. Missing fields are null. The decoded
 JPEG dimensions stay separate from the sensor mode and crop.
+When Picamera2 supplies `LensPosition` for that request, the evidence and
+observation retain it as `lens_position_dioptres`. Zero is an infinity
+position reading. Check the sharpness of a distant target or the night sky
+to verify the actual focus. With a manual lens that supplies no readback,
+record and preserve the physical focus setting during the survey and capture.
 [Picamera2 sensor configuration](https://datasheets.raspberrypi.com/camera/picamera2-manual.pdf)
 · [libcamera ScalerCrop](https://docs.libcamera.org/master/internal-api/namespacelibcamera_1_1controls.html)
 
@@ -528,7 +533,8 @@ absolute local `path` and the exact `sha256` of `coverage.json` to the source
 information. The report must belong to the same node and setup. WANDA also
 matches the lens, recorded optical assembly, sensor mode, crop, image dimensions
 and orientation before including the measured field and the report's digest in
-a new observation.
+a new observation. If the calibration frame recorded a lens position, the new
+frame must report that same value.
 The survey can follow the first night if its optics and fixed pose still
 match the night frame. Re-export the original JPEG and retain the original
 run report when selecting the new [protected startup archive](OBSERVATION_CONTRACT.md#bind-the-archive-to-a-running-wanda-node).

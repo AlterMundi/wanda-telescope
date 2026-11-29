@@ -245,8 +245,11 @@ def verify_pi_delivery(jpeg, archive):
     optics = optics_profile(observation)
     if optics is None or optics["pi_imaging"]["sensor_model"].casefold() != observation["provenance"]["sensor"].casefold():
         raise ValueError("The delivered Pi still needs the matching same-frame sensor, mode, crop and transform")
-    return {"source_record_sha256": digest, "completed_at_utc": observation["completed_at_utc"],
-            "exposure_us": observation["exposure_us"], "analogue_gain": observation["analogue_gain"]}
+    report = {"source_record_sha256": digest, "completed_at_utc": observation["completed_at_utc"],
+              "exposure_us": observation["exposure_us"], "analogue_gain": observation["analogue_gain"]}
+    if "lens_position_dioptres" in optics:
+        report["lens_position_dioptres"] = optics["lens_position_dioptres"]
+    return report
 
 
 def stage_archive_bundle(output, archive):

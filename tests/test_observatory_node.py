@@ -577,12 +577,17 @@ def surveyed_first_light(tmp_path, pi):
     source = {key: value for key, value in LIGHT_SOURCE.items() if key != "field_of_view"}
     source.update(optics_setup_id="first-night-optics", fixed_pose_id="first-night-pose", optical_assembly="enclosed")
     backend, hardware = pi
+    frames = list(hardware.capture_request.side_effect)
+    for frame in frames:
+        frame.get_metadata.return_value["LensPosition"] = 0.0
+    hardware.capture_request.side_effect = frames
     night, report = run(tmp_path, pi, source=source, camera_factory=lambda directory: backend(str(directory), still_mode=MODE))
     selected = report["frames"][1]
     original_bundle = night / selected["bundle"]
     original_manifest = (original_bundle / "latest.json").read_bytes()
     original = json.loads(original_manifest)
     assert original["field_of_view"] is None and report["session_verified"]
+    assert original["lens_position_dioptres"] == selected["lens_position_dioptres"] == 0.0
     sky = night / "first-light/image_0002.jpg"
 
     calibration_jpeg = tmp_path / "calibration.jpg"
@@ -595,7 +600,7 @@ def surveyed_first_light(tmp_path, pi):
         pixels[round(xy[1]), round(xy[0])] = 255
         rays.append({"bearing_deg": bearing, "visible_xy": xy, "horizon_xy": xy,
                      "visible_altitude_deg": 0, "outside_altitude_deg": -2})
-    save_still_evidence(calibration_jpeg, pixels, {"ExposureTime": 10_000, "AnalogueGain": 1.0},
+    save_still_evidence(calibration_jpeg, pixels, {"ExposureTime": 10_000, "AnalogueGain": 1.0, "LensPosition": 0.0},
                         "2026-01-02T00:00:00Z", {}, imaging=original["pi_imaging"])
     calibration = tmp_path / "calibration-bundle"
     export_pi_observation(calibration_jpeg, calibration, node_id=LIGHT_NODE, source=source)
@@ -650,10 +655,11 @@ def test_later_survey_qualifies_the_original_night_frame_for_protected_capture(s
     assert startup["orientation"]["horizon_samples"]["zenith_xy_px"] == [11.5, 5.5]
     assert startup["image"]["sha256"] == json.loads(original)["image"]["sha256"]
     assert startup["capture_id"] == json.loads(original)["capture_id"]
+    assert startup["lens_position_dioptres"] == 0.0
     assert (original_bundle / "latest.json").read_bytes() == original
     assert sha256((path.parent / "run" / REPORT_NAME).read_bytes()).hexdigest() == settings["first_light"]["report_sha256"]
 
-    dark_request(hardware)
+    dark_request(hardware, LensPosition=0.0)
     client.set_cookie("__Host-home", CAPTURE_COOKIE)
     capture = client.post(CAPTURE_PATH, json={"node_id": LIGHT_NODE, "request_id": "post-survey",
                             "observed_revision": settings["revision"]}, headers={"Origin": ORIGIN})
@@ -666,6 +672,25 @@ def test_later_survey_qualifies_the_original_night_frame_for_protected_capture(s
     repeated = client.get(OBSERVATORY_PREFIX + "/latest.json").get_json()
     assert repeated["exposure_us"] == startup["exposure_us"] and repeated["analogue_gain"] == startup["analogue_gain"]
     assert repeated["field_of_view"] == startup["field_of_view"]
+    assert repeated["lens_position_dioptres"] == startup["lens_position_dioptres"]
+
+
+@pytest.mark.parametrize("reported_position", (None, 0.5))
+def test_protected_capture_keeps_the_frame_but_refuses_a_focus_mismatch(surveyed_first_light, home, reported_position):
+    path, settings, camera, hardware, _, _ = surveyed_first_light
+    frame = dark_request(hardware, LensPosition=reported_position)
+    client = create_configured_observatory(path, camera).test_client()
+    client.set_cookie("__Host-home", CAPTURE_COOKIE)
+    result = client.post(CAPTURE_PATH, json={"node_id": LIGHT_NODE, "request_id": "focus-check",
+                         "observed_revision": settings["revision"]}, headers={"Origin": ORIGIN})
+
+    assert result.status_code == 409 and result.get_json()["code"] == "CAPTURE_OPTICS_READBACK_FAILED"
+    frame.release.assert_called_once_with()
+    journal = Path(settings["journal"])
+    saved, = journal.glob("*/.wanda-frame-capture.jpg.json")
+    assert saved.with_name("capture.jpg").is_file()
+    assert json.loads(saved.read_bytes()).get("lens_position_dioptres") == reported_position
+    assert not list(journal.glob("*/observation/latest.json"))
 
 
 def test_protected_capture_rejects_an_optical_assembly_change(surveyed_first_light):

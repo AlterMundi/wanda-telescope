@@ -99,6 +99,10 @@ def positive_gain(value):
     return value if type(value) in (int, float) and 0 < value < math.inf else None
 
 
+def lens_position_dioptres(value):
+    return value if type(value) in (int, float) and -math.inf < value < math.inf else None
+
+
 def control_range(limits, *, allow_zero=False):
     """Read Picamera2's (min, max, default) or older control ranges."""
     if isinstance(limits, (tuple, list)) and len(limits) >= 2:
@@ -176,6 +180,9 @@ def save_still_evidence(filename, frame, metadata, received_at, requested, *, ra
         }
     if imaging is not None:
         record["pi_imaging"] = imaging
+    lens_position = lens_position_dioptres(metadata.get("LensPosition"))
+    if lens_position is not None:
+        record["lens_position_dioptres"] = lens_position
     evidence_path = destination.with_name(f"{STILL_PRIVATE_PREFIX}{destination.name}.json")
     raw_path = evidence_path.with_suffix(".dng")
     if raw_dng is not None:

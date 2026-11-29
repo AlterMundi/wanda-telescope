@@ -241,14 +241,17 @@ def surveyed_optics(tmp_path):
 def test_qualifies_a_new_frame_using_the_exact_surveyed_optics(tmp_path, surveyed_optics):
     report, selected = surveyed_optics
     assert report["optics_profile"]["pi_imaging"] == IMAGING
+    assert "lens_position_dioptres" not in report["optics_profile"]
     jpeg = tmp_path / "night.jpg"
-    save_still_evidence(jpeg, np.zeros((280, 320, 3), dtype=np.uint8), {}, "2025-01-02T00:00:00Z", {}, imaging=IMAGING)
+    save_still_evidence(jpeg, np.zeros((280, 320, 3), dtype=np.uint8), {"LensPosition": 0.0},
+                        "2025-01-02T00:00:00Z", {}, imaging=IMAGING)
     exported = export_pi_observation(jpeg, tmp_path / "night", node_id=NODE, source=selected)
 
     assert exported["capture_id"] != report["capture_id"]
     assert exported["field_of_view"] == report["field_of_view"]
     assert exported["provenance"]["coverage_report_sha256"] == selected["coverage_report"]["sha256"]
     assert exported["pi_imaging"] == IMAGING
+    assert exported["lens_position_dioptres"] == 0.0
     orientation = exported["orientation"]
     assert orientation["sky_solution"] is None
     geometry = orientation["horizon_samples"]

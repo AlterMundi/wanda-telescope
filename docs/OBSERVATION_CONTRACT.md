@@ -80,8 +80,10 @@ leaves `started_at_utc` null. The source information also identifies
 sensor, lens and clock source as reported by the operator. Optional measured
 field of view gives the horizontal and vertical extents and method.
 Pi stills can include `pi_imaging` with the sensor mode, crop and transform
-recorded for the capture. Provenance can record the operator-reported
-`optical_assembly` as `bare` or `enclosed`. When present, the assembly must
+recorded for the capture. When the camera reports a position for the saved
+frame, `lens_position_dioptres` preserves its same-frame readback. Provenance
+can record the operator-reported `optical_assembly` as `bare` or `enclosed`.
+When present, the assembly must
 match the selected survey. When the report matches the recorded frame
 profile, provenance pins the private survey with `coverage_report_sha256`
 and identifies the setup with `optics_setup_id`.
@@ -207,8 +209,10 @@ exposure, gain and imaging profile remain tied to the original still.
 
 When the startup frame has complete imaging metadata, each saved remote
 still must match its sensor sampling, sensor crop, transform and JPEG
-dimensions before it can receive a completed receipt. A mismatch leaves
-the still and its metadata in the local journal workspace for diagnosis.
+dimensions before it can receive a completed receipt. If the startup frame
+recorded a lens position, each protected still must also report that value.
+A mismatch leaves the still and its metadata in the local journal workspace
+for diagnosis.
 The operator-supplied optics setup identifies the lens and field
 calibration. Hold that physical setup fixed across the selected captures.
 

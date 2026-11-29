@@ -177,7 +177,7 @@ def verify_frames(directory, *, node_id, session_id, source, exposure_us, report
         measured = observation["exposure_us"]
         measured_gain = observation["analogue_gain"]
         tolerance = max(1_000, exposure_us // 100)
-        report["frames"].append({
+        frame = {
             "bundle": str(bundle.relative_to(directory)),
             "manifest_sha256": revision,
             "capture_id": observation["capture_id"],
@@ -187,7 +187,10 @@ def verify_frames(directory, *, node_id, session_id, source, exposure_us, report
             "coverage_report_sha256": observation["provenance"].get("coverage_report_sha256"),
             "exposure_within_tolerance": None if measured is None else abs(measured - exposure_us) <= tolerance,
             "analogue_gain_within_tolerance": assess_analogue_gain(report, measured_gain),
-        })
+        }
+        if "lens_position_dioptres" in observation:
+            frame["lens_position_dioptres"] = observation["lens_position_dioptres"]
+        report["frames"].append(frame)
 
 
 def validate_interrupted_still(image, sidecar, report):
