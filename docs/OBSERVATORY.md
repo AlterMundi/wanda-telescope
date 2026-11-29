@@ -1003,3 +1003,35 @@ scale on that grid before comparing measurements with a JPEG-based budget.
 Keep the camera mode and processing fixed for the short-exposure controls.
 A stellar profile with too few usable green samples needs more sampling or
 a different measurement. [RawPy Bayer access](https://letmaik.github.io/rawpy/api/rawpy.RawPy.html)
+
+#### Evaluate a series of long exposures against the short controls
+
+Use the same command with a private JSON selection whose `schema` is
+`wanda.mount-trails-series-selection/v1`. Set `node_id` and `provenance`,
+and list short-to-short pairs in `controls` and short-to-long pairs in
+`fields`. Each entry selects a pair JSON by `path` and `sha256`. Each field
+also selects the long exposure's `wcs` file, relative to its pair JSON, and
+`wcs_sha256`. Use Astropy to verify distinct field centers. Select at least
+three isolated stars per pair. Use the same camera setup, gain and pixel
+grid throughout. Physical series retain the Pi imaging profile and
+`optics_setup_id`.
+
+In `criteria`, choose `min_long_exposure_us`, `max_control_exposure_us`,
+`max_trail_px`, `min_field_separation_deg` and `calibration_uncertainty_px`.
+For the initial sky trial the roadmap calls for at least five fields and
+60-second exposures. Set the trail limit and independently established
+calibration uncertainty on the actual sensor or JPEG grid used by the
+series. Preserve the short control and calibration conditions alongside
+the selected files.
+
+The series uses the largest observed equivalent trail in the short controls
+as a measurement floor. Each long field's largest measured trail gets an
+allowance equal to the greater of that floor and the calibration uncertainty.
+A field meets the limit if the upper bound fits within it, exceeds the limit
+if the lower bound is above it, and stays inconclusive if the bounds overlap
+the limit. Exit 0 requires at least five sufficiently separated fields, their
+required long exposure durations, and upper bounds within the target.
+Exit 2 retains a failed or inconclusive report. Exit 1 identifies invalid or
+mismatched evidence. The report evaluates image elongation at the sampled
+fields. Use the separate mechanical and inter-frame checks for the axis rate
+and sky drift.

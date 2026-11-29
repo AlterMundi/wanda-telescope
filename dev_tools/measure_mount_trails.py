@@ -4,6 +4,7 @@ import argparse
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
+from itertools import combinations
 import math
 from pathlib import Path
 
@@ -11,8 +12,10 @@ import numpy as np
 from PIL import Image
 
 from dev_tools.export_pi_observation import load_object
-from dev_tools.measure_mount_astrometry import MAX_SELECTION_BYTES, exposure_midpoint, object_list
+from dev_tools.measure_mount_astrometry import MAX_SELECTION_BYTES, exposure_midpoint, object_list, solve_frame
 from dev_tools.pi_raw_plane import load_pi_raw
+from mount.equatorial_bench import finite_number
+from mount.onstepx_evidence import pinned_file
 from utils.observation import OBSERVATION_ID, SHA256_HEX, manifest_bytes
 from utils.observation_files import load_archive, read_archive_file
 
@@ -37,6 +40,9 @@ def selected_frame(root, item, node_id, kind, media):
     if observation["provenance"]["kind"] != kind:
         raise ValueError("The exposure provenance differs from the selected provenance")
     midpoint = exposure_midpoint(observation)
+    orientation = observation.get("orientation")
+    if not isinstance(orientation, dict):
+        orientation = {}
     result = {
         "capture_id": observation["capture_id"],
         "midpoint_utc": midpoint.isoformat().replace("+00:00", "Z"),
@@ -44,6 +50,12 @@ def selected_frame(root, item, node_id, kind, media):
         "analogue_gain": observation["analogue_gain"],
         "manifest_sha256": digest,
         "image_sha256": observation["image"]["sha256"],
+        "camera_setup": {
+            "dimensions_px": [observation["image"]["width_px"], observation["image"]["height_px"]],
+            "pi_imaging": observation.get("pi_imaging"),
+            "orientation": {key: orientation.get(key) for key in ("pixel_origin", "pixel_x", "pixel_y", "mirrored")},
+            **{key: observation["provenance"].get(key) for key in ("sensor", "lens", "optics_setup_id")},
+        },
     }
     if media == "dng":
         evidence = item.get("pi_evidence")
@@ -181,20 +193,116 @@ def measure_selection(root, selection):
     }
 
 
+def read_series_pair(root, item, node, provenance):
+    raw = pinned_file(root, item["path"], item["sha256"])
+    directory = (root / item["path"]).resolve(strict=True).parent
+    selection = load_object(raw, "Trail pair selection")
+    if (selection.get("node_id"), selection.get("provenance")) != (node, provenance):
+        raise ValueError("Each trail pair must use the selected node and provenance")
+    result = measure_selection(directory, selection)
+    if len(result["stars"]) < 3:
+        raise ValueError("A trail series needs at least three matched stars per pair")
+    return directory, selection, result
+
+
+def series_camera(pair, exposure):
+    frame = pair[exposure]
+    raw_grid = frame.get("raw", {})
+    return {**frame["camera_setup"], "pixel_grid": pair["pixel_grid"], "gain": frame["analogue_gain"],
+            **{key: raw_grid.get(key) for key in ("size_px", "active_origin_xy", "bayer_pattern")}}
+
+
+def measure_series(root, selection):
+    try:
+        from astropy.wcs import NoConvergence, WcsError
+    except ImportError as error:
+        raise ValueError("Install Astropy to check field separation in a trail series") from error
+
+    node, provenance = selection["node_id"], selection["provenance"]
+    controls = object_list(selection["controls"], "Short control pairs")
+    fields = object_list(selection["fields"], "Long-exposure field pairs")
+    limits = selection["criteria"]
+    min_exposure, max_control = (limits[key] for key in ("min_long_exposure_us", "max_control_exposure_us"))
+    limit, uncertainty, separation = (limits[key] for key in (
+        "max_trail_px", "calibration_uncertainty_px", "min_field_separation_deg",
+    ))
+    if (
+        not controls or not fields or type(min_exposure) is not int or type(max_control) is not int
+        or not 0 < max_control < min_exposure or not all(map(finite_number, (limit, uncertainty, separation)))
+        or uncertainty < 0 or limit <= 0 or not 0 < separation <= 180
+    ):
+        raise ValueError("Select control and field pairs with positive exposure, trail and field-separation bounds")
+
+    pairs = [read_series_pair(root, item, node, provenance) for item in (*controls, *fields)]
+    camera = series_camera(pairs[0][2], "short")
+    physical_setup_missing = provenance == "physical" and (
+        not camera["optics_setup_id"] or not isinstance(camera["pi_imaging"], dict)
+        or not finite_number(camera["gain"]) or camera["gain"] <= 0
+    )
+    if physical_setup_missing or any(series_camera(pair, exposure) != camera for _, _, pair in pairs for exposure in ("short", "long")):
+        raise ValueError("Use the same selected optics, pixel grid and measured gain across the trail series")
+    captures = [pair["long"]["capture_id"] for _, _, pair in pairs]
+    if len(set(captures)) != len(captures):
+        raise ValueError("Select distinct comparison exposures for the controls and long fields")
+
+    control_records = []
+    for item, (_, _, pair) in zip(controls, pairs[:len(controls)], strict=True):
+        if pair["long"]["exposure_us"] > max_control:
+            raise ValueError("A short control pair exceeded the selected maximum control exposure")
+        control_records.append({"pair_sha256": item["sha256"], "capture_id": pair["long"]["capture_id"],
+                                "max_trail_px": pair["range_equivalent_trail_px"][1]})
+    control_floor = max(item["max_trail_px"] for item in control_records)
+    allowance = max(uncertainty, control_floor)
+
+    centers, comparisons = [], []
+    for item, (directory, pair_selection, pair) in zip(fields, pairs[len(controls):], strict=True):
+        frame = {**pair_selection["long"], "wcs": item["wcs"], "wcs_sha256": item["wcs_sha256"]}
+        try:
+            solution = solve_frame(directory, frame, node, provenance)
+        except (WcsError, NoConvergence) as error:
+            raise ValueError(f"The long field needs a valid celestial plate solution: {error}") from error
+        centers.append(solution.center)
+        observed = pair["range_equivalent_trail_px"][1]
+        lower, upper = max(0, observed - allowance), observed + allowance
+        state = "within_limit" if upper <= limit else "above_limit" if lower > limit else "inconclusive"
+        comparisons.append({
+            "pair_sha256": item["sha256"], "long": pair["long"], "wcs_sha256": solution.result["wcs_sha256"],
+            "center_icrs_deg": solution.result["center_icrs_deg"], "max_trail_px": observed,
+            "trail_bounds_px": [lower, upper], "state": state,
+            "long_enough": pair["long"]["exposure_us"] >= min_exposure,
+        })
+    nearest = min((float(left.separation(right).deg) for left, right in combinations(centers, 2)), default=None)
+    checks = {
+        "enough_fields": len(fields) >= 5,
+        "fields_separated": nearest is not None and nearest >= separation,
+        "long_exposures": all(item["long_enough"] for item in comparisons),
+        "all_fields_within_limit": all(item["state"] == "within_limit" for item in comparisons),
+    }
+    return {
+        "schema": "wanda.mount-trails-series-report/v1", "node_id": node, "provenance": provenance,
+        "pixel_grid": camera["pixel_grid"], "criteria": limits, "control_floor_px": control_floor,
+        "measurement_allowance_px": allowance, "minimum_field_separation_deg": nearest,
+        "controls": control_records, "fields": comparisons, "checks": checks, "trails_series_pass": all(checks.values()),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("selection", type=Path, help="Local JSON selecting two exact archives and matched stars")
+    parser.add_argument("selection", type=Path, help="Local JSON selecting an exact exposure pair or a series")
     args = parser.parse_args()
     try:
         path = args.selection.resolve(strict=True)
         raw = read_archive_file(path, MAX_SELECTION_BYTES)
-        result = measure_selection(path.parent, load_object(raw, "Mount trail selection"))
+        selection = load_object(raw, "Mount trail selection")
+        assess = measure_series if selection.get("schema") == "wanda.mount-trails-series-selection/v1" else measure_selection
+        result = assess(path.parent, selection)
         result["selection_sha256"] = sha256(raw).hexdigest()
         output = manifest_bytes(result).decode()
     except (OSError, ValueError, KeyError, TypeError, OverflowError, Image.DecompressionBombError) as error:
         parser.exit(1, f"{error}\n")
     print(output, end="")
+    return 2 if result.get("trails_series_pass") is False else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

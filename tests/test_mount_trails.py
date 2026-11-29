@@ -9,7 +9,7 @@ import pytest
 
 from camera.pi_still import save_still_evidence
 from dev_tools.export_pi_observation import export_pi_observation
-from dev_tools.measure_mount_trails import measure_selection
+from dev_tools.measure_mount_trails import measure_selection, measure_series
 from utils.observation import manifest_bytes
 
 
@@ -17,7 +17,7 @@ NODE = "wanda-trail-fixture"
 SOURCE = {"kind": "simulated", "fixture_id": "trail-test"}
 
 
-def archive(root, name, image, exposure, source=SOURCE, *, dng=None):
+def archive(root, name, image, exposure, source=SOURCE, *, dng=None, start_s=0):
     jpeg = root / f"{name}.jpg"
     staged = None
     if dng is not None:
@@ -25,7 +25,7 @@ def archive(root, name, image, exposure, source=SOURCE, *, dng=None):
         staged.write_bytes(dng)
     save_still_evidence(
         jpeg, image,
-        {"AnalogueGain": 1.0, "ExposureTime": exposure, "FrameWallClock": 1_735_689_600_000_000_000},
+        {"AnalogueGain": 1.0, "ExposureTime": exposure, "FrameWallClock": 1_735_689_600_000_000_000 + start_s * 10**9},
         "2025-01-01T00:02:00Z", {}, raw_dng=staged,
     )
     bundle = root / name
@@ -109,6 +109,92 @@ def test_jpeg_controls_with_shift_and_isotropic_defocus(tmp_path):
     reference = measure_selection(reference_root, selection(reference_root, 0, 0, long_widths=defocused))
     assert reference["median_equivalent_trail_px"] < 0.7
     assert all(star["variance_change_minor_major_px2"][0] > 0.3 for star in reference["stars"])
+
+
+def series_selection(root, lengths):
+    pytest.importorskip("astropy", reason="field separation requires a plate solution")
+    from astropy.io import fits
+    from astropy.wcs import WCS
+
+    centers = [(26.3, 25.8), (66.6, 36.3), (43.2, 65.8)]
+    widths = [(1.35, 1.5), (1.5, 1.25), (1.6, 1.6)]
+    pointings = []
+    for index, length in enumerate((0, *lengths)):
+        directory = root / f"field-{index}"
+        directory.mkdir()
+        pair = {
+            "node_id": NODE, "provenance": "simulated", "aperture_radius_px": 7,
+            "short": archive(directory, "short", synthetic_image(centers, widths), 500_000, start_s=2 * index),
+            "long": archive(directory, "long", synthetic_image(centers, widths, length, 0.65),
+                            60_000_000 if index else 1_000_000, start_s=2 * index + 1),
+            "stars": [{"id": f"star-{star}", "short_xy": list(xy), "long_xy": list(xy)} for star, xy in enumerate(centers)],
+        }
+        raw = manifest_bytes(pair)
+        path = directory / "pair.json"
+        path.write_bytes(raw)
+        item = {"path": path.relative_to(root).as_posix(), "sha256": sha256(raw).hexdigest()}
+        if index:
+            wcs = WCS(naxis=2)
+            wcs.wcs.crpix = [48.5, 48.5]
+            wcs.wcs.crval = [20.0 * index, 0]
+            wcs.wcs.cd = [[-0.001, 0], [0, 0.001]]
+            wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+            header = wcs.to_header()
+            header["IMAGEW"], header["IMAGEH"] = 96, 96
+            solution = directory / "long.wcs"
+            fits.PrimaryHDU(header=header).writeto(solution)
+            item.update(wcs=solution.name, wcs_sha256=sha256(solution.read_bytes()).hexdigest())
+        pointings.append(item)
+    return {
+        "schema": "wanda.mount-trails-series-selection/v1", "node_id": NODE, "provenance": "simulated",
+        "criteria": {"min_long_exposure_us": 60_000_000, "max_control_exposure_us": 2_000_000,
+                     "max_trail_px": 1.0, "calibration_uncertainty_px": 0.4, "min_field_separation_deg": 10},
+        "controls": pointings[:1], "fields": pointings[1:],
+    }
+
+
+@pytest.mark.parametrize("lengths, exit_code", [([0, 0, 0, 0, 0], 0), ([0, 0, 0, 1, 3], 2)])
+def test_series_cli_distinguishes_within_limit_inconclusive_and_excess_trailing(tmp_path, lengths, exit_code):
+    trial = series_selection(tmp_path, lengths)
+    path = tmp_path / "series.json"
+    path.write_bytes(manifest_bytes(trial))
+    process = subprocess.run([sys.executable, "-m", "dev_tools.measure_mount_trails", str(path)],
+                             capture_output=True, text=True, timeout=15)
+    assert process.returncode == exit_code, process.stderr
+    report = json.loads(process.stdout)
+    assert report["selection_sha256"] == sha256(path.read_bytes()).hexdigest()
+    assert report["provenance"] == "simulated" and report["control_floor_px"] == 0
+    assert report["trails_series_pass"] is (exit_code == 0)
+    assert report["minimum_field_separation_deg"] == pytest.approx(20)
+    expected = ["within_limit"] * 5 if exit_code == 0 else ["within_limit"] * 3 + ["inconclusive", "above_limit"]
+    assert [field["state"] for field in report["fields"]] == expected
+
+
+def test_series_uses_the_control_floor_and_requires_distinct_exposures_and_sky_fields(tmp_path):
+    trial = series_selection(tmp_path, [0, 0, 0, 0, 0])
+    ref = trial["controls"][0]
+    path = tmp_path / ref["path"]
+    pair = json.loads(path.read_bytes())
+    centers = [star["long_xy"] for star in pair["stars"]]
+    broadened = synthetic_image(centers, [(1.35, 1.5), (1.5, 1.25), (1.6, 1.6)], 1, 0.65)
+    pair["long"] = archive(path.parent, "uncertain-control", broadened, 1_000_000, start_s=40)
+    raw = manifest_bytes(pair)
+    path.write_bytes(raw)
+    ref["sha256"] = sha256(raw).hexdigest()
+    result = measure_series(tmp_path, trial)
+    assert result["measurement_allowance_px"] == result["control_floor_px"] > 1
+    assert not result["trails_series_pass"] and result["checks"]["fields_separated"]
+
+    first, second = trial["fields"][:2]
+    field_path = tmp_path / second["path"]
+    duplicate_center = (tmp_path / first["path"]).parent / first["wcs"]
+    raw = duplicate_center.read_bytes()
+    (field_path.parent / second["wcs"]).write_bytes(raw)
+    second["wcs_sha256"] = sha256(raw).hexdigest()
+    assert not measure_series(tmp_path, trial)["checks"]["fields_separated"]
+    trial["fields"][1] = first
+    with pytest.raises(ValueError, match="distinct comparison exposures"):
+        measure_series(tmp_path, trial)
 
 
 def test_refuses_bad_positions_provenance_and_unpinned_bundles(tmp_path):
