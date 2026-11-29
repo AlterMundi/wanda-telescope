@@ -361,6 +361,30 @@ when collecting the projection and JPEG. The current Holodeck fixture can
 exercise both forms with simulated data. A physical run requires the room's
 authorized receiving adapter and the admitted Pi observation.
 
+### Verify the remote command that produced a selected still
+
+After the node owner selects the completed still, use the same WANDA web
+`/observation-data` base and a Home session for the actor who submitted the
+command. The actor needs both `read` and `capture`. The request's original
+`observed_revision` is the revision the caller saw before capture.
+`--revision` is the completed still's selected manifest digest.
+
+```sh
+python -m dev_tools.verify_observation_delivery "$WANDA_ARCHIVE_HTTPS" \
+  --node-id "$NODE_ID" --revision "$REVISION" --provenance physical \
+  --capture-request-id "$REQUEST_ID" --capture-observed-revision "$PREVIOUS_REVISION" \
+  --holodeck-base "$HOLODECK_HTTPS" --holodeck-room "$ROOM_ID" \
+  --holodeck-session-file "$PRIVATE_HOLODECK_SESSIONS"
+```
+
+These options check the same-origin capture availability and status through
+WANDA web. They require a completed receipt for the original request and
+match its new capture ID and revision to the verified JPEG and manifest.
+This check only reads the existing admission. It neither requests an
+exposure nor changes the archive selection. Combine it with the Holodeck
+options to verify that the selected room reads the same capture and original
+JPEG. Use `--provenance simulated` for the loopback exercise.
+
 ### Protected capture commands
 
 An owning service can enable `POST /api/observatory/v1/capture` by passing

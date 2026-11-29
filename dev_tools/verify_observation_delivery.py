@@ -8,13 +8,13 @@ from hashlib import sha256
 from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
 import re
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from warnings import catch_warnings, simplefilter
 
 from PIL import Image
 
 from dev_tools.export_pi_observation import load_object, measured_field_of_view
-from utils.observation import OBSERVATION_ID, OBSERVATION_REVISION_HEADER, SHA256_HEX, manifest_bytes
+from utils.observation import CAPTURE_REQUEST_ID, OBSERVATION_ID, OBSERVATION_REVISION_HEADER, SHA256_HEX, manifest_bytes
 from utils.observation_files import (
     MAX_MANIFEST_BYTES, read_archive_file, validate_archive_jpeg, validate_archive_manifest,
 )
@@ -25,6 +25,7 @@ ARCHIVE_PATH = re.compile(r"(?:/[A-Za-z0-9_-][A-Za-z0-9._~-]*)+/?")
 DEFAULT_IMAGE_LIMIT = 32 * 1024 * 1024
 MAX_ROOM_BYTES = 256 * 1024
 HOLODECK_SESSION = re.compile(r"[a-f0-9]{40}")
+CAPTURE_SESSION_HEADER = "Wanda-Capture-Session"
 
 
 def receiving_base(url, *, allow_root=False):
@@ -71,21 +72,49 @@ class ArchiveReader:
 
     def read(self, resource, *, revision, limit, content_type):
         path = self.target.path.rstrip("/") + "/" + resource
+        headers = {OBSERVATION_REVISION_HEADER: revision} if revision else {}
+        selected, _, body = self._read(path, resource, limit=limit, content_type=content_type, headers=headers)
+        return selected, body
+
+    def _read(self, path, resource, *, limit, content_type, headers=None, capture_session=None):
         for auth in (False, True):
-            headers = {"Accept": content_type}
+            request_headers = {"Accept": content_type, **(headers or {})}
             if auth:
-                headers["Cookie"] = f"{COOKIE}={self.session}"
-            if revision:
-                headers[OBSERVATION_REVISION_HEADER] = revision
-            with get_response(self.target, path, headers) as reply:
+                request_headers["Cookie"] = f"{COOKIE}={self.session}"
+                if capture_session:
+                    request_headers[CAPTURE_SESSION_HEADER] = capture_session
+            with get_response(self.target, path, request_headers) as reply:
                 served_revision = reply.getheader(OBSERVATION_REVISION_HEADER)
+                served_session = reply.getheader(CAPTURE_SESSION_HEADER)
                 if not auth:
-                    if reply.status not in (401, 403) or served_revision is not None:
+                    if reply.status not in (401, 403) or served_revision is not None or served_session is not None:
                         raise ValueError(f"The anonymous {resource} request did not receive a private denial")
                     continue
                 if reply.status != 200:
                     raise ValueError(f"The authorized {resource} request returned HTTP {reply.status}")
-                return served_revision, read_body(reply, limit, content_type, private=True)
+                return served_revision, served_session, read_body(reply, limit, content_type, private=True)
+
+    def capture_status(self, node, request_id, observed_revision):
+        data_path, _, resource = self.target.path.rstrip("/").rpartition("/")
+        if resource != "observation-data":
+            raise ValueError("Capture verification requires WANDA web's observation-data route")
+        route = data_path + "/observation-capture"
+        _, tag, raw = self._read(route + "?availability=1", "capture availability",
+                                 limit=MAX_MANIFEST_BYTES, content_type="application/json")
+        available = load_object(raw, "Capture availability")
+        if (
+            available.get("success") is not True
+            or available.get("data") != {"schema": "wanda.capture-availability/v1", "node_id": node}
+            or not isinstance(tag, str) or not SHA256_HEX.fullmatch(tag)
+        ):
+            raise ValueError("Capture permission is unavailable for the selected node")
+        query = urlencode({"request_id": request_id, "observed_revision": observed_revision})
+        _, _, raw = self._read(f"{route}?{query}", "capture status", capture_session=tag,
+                               limit=MAX_MANIFEST_BYTES, content_type="application/json")
+        response = load_object(raw, "Capture status")
+        if response.get("success") is not True or not isinstance(response.get("data"), dict):
+            raise ValueError("The selected capture status is unavailable")
+        return response["data"]
 
 
 class HolodeckReader:
@@ -193,6 +222,27 @@ def verify_archive_delivery(reader, *, node, revision, provenance, image_limit=D
     return observation
 
 
+def verify_capture_delivery(reader, observation, revision, request_id, observed_revision):
+    if (
+        not CAPTURE_REQUEST_ID.fullmatch(request_id) or not SHA256_HEX.fullmatch(observed_revision)
+        or observed_revision == revision
+    ):
+        raise ValueError("Select the exact original capture request and its prior observation revision")
+    node, capture_id = observation["node_id"], observation["capture_id"]
+    status = reader.capture_status(node, request_id, observed_revision)
+    receipt = {
+        "schema": "wanda.capture-receipt/v1", "node_id": node, "request_id": request_id, "state": "completed",
+        "capture_id": capture_id, "observation_revision": revision,
+    }
+    expected = {
+        "schema": "wanda.capture-status/v1", "node_id": node, "request_id": request_id,
+        "observed_revision": observed_revision, "state": "completed", "receipt": receipt,
+    }
+    if status != expected:
+        raise ValueError("The retained capture status does not confirm the selected observation revision")
+    return {"request_id": request_id, "observed_revision": observed_revision, "receipt_verified": True}
+
+
 def same_json_value(first, second):
     if isinstance(first, dict) and isinstance(second, dict):
         return first.keys() == second.keys() and all(same_json_value(first[key], second[key]) for key in first)
@@ -239,6 +289,8 @@ def main():
     parser.add_argument("--provenance", choices=("simulated", "physical"), required=True)
     parser.add_argument("--session-file", type=Path, help="Private local file with the authorized Home session value")
     parser.add_argument("--max-image-bytes", type=int, default=DEFAULT_IMAGE_LIMIT)
+    parser.add_argument("--capture-request-id", help="Original request ID of the selected remote capture")
+    parser.add_argument("--capture-observed-revision", help="Archive revision sent with the original capture request")
     parser.add_argument("--holodeck-projection", type=Path, help="wandaObservatory object from the authorized room read")
     parser.add_argument("--holodeck-jpeg", type=Path, help="Full JPEG from the same authorized Holodeck room")
     parser.add_argument("--holodeck-base", help="Exact HTTPS base of the selected Holodeck receiver")
@@ -252,6 +304,13 @@ def main():
         parser.error("For a receiving check, select the Holodeck base, room and session file together")
     if args.max_image_bytes < 1:
         parser.error("Select a positive media bound")
+    if ((args.capture_request_id is None) != (args.capture_observed_revision is None)
+            or args.capture_request_id is not None and (
+                not CAPTURE_REQUEST_ID.fullmatch(args.capture_request_id)
+                or not SHA256_HEX.fullmatch(args.capture_observed_revision)
+                or args.capture_observed_revision == args.revision
+            )):
+        parser.error("Provide the exact original capture request ID and previous observation revision together")
     try:
         if args.session_file is None:
             with catch_warnings():
@@ -259,9 +318,9 @@ def main():
                 session = getpass("Authorized Home session: ")
         else:
             session = read_private_session_file(args.session_file, 64).decode("ascii").strip()
-        selected = verify_archive_delivery(ArchiveReader(args.archive_url, session), node=args.node_id,
-                                           revision=args.revision, provenance=args.provenance,
-                                           image_limit=args.max_image_bytes)
+        reader = ArchiveReader(args.archive_url, session)
+        selected = verify_archive_delivery(reader, node=args.node_id, revision=args.revision,
+                                           provenance=args.provenance, image_limit=args.max_image_bytes)
         media = selected["image"]
         report = {
             "schema": "wanda.observation-delivery/v1", "node_id": selected["node_id"],
@@ -269,6 +328,10 @@ def main():
             "image_sha256": media["sha256"], "width_px": media["width_px"], "height_px": media["height_px"],
             "authorized_wanda_read_verified": True, "anonymous_wanda_reads_denied": True,
         }
+        if args.capture_request_id is not None:
+            report["capture_command"] = verify_capture_delivery(
+                reader, selected, args.revision, args.capture_request_id, args.capture_observed_revision,
+            )
         if args.holodeck_projection:
             raw = read_archive_file(args.holodeck_projection.resolve(strict=True), MAX_MANIFEST_BYTES)
             original = read_archive_file(args.holodeck_jpeg.resolve(strict=True), media["byte_count"])

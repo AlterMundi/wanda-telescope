@@ -2,15 +2,19 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
 
 from dev_tools import verify_observation_delivery as delivery
 from dev_tools.export_pi_observation import export_pi_observation
 from tests.test_observation_archive import BUNDLE
+from tests.test_observation_capture import SimulatedCamera, recorder
 from tests.test_observatory_node import save_frame
+from utils.observation import OBSERVATORY_PREFIX
 from web.observation_access import ObservationAccess
 from web.observation_archive import create_archive_app
+from web.observation_capture import CAPTURE_AVAILABILITY_PATH, CAPTURE_PATH, CaptureJournal
 
 
 SESSION = "r" * 43
@@ -159,6 +163,109 @@ def test_holodeck_projection_and_original_jpeg_must_match_the_same_observation(c
     shared["horizon_samples"]["zenith_xy_px"][0] = False
     with pytest.raises(ValueError, match="Holodeck projection differs"):
         compare(observation, selected["revision"], {**projection, "orientation": shared}, original)
+
+
+@pytest.mark.parametrize(("case", "error"), [
+    ("accepted", None),
+    ("different_capture", "does not confirm the selected observation"),
+    ("incomplete", "does not confirm the selected observation"),
+    ("wrong_prior_revision", "returned HTTP 409"),
+    ("other_actor", "returned HTTP 404"),
+    ("missing_grant", "returned HTTP 403"),
+    ("leaked_capture_session", "anonymous capture availability"),
+    ("missing_capture_session", "Capture permission is unavailable"),
+])
+def test_remote_capture_receipt_matches_verified_wanda_web_selection(tmp_path, monkeypatch, case, error):
+    manifest = (BUNDLE / "latest.json").read_bytes()
+    node = json.loads(manifest)["node_id"]
+    startup = sha256(manifest).hexdigest()
+    camera = SimulatedCamera()
+    journal = CaptureJournal(tmp_path / "journal")
+    request_id = "operator-shot"
+    receipt, created = journal.capture(node, "original", request_id, startup, startup, recorder(camera))
+    assert created
+    revision = receipt["observation_revision"]
+    journal.select_archive(node, revision, expected=None, provenance="simulated")
+
+    def authorize(request, selected, operation):
+        if request.cookies.get("__Host-home") != SESSION:
+            return ObservationAccess(None)
+        actor = "other" if case == "other_actor" else "original"
+        return ObservationAccess(actor, selected == node and (operation == "read" or case != "missing_grant"))
+
+    client = create_archive_app(BUNDLE, node_id=node, revision=startup, authorize=authorize,
+                                journal=journal, recorder=recorder(camera)).test_client(use_cookies=False)
+    trace = []
+    session_tag = "c" * 64
+    data_route = "/wanda/observation-data"
+    capture_route = "/wanda/observation-capture"
+
+    class FixtureConnection:
+        def __init__(self, host, port, *, timeout):
+            assert (host, port, timeout) == ("wanda.example", None, 10)
+
+        def request(self, method, path, *, headers):
+            assert method == "GET"
+            trace.append((path, dict(headers)))
+            target = urlsplit(path)
+            if target.path == capture_route:
+                availability = target.query == "availability=1"
+                if "Cookie" in headers and not availability:
+                    assert headers[delivery.CAPTURE_SESSION_HEADER] == session_tag
+                upstream = CAPTURE_AVAILABILITY_PATH if availability else CAPTURE_PATH + "?" + target.query
+            else:
+                assert target.path.startswith(data_route + "/")
+                upstream = OBSERVATORY_PREFIX + target.path.removeprefix(data_route)
+            self.response = client.get(upstream, headers=headers)
+            if upstream == CAPTURE_AVAILABILITY_PATH:
+                if (self.response.status_code == 200 and case != "missing_capture_session"
+                        or self.response.status_code == 401 and case == "leaked_capture_session"):
+                    self.response.headers[delivery.CAPTURE_SESSION_HEADER] = session_tag
+            if upstream.startswith(CAPTURE_PATH + "?") and self.response.status_code == 200:
+                payload = self.response.get_json()
+                if case == "different_capture":
+                    payload["data"]["receipt"]["capture_id"] = "different-capture"
+                if case == "incomplete":
+                    payload["data"]["state"] = "outcome_uncertain"
+                    payload["data"].pop("receipt")
+                self.response.set_data(json.dumps(payload))
+
+        def getresponse(self):
+            return SimpleNamespace(status=self.response.status_code, getheader=self.response.headers.get,
+                                   read=BytesIO(self.response.get_data()).read)
+
+        def close(self):
+            self.response.close()
+
+    monkeypatch.setattr(delivery, "HTTPSConnection", FixtureConnection)
+    reader = delivery.ArchiveReader("https://wanda.example" + data_route, SESSION)
+    observation = delivery.verify_archive_delivery(reader, node=node, revision=revision, provenance="simulated")
+    assert observation["capture_id"] == receipt["capture_id"]
+    command = (request_id, "0" * 64 if case == "wrong_prior_revision" else startup)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            delivery.verify_capture_delivery(reader, observation, revision, *command)
+    else:
+        report = delivery.verify_capture_delivery(reader, observation, revision, *command)
+        assert report == {"request_id": request_id, "observed_revision": startup, "receipt_verified": True}
+        status_reads = trace[-2:]
+        assert status_reads[0][0] == status_reads[1][0] == (
+            capture_route + "?request_id=" + request_id + "&observed_revision=" + startup
+        )
+        assert status_reads[0][1] == {"Accept": "application/json"}
+        assert status_reads[1][1][delivery.CAPTURE_SESSION_HEADER] == session_tag
+    assert camera.requests == 1
+
+
+def test_capture_verification_requires_an_original_request_and_the_wanda_web_route():
+    observation = {"node_id": "wanda-one", "capture_id": "one-still"}
+    reader = delivery.ArchiveReader(ROOT, SESSION)
+    with pytest.raises(ValueError, match="prior observation revision"):
+        delivery.verify_capture_delivery(reader, observation, "1" * 64, "original-request", "1" * 64)
+    with pytest.raises(ValueError, match="exact original capture request"):
+        delivery.verify_capture_delivery(reader, observation, "1" * 64, "bad&id", "2" * 64)
+    with pytest.raises(ValueError, match="observation-data route"):
+        delivery.verify_capture_delivery(reader, observation, "1" * 64, "original-request", "2" * 64)
 
 
 @pytest.mark.parametrize(("case", "error", "requests_expected"), [
