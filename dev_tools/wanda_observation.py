@@ -17,9 +17,11 @@ import numpy as np
 
 import config
 from camera.implementations.mock_camera import MockCamera
-from dev_tools.wanda_motion import MotionConflict, SimulatedMountControl
+from dev_tools.onstepx_command_fixture import JournaledOnStepXFixture
+from dev_tools.wanda_motion import SimulatedMountControl
 from mount.equatorial_bench import finite_number
-from utils.observation import CAPTURE_REQUEST_ID, OBSERVATORY_PREFIX, SHA256_HEX, manifest_bytes
+from mount.motion_journal import MotionConflict
+from utils.observation import CAPTURE_REQUEST_ID, OBSERVATION_ID, OBSERVATORY_PREFIX, SHA256_HEX, manifest_bytes
 from web.api_responses import error_response, success_response
 from web.app import WandaApp
 from web.observation_access import protect_observations
@@ -166,9 +168,14 @@ class FixtureCamera(MockCamera):
 
 
 def register_mount_routes(app, motion):
+    serial_fixture = type(motion) is JournaledOnStepXFixture
+
     @app.get(MOUNT_STATUS)
     def mount_status():
-        return success_response({"node_id": NODE_ID, **motion.status()})
+        try:
+            return success_response({"node_id": NODE_ID, **motion.status()})
+        except sqlite3.Error:
+            return error_response(code="MOTION_JOURNAL_UNAVAILABLE", message="Motion journal unavailable", http_status=503)
 
     if motion.has_command_journal:
         @app.get(MOUNT_COMMANDS)
@@ -208,7 +215,13 @@ def register_mount_routes(app, motion):
             return error_response(code="BAD_MOTION_REQUEST", message="Invalid node, operation ID or revision")
         if operation == "slew":
             target = command["target"]
-            if (
+            if serial_fixture:
+                if (
+                    not isinstance(target, dict) or set(target) != {"id"}
+                    or not isinstance(target["id"], str) or not OBSERVATION_ID.fullmatch(target["id"])
+                ):
+                    return error_response(code="BAD_MOTION_REQUEST", message="Expected one locally vetted target ID")
+            elif (
                 not isinstance(target, dict) or set(target) != {"ra_deg", "dec_deg"}
                 or not all(finite_number(degrees) for degrees in target.values())
             ):
@@ -226,8 +239,11 @@ def register_mount_routes(app, motion):
 def create_fixture(capture_dir, *, authorize=None, motion=None):
     if not config.LOCAL_MODE or os.environ.get("MOCK_MOUNT") != "1":
         raise RuntimeError("The observation fixture requires WANDA_LOCAL=1 and MOCK_MOUNT=1")
-    if motion is not None and (type(motion) is not SimulatedMountControl or not callable(authorize)):
-        raise ValueError("The mount fixture requires a simulated mount and server-side authorization")
+    if motion is not None:
+        if type(motion) not in (SimulatedMountControl, JournaledOnStepXFixture) or not callable(authorize):
+            raise ValueError("The mount fixture requires simulated motion and server-side authorization")
+        if type(motion) is JournaledOnStepXFixture and motion.node_id != NODE_ID:
+            raise ValueError("The serial motion fixture must match the observation node")
 
     camera = FixtureCamera(capture_dir)
     camera.initialize()

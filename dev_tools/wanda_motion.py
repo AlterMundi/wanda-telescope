@@ -8,13 +8,7 @@ from time import monotonic
 from uuid import uuid4
 
 from mount.equatorial_bench import AxisPose, EquatorialBench, MotionRefused
-from mount.motion_journal import MotionJournal
-
-
-class MotionConflict(Exception):
-    def __init__(self, code, message):
-        super().__init__(message)
-        self.code = code
+from mount.motion_journal import MotionConflict, MotionJournal, retained_receipt, retained_status
 
 
 class SimulatedMountControl:
@@ -115,14 +109,7 @@ class SimulatedMountControl:
         """Read a retained command without attempting it."""
         with self._lock:
             entry = self._prior((node, actor_ref, operation_id))
-            if entry is None:
-                return None
-            command, state, receipt = entry
-            return {
-                "schema": "wanda.motion-command-status/v1", "node_id": node, "operation_id": operation_id,
-                "operation": json.loads(command)["operation"],
-                "state": "outcome_uncertain" if state == "pending" else state, "receipt": receipt,
-            }
+            return retained_status(entry, node, operation_id)
 
     def command(self, actor_ref, command):
         """Return a receipt and whether this is the first accepted invocation."""
@@ -132,14 +119,7 @@ class SimulatedMountControl:
             self._advance_locked()
             prior = self._prior(key)
             if prior is not None:
-                previous, state, receipt = prior
-                if fingerprint != previous:
-                    raise MotionConflict("MOTION_ID_CONFLICT", "Operation ID already used with another command")
-                if state == "pending":
-                    raise MotionConflict("MOTION_OUTCOME_UNCERTAIN", "The admitted motion needs local recovery")
-                if state == "closed_unverified":
-                    raise MotionConflict("MOTION_CLOSED_UNVERIFIED", "Local recovery closed the motion without a verified outcome")
-                return receipt, False
+                return retained_receipt(prior, fingerprint), False
 
             if command["calibration_revision"] != self._calibration_revision:
                 raise MotionConflict("MOTION_CALIBRATION_CHANGED", "Read the current simulated calibration")

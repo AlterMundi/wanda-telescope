@@ -8,6 +8,34 @@ from pathlib import Path
 import sqlite3
 
 
+class MotionConflict(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def retained_receipt(entry, fingerprint):
+    previous, state, receipt = entry
+    if fingerprint != previous:
+        raise MotionConflict("MOTION_ID_CONFLICT", "Operation ID already used with another command")
+    if state == "pending":
+        raise MotionConflict("MOTION_OUTCOME_UNCERTAIN", "The admitted motion needs local recovery")
+    if state == "closed_unverified":
+        raise MotionConflict("MOTION_CLOSED_UNVERIFIED", "Local recovery closed the motion without a verified outcome")
+    return receipt
+
+
+def retained_status(entry, node_id, operation_id):
+    if entry is None:
+        return None
+    command, state, receipt = entry
+    return {
+        "schema": "wanda.motion-command-status/v1", "node_id": node_id, "operation_id": operation_id,
+        "operation": json.loads(command)["operation"],
+        "state": "outcome_uncertain" if state == "pending" else state, "receipt": receipt,
+    }
+
+
 class MotionJournal:
     """One mounted controller owns a private local journal at a time."""
 

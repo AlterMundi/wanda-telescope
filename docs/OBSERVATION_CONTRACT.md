@@ -574,9 +574,30 @@ clear limits, acknowledged recovery and confirmed home. The old request
 remains closed without asserting a result. Run the process-interruption
 and scoped HTTP journeys with `python -m pytest -q tests/test_motion_journal.py`.
 
-These are mechanical simulation inputs. A physical node needs its own
-active controller and independent outcome readback, surveyed limits,
-local interlocks and motor power cut,
-calibrated pier-side/sky-coordinate routing and independently verified
-position. WANDA handles motion commands. Holodeck uses the observation
-read contract.
+### Rehearse protected commands with an OnStepX emulator
+
+The local fixture also accepts `JournaledOnStepXFixture` with an emulated serial
+port, a private journal dedicated to that controller, a pinned bench revision,
+and a target map set by the node operator. Keep the journal across fixture
+restarts and use a fresh temporary camera capture directory for each instance.
+It uses the same `motion` grant and actor-scoped command status.
+Select a target ID returned by `GET /mount` and send a slew with
+`target: {"id": "fixed-field"}` and the current calibration and control
+revisions. WANDA checks the selected native coordinates, destination pier side
+and local permit before submitting the GoTo. The status and acceptance receipts
+carry `provenance: "simulated"`. A wire acknowledgement records the controller's
+immediate response. Final pointing and drift require independent measurement.
+
+If a reply is lost or the process ends before saving acceptance, the admitted
+operation remains uncertain across restart. Repeating it never resends the
+movement. A fresh, verified controller exchange can accept a distinct stop and
+report its idle readback after aborting the slew and disabling tracking. The
+local recovery callback must independently confirm rest, clear limits and home
+before WANDA closes the old command as `closed_unverified` and allows new motion.
+Run `python -m pytest -q tests/test_onstepx_command_fixture.py` to exercise the
+protected HTTP, lost-reply and process-loss paths.
+
+Physical operation requires a controller binding qualified on the bench,
+independent outcome and position measurements, surveyed limits, local interlocks
+and motor power cut, and calibrated pier-side and sky-coordinate routing.
+WANDA handles motion commands. Holodeck uses the observation read contract.
